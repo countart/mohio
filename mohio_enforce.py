@@ -105,11 +105,24 @@ def enforce_scans(ctx, program):
     """
     if program is None:
         return ctx
+    _take_carried_findings(ctx, program)
     from mohio_reachability import run_scans
     scan_errors, scan_warnings = run_scans(program)
     ctx.errors.extend(scan_errors)
     ctx.warnings.extend(scan_warnings)
     return ctx
+
+
+def _take_carried_findings(ctx, program):
+    """The findings an included file or a journey carried in (mio._carry_findings) join this program's one
+    list, once: taken, so a second pass through this door does not count them again
+    (T2-SUBPARSE-WARNING-COUNTS-UNMERGED)."""
+    carried = getattr(program, 'carried_findings', None)
+    if not carried:
+        return
+    program.carried_findings = {'errors': [], 'warnings': []}
+    ctx.errors.extend(carried.get('errors') or [])
+    ctx.warnings.extend(carried.get('warnings') or [])
 
 
 def _record(ctx, exc):

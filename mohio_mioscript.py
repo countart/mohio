@@ -11,6 +11,8 @@ pages; the server never executes these blocks itself.
 Event data is read implicitly: the element being listened to is the subject, so
 `the value` is that element's value, `the key` the key pressed, and so on.
 """
+import difflib
+import threading
 import json
 from mohio_ast import (ClientListener, ClientPut, ClientToggle, ClientCheck,
                        ClientDomOp, ClientRequest, ClientSend, ClientAfter, ClientNav,
@@ -27,6 +29,43 @@ import mohio_data as _mohio_data
 # A key starting with `_` is metadata (the license line), never a destination.
 _SHARE_DESTINATIONS = {k: v for k, v in json.loads(
     _mohio_data.SHARE_DESTINATIONS_PATH.read_text(encoding='utf-8')).items() if not k.startswith('_')}
+
+# KEY EVENTS (6.0.5.2, RULED by Ron): `listen for key.press / key.hold / key.release "<key>"`, page-wide
+# or `on #sel`. The DOM event each one listens to. key.press is a keydown that skips the browser's
+# auto-repeat, so a held key fires it once; the browser's own keypress event never fires for Escape or
+# an arrow, so it is not used. key.hold fires on every keydown, the auto-repeat included, so it keeps
+# firing while the key is held. key.release fires on the keyup.
+_KEY_EVENTS = {'key.press': 'keydown', 'key.hold': 'keydown', 'key.release': 'keyup'}
+# Key names are data (mohio_data/key_names.json): the friendly aliases, then the browser's standard
+# KeyboardEvent.key values in any case. One character is the key itself.
+_KEY_NAMES = json.loads(_mohio_data.KEY_NAMES_PATH.read_text(encoding='utf-8'))
+_KEY_ALIASES = {k.lower(): v for k, v in _KEY_NAMES['aliases'].items()}
+_KEY_STANDARD = {k.lower(): k for k in _KEY_NAMES['standard']}
+
+
+def resolve_key(name):
+    """The KeyboardEvent.key value a key name means, or None when it names no key."""
+    if len(name) == 1:
+        return name
+    low = name.lower()
+    if low in _KEY_ALIASES:
+        return _KEY_ALIASES[low]
+    return _KEY_STANDARD.get(low)
+
+
+def _unknown_key_message(listener):
+    name = listener.key
+    near = difflib.get_close_matches(name.lower(), list(_KEY_ALIASES) + list(_KEY_STANDARD), n=1, cutoff=0.6)
+    fix = (_KEY_STANDARD.get(near[0]) or near[0]) if near else "escape"
+    if near and near[0] in _KEY_ALIASES:
+        fix = near[0]
+    hint = f' Did you mean "{fix}"?' if near else ""
+    return (f'Line {getattr(listener, "line", 0)}: "{name}" is not a key name, so '
+            f'`listen for {listener.event} "{name}"` would never fire.{hint}\n'
+            f'    Name the key with a friendly name (escape, enter, up, down, left, right, space, tab), '
+            f'a standard key name (Backspace, PageDown, F5), or one character:\n'
+            f'        listen for {listener.event} "{fix}"')
+
 
 # Implicit event-data reads. The listened element is the subject (event.target).
 _DATUM = {
@@ -824,8 +863,29 @@ def _emit_stmt(s):
         "MioScript emitter, not a mistake in the program." % (getattr(s, 'op', s),))
 
 
+def _emit_key_listener(listener, body):
+    """A key event: the handler runs only for its own key (and, for key.press, not on the auto-repeat).
+    Page-wide it listens on the document; `on #sel` binds the element, so a key pressed inside it
+    (bubbling up from a field it holds) runs the handler, and one pressed elsewhere does not."""
+    key = resolve_key(listener.key)
+    if key is None:
+        # _compile_listeners refuses an unknown key before anything is emitted; reaching here means
+        # that check was skipped, which is a compiler fault, never a listener written with no key.
+        raise RuntimeError("internal: key listener %r reached the emitter unresolved" % (listener.key,))
+    ev = _KEY_EVENTS[listener.event]
+    guard = f"if (event.key !== {json.dumps(key)}) return;"
+    if listener.event == 'key.press':
+        guard += " if (event.repeat) return;"
+    fn = f"function(event){{\n      {guard}\n      {body}\n  }}"
+    if listener.selector:
+        return f"  _moBind({json.dumps(listener.selector)}, {json.dumps(ev)}, {fn});"
+    return f"  document.addEventListener({json.dumps(ev)}, {fn});"
+
+
 def _emit_listener(listener):
     lines = [js for js in (_emit_stmt(s) for s in listener.body) if js]
+    if listener.event in _KEY_EVENTS:
+        return _emit_key_listener(listener, "\n      ".join(lines))
     # A submit handler takes over: cancel the browser's native submit/reload
     # automatically so the handler stays in control. Submit only — reset and
     # other events keep their native default (e.g. reset still clears fields).
@@ -877,11 +937,21 @@ def _emit_idle(idle):
 
 
 _EVERY_NAMES = set()
+_COMPILE_LOCK = threading.Lock()
 
 
 def compile_listeners(listeners):
     """Compile a list of ClientListener and ClientIdle nodes into a single JS bundle string.
-    Returns '' when there are no client listeners (nothing to inject)."""
+    Returns '' when there are no client listeners (nothing to inject).
+
+    THE ONE ENTRY to this module's compile state (_DECLARED_VARS, _HELD_VARS, _EVERY_NAMES, _POLLING): a
+    compile clears them, fills them and reads them back, so two pages compiling at once each read the
+    other's names. Every compile holds _COMPILE_LOCK (tests/process_state_table.txt)."""
+    with _COMPILE_LOCK:
+        return _compile_listeners(listeners)
+
+
+def _compile_listeners(listeners):
     listeners = [L for L in (listeners or []) if isinstance(L, (ClientListener, ClientIdle))]
     if not listeners:
         return ""
@@ -893,6 +963,14 @@ def compile_listeners(listeners):
     errors = []
     for L in listeners:
         _collect_vars(L.body, stop_refs, held_refs, errors)
+    # A key name that is no key would mount a listener that never fires, with nothing said: refused
+    # here, the one compile every page goes through at mio check, mio run and mio serve alike.
+    for L in listeners:
+        if not (isinstance(L, ClientListener) and L.event in _KEY_EVENTS):
+            continue
+        key = resolve_key(L.key)
+        if key is None:
+            errors.append(_unknown_key_message(L))
     # A `stop <name>` that names no `every ... as <name>` on this page would clearInterval
     # on nothing and look like a working cancel that never fires -- the exact silent-wrong
     # shape this project refuses to ship. Caught at compile time, before any browser sees it.

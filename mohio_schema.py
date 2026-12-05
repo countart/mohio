@@ -304,6 +304,8 @@ def validate_field_references(source, schema, filename="", unchecked=None, progr
         grammar_lines = [l for l in grammar.splitlines() if not l.strip().startswith("//")]
         parser = Lark("\n".join(grammar_lines), parser="earley", ambiguity="resolve",
                       propagate_positions=True)
+        import mohio_earley
+        mohio_earley.install(parser)       # the Earley core this process runs (mohio_earley.py)
         try:
             tree = parser.parse(source)
             prog = ast_transform(tree, source)
@@ -468,6 +470,8 @@ def generate_schema(source, source_file="", program=None):
     grammar = mohio_data.GRAMMAR_PATH.read_text(encoding="utf-8-sig")
     grammar_lines = [l for l in grammar.splitlines() if not l.strip().startswith("//")]
     parser = Lark("\n".join(grammar_lines), parser="earley", ambiguity="resolve")
+    import mohio_earley
+    mohio_earley.install(parser)           # the Earley core this process runs (mohio_earley.py)
 
     try:
         tree = parser.parse(source)

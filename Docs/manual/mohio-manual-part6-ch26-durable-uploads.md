@@ -125,6 +125,16 @@ A `public/` path goes to the public bucket; everything else goes to the private 
   to the private bucket in its place. With no store configured at all, signing still refuses as before
   (a local disk cannot sign).
 
+The plain public address is built from `MOHIO_STORE_PUBLIC_URL`, the bucket's public-read base, plus the object
+key. Set it to the bucket's own public host, which is NOT always the API host: on Tigris a public object is
+served at `https://<bucket>.t3.tigrisbucket.io` (a different host from the API endpoint), on AWS at
+`https://<bucket>.s3.<region>.amazonaws.com`. The base is configured rather than derived from the API endpoint,
+because deriving it is right for AWS and wrong for Tigris, so a guessed address would answer 403. Unset, a
+request for a public object's address refuses, naming `MOHIO_STORE_PUBLIC_URL`, rather than returning that broken
+guess. So a public bucket takes two settings: `MOHIO_STORE_PUBLIC_BUCKET` (which bucket a `public/` write goes to)
+and `MOHIO_STORE_PUBLIC_URL` (its public read address). The deploying guide lists both beside the other host
+settings.
+
 This is the file half of the folder-based access model being built across the framework (tracked as
 `T1-FILE-CLASSIFICATION`): `public/` is public, everything else is private, and `_` is strictest. The
 platform provides and locks the two buckets; Mohio decides every access.
@@ -145,6 +155,21 @@ Verified end to end through a real multipart upload round-trip:
   then `give img as image "receipt.png"` returns the saved file, and the saved digest is the SHA-256 of what was
   uploaded.
 
+### `accept` is held to the file's bytes
+
+An `accept` rule names the formats an area or an upload field takes, and Mohio holds a file to what
+its BYTES are, never to the name it was given. The formats read from the bytes are PNG, JPEG, GIF,
+WebP, BMP, TIFF and PDF. A file whose bytes are one of these must be named by `accept`, and a file
+NAMED as one of them whose bytes are something else is refused: a text file called `logo.png` does
+not land in a `png` area, and nothing is written. A file with no signature to read, such as a text
+or CSV file, is held to its name, as before.
+
+This one rule runs at every door a file comes in by: `miofile.write` (text and bytes), `miofile.copy`
+and `miofile.move` into an area, an upload field typed `as file`, and an upload into a cloud `vault`.
+A cloud area's `accept` and `max size` used to sit on the declaration and never reach the upload that
+is the only thing a cloud area receives; they are held to it now. Every refusal happens before
+anything is written, so a file that fails `accept` never replaces the file already there.
+
 ### The folder decides visibility, never the filename
 
 Visibility is read off the PATH the program wrote, never off the uploaded file's own name. A caller cannot make a
@@ -161,8 +186,10 @@ and in the row instead, is on you.
 
 `copy` moves a file through the `miofile` file area, and it cannot carry a file around the area's zone
 rules. Both ends are governed: neither path may leave the area, and the destination's zone refuses an
-executable, a type its `accept` does not list, or a file over its `max size`, judged on the name the file
-ends with after a `rename`. An existing file is replaced only with `allow overwrite`.
+executable, a type its `accept` does not list, or a file over its `max size`, judged on what the
+file's bytes are (a text or CSV file, which has no signature to read, is still held to the name it
+ends with after a `rename`; see "`accept` is held to the file's bytes" above). An existing file is
+replaced only with `allow overwrite`.
 
 The file area itself is NOT served to the web. A file written with `miofile.write "secret.txt"` is not
 reachable at a URL like `/mio_files/secret.txt`; static serving never serves the file area, so a

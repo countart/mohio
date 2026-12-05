@@ -79,8 +79,69 @@ from mohio_dc import fields, is_dataclass
 
 from mohio_ast import GiveBackStmt, HaltStmt, CheckBlock
 from mohio_transformer import CompileWarning, CompileError
+# The classifiers that carry protection, from the one list the runtime resolver reads too, so a scan
+# here can never cover a different set than the interpreter enforces.
+from mohio_classification import ENFORCED_CLASSIFIERS
+import mohio_check_cache as _check_cache
 
 _HARD_RETURN = (GiveBackStmt, HaltStmt)
+
+
+# A PROGRAM'S FACTS ARE GATHERED ONCE PER SCAN PASS (BridgeMap increment 1, 2026-11-29). A helper that
+# reads one fact from the whole program (its sector, its shape names, every name it uses) was run again
+# by each scanner that asked, and one of them, _program_names, once per `release` it judged. While
+# `run_scans` runs, a helper marked here answers each program once and hands every later caller in that
+# pass the same answer. Sound because the scanners only read the tree, and no caller changes what such
+# a helper hands back (tests/test_battery_check_fact_memo.py scans every caller for that on every run).
+# Keyed on the program object, so a run of one file's statements scanned on its own (_scan_by_segment)
+# gets its own facts, never the page's. Nothing is kept from one pass, or one page, to the next. A
+# helper that raises is not kept, so every caller sees the refusal. MOHIO_CHECK_FACT_MEMO: unset or
+# `on` keeps them; `off` gathers every time (the comparison the gate runs); `verify` gathers every time
+# and refuses where the kept answer differs.
+def _fact_memo_mode():
+    import os as _os
+    mode = _os.environ.get('MOHIO_CHECK_FACT_MEMO', 'on').strip().lower()
+    if mode not in ('on', 'off', 'verify'):
+        raise ValueError(f"MOHIO_CHECK_FACT_MEMO is {mode!r}; it takes on, off or verify.")
+    return mode
+
+
+_PASS_FACTS = []   # the helpers marked below, by name, for the battery
+
+
+def _pass_fact(fn):
+    name = fn.__name__
+    code = fn.__code__
+    if code.co_argcount != 1 or code.co_varnames[:1] != ('program',) or code.co_kwonlyargcount \
+            or code.co_flags & 0x0C:   # 0x04 *args, 0x08 **kwargs
+        raise TypeError(f"{name} cannot be kept once per pass: a kept helper takes the program and nothing "
+                        f"else, so its answer never depends on a node or an option.")
+    _PASS_FACTS.append(name)
+
+    def kept(program):
+        gather = kept.__wrapped__   # read at the call, so the battery can count the real gathers
+        facts = getattr(_KEPT_NODES_TLS, 'facts', None)
+        if facts is None:
+            return gather(program)
+        mode = facts.get(None)
+        if mode == 'off':
+            return gather(program)
+        hit = facts.get((name, id(program)))
+        if hit is not None and hit[0] is program:
+            if mode == 'verify':
+                fresh = gather(program)
+                if fresh != hit[1]:
+                    raise AssertionError(f"fact helper {name} answered differently the second time in one "
+                                         f"pass, so keeping its answer is not safe")
+            return hit[1]
+        value = gather(program)
+        facts[(name, id(program))] = (program, value)
+        return value
+    kept.__name__ = name
+    kept.__qualname__ = fn.__qualname__
+    kept.__doc__ = fn.__doc__
+    kept.__wrapped__ = fn
+    return kept
 
 # EVERY CONSTRUCT THAT ENDS ITS BLOCK THE SAME WAY (RULED by Ron 2026-10-10: a line after `give back`
 # refuses at check, and so does a line after each of these). Each is an executor that raises a
@@ -462,6 +523,11 @@ _KNOWN_DOM_EVENTS = {
 }
 
 
+# Mohio's own key events: the emitter's table is the one list (grammar terminals KEY_PRESS / KEY_HOLD /
+# KEY_RELEASE, mohio.lark), so the exemption cannot drift from what the emitter binds.
+from mohio_mioscript import _KEY_EVENTS as _MOHIO_KEY_EVENTS  # noqa: E402
+
+
 def scan_event_name_typos(program):
     """`listen for <event> on <sel>` with an event name one edit from a known browser event.
 
@@ -479,7 +545,10 @@ def scan_event_name_typos(program):
         if node is None or id(node) in seen:
             return
         seen.add(id(node))
-        if type(node).__name__ == 'ClientListener':
+        # key.press / key.hold / key.release are Mohio's own key events (key.press is one dot off the
+        # browser's keypress by design): never a typo. Only those three are exempt, so any other
+        # dotted key word still reaches the typo check rather than mounting silently.
+        if type(node).__name__ == 'ClientListener' and (getattr(node, 'event', '') or '') not in _MOHIO_KEY_EVENTS:
             ev = getattr(node, 'event', '') or ''
             low = ev.lower()
             if low and low not in _KNOWN_DOM_EVENTS:
@@ -571,6 +640,7 @@ _UNBUILT_CASTS = ('csv', 'pdf', 'html')
 _EQ_CONDITIONS = ('is', '', 'equals', 'eq')   # equality remove conditions that ARE built
 
 
+@_pass_fact
 def _collect_list_vars(program):
     """Names bound to a list literal (`as list`, `create list`) -- statically known to be a list.
     A write or aggregate targeting one of these bare names is the held-list case the runtime refuses.
@@ -640,6 +710,19 @@ def joined_csv_export_refusal(node):
             f"decided (T1-JOIN-EXPORT-CSV-SIBLINGS).")
 
 
+# THE WHERE FORMS A JOINED LEVEL RUNS (`T1-JOIN-WHERE-FORMS-NOT-BUILT`). One list, read by the check below and by the
+# run's join builder, so the two can never disagree about which form refuses.
+JOIN_WHERE_FORMS = frozenset({'is', 'is_not', 'contains', 'above', 'below', 'not_above', 'not_below'})
+
+
+def join_where_refusal(field, cond):
+    """The refusal for a joined level's `where` form that is not built, one wording for the check and the run."""
+    return (f"a joined find's WHERE supports `is` / `is not` / `contains` / `is above` / `is below` / "
+            f"`is not above` / `is not below` so far (got `{cond}` on `{field}`).",
+            f"Write it with one of those forms, for example `where {field} is above 1` for `{field} > 1`; "
+            f"symbols, between, starts.with and is.in on a joined find are not built yet.")
+
+
 def scan_executor_branch_deferrals(program):
     """Announce at check the executor-branch deferrals that check clean and 500 at run."""
     errors = []
@@ -686,6 +769,17 @@ def scan_executor_branch_deferrals(program):
                     err(f"(T1-EXECUTOR-BRANCH-DEFERRALS) summarize cannot use `{fn}` -- summarize does {', '.join(_SUMMARIZE_BASIC)}; "
                         f"`{fn}` is an analytic function that belongs in a `calculate` block, and used "
                         f"here it 500s at run, so this refuses at check.", f)
+
+        # a joined level's where in a form the join builder does not run: it checked clean and refused at run
+        if k == 'JoinBlock':
+            for c in (getattr(node, 'body', None) or []):
+                if type(c).__name__ in ('WhereClause', 'AndClause'):
+                    cond = str(getattr(c, 'condition', '') or '')
+                    if cond not in JOIN_WHERE_FORMS:
+                        msg, hint = join_where_refusal(getattr(c, 'field', ''), cond)
+                        errors.append(CompileError(f"(T1-JOIN-WHERE-FORMS-NOT-BUILT) {msg} Use one of those forms instead.",
+                                                   line=getattr(c, 'line', 0) or getattr(node, 'line', 0) or 0,
+                                                   hint=hint, code='join_form_unavailable'))
 
         # export as.pdf / as.xlsx -- need a document library, not wired
         if k == 'ExportClause':
@@ -2743,14 +2837,14 @@ BLOCK_OPENERS = {
 # statement; `as` and `on` lead only a dotted form (as.title, on.idle) and are connectives, not verbs.
 # A retired word (`make`, `delete`) is an ordinary name except in its retired shape: RETIRED_OPENERS.
 # `percentage` and `purpose` are refused by scan_orphan_vocabulary with their own messages, so they are
-# not here (one refusal per line). `notify` is EXCLUDED (RULED 2026-10-17): a server-side `notify` is declared,
-# not built, so there is no verb for a top-level `notify "hi"` to shadow and it stays a plain name (as
-# test_check_time_silence asserts); the client `notify` statement inside a listener is its own statement.
+# not here (one refusal per line). `notify` was excluded while a server-side `notify` was not built (2026-10-17);
+# it is built (`notify with ... via email`), so a top-level `notify "hi"` now shadows a real verb and is
+# refused like the rest (RULED 2026-11-24). The client `notify` inside a listener is its own statement.
 ONE_LINE_VERBS = {
     'add', 'append', 'prepend', 'average', 'maximum', 'minimum', 'sum', 'broadcast',
     'clear', 'forget', 'rename', 'replace', 'release', 'convert', 'decode', 'encode', 'end', 'extract',
     'grant', 'halt', 'stop', 'skip', 'inject', 'jump', 'redirect', 'load', 'parse',
-    'require', 'rerun', 'send', 'stream', 'validate', 'verify', 'wait', 'connect',
+    'require', 'rerun', 'send', 'stream', 'validate', 'verify', 'wait', 'connect', 'notify',
 }
 
 _OPENER_HINT = {
@@ -2819,6 +2913,7 @@ _OPENER_HINT = {
     'end':        'end session',
     'extract':    'extract from <source> using <rule> as <name>',
     'grant':      'grant role "<name>"',
+    'notify':     'notify with ... to <address> ... template <name> ... via email',
     'halt':       'halt (on its own, with no value)',
     'stop':       'stop (on its own, or stop when <condition>)',
     'skip':       'skip (on its own, or skip when <condition>)',
@@ -3083,6 +3178,7 @@ def scan_audit_destinations(program):
     return errors
 
 
+@_pass_fact
 def _declares_audit_store(program):
     """True when the program connects `db`, the connection the audit trail is written to (the
     runtime reads `get_connection('db')` for its sink). A store bound by a deployment's audit-sink
@@ -3577,6 +3673,7 @@ def scan_bare_random_intrinsic(program):
     return errors
 
 
+@_pass_fact
 def _program_names(program):
     """Every name the program uses anywhere: declared, assigned, read, a parameter, a shape field
     (a request's bare field), a query or loop result. For telling a typo from a real name."""
@@ -3638,26 +3735,34 @@ def scan_claim_result_unread(program):
     and the program carried on as if it had claimed, with no word at check or run (measured,
     T1-CLAIM-RESULT-UNREAD). An advisory: a last-writer-does-nothing update is legitimate, and a journey
     may suppress it with a reason."""
-    from mohio_ast import UpdateBlock, UpdateWhereEmpty
+    from mohio_ast import UpdateBlock, UpdateWhereEmpty, UpdateGuard, WhenNothingChanged
     out = []
     for n in _all_nodes(getattr(program, 'statements', None) or []):
         if not isinstance(n, UpdateBlock) or getattr(n, 'alias', None):
             continue
-        guard = next((b for b in (n.body or []) if isinstance(b, UpdateWhereEmpty)), None)
+        # `when nothing changed` reads it (T1-CAS-INEQUALITY-GUARD).
+        if any(isinstance(h, WhenNothingChanged) for h in (n.handlers or [])):
+            continue
+        guard = next((b for b in (n.body or []) if isinstance(b, (UpdateWhereEmpty, UpdateGuard))), None)
         if guard is None:
             continue
+        if isinstance(guard, UpdateGuard):
+            guard = UpdateWhereEmpty(field=str(guard.clause.field).split('.')[-1], line=guard.line)
+            claimed = f"changes `{guard.field}` only when its guard holds"
+        else:
+            claimed = f"claims `{guard.field}` only where it is empty"
         src = getattr(n, 'source', None)
         parts = [str(x) for x in (getattr(src, 'parts', None) or [])]
         target = ('db.' + str(src.table)) if getattr(src, 'table', None) else '.'.join(parts)
         ln = getattr(n, 'line', 0) or 0
         out.append(CompileWarning(
-            f"Line {ln}: this update claims `{guard.field}` only where it is empty, and nothing reads "
+            f"Line {ln}: this update {claimed}, and nothing reads "
             f"whether it did. When another claim got there first it changes nothing, and the program "
             f"carries on as if it had claimed.",
             ln,
-            f"Name the count and branch on it: `update {target} as claimed`, then `check claimed` with "
-            f"`when claimed is more than 0` for the winner and `otherwise` for the conflict (for example "
-            f"`give back [409] \"already claimed\"`).",
+            f"Branch on it inside the update: `when nothing changed` for the conflict (for example "
+            f"`give back [409] \"already claimed\"`), or name the count with `update {target} as claimed` "
+            f"and check it.",
             code="claim_result_unread",
         ))
     return out
@@ -4417,6 +4522,51 @@ def scan_listener_with_no_handler(program):
     return errors
 
 
+def scan_ai_explain_undeclared(program):
+    """`ai.explain NAME` where no `ai.decide NAME` or `ai.rank NAME` exists in the program
+    (T2-AI-EXPLAIN-UNDECLARED-AT-CHECK). It checked clean and refused only at run, "no decision named
+    'NAME' to explain". The runtime explains what those two blocks register (`_ai_decisions`), so they
+    are the whole set; a name neither declares can never be explained, whatever runs first."""
+    declared, explains = set(), []
+
+    def walk(node):
+        if node is None or isinstance(node, (str, int, float, bool)):
+            return
+        if isinstance(node, (list, tuple)):
+            for c in node:
+                walk(c)
+            return
+        if not is_dataclass(node):
+            return
+        kind = type(node).__name__
+        if kind in ('AiDecideBlock', 'AiRankBlock'):
+            nm = str(getattr(node, 'name', '') or '')
+            if nm:
+                declared.add(nm)
+        elif kind == 'AiExplainBlock':
+            explains.append(node)
+        for f in fields(node):
+            walk(getattr(node, f.name, None))
+
+    for st in (getattr(program, 'statements', None) or []):
+        walk(st)
+    errors = []
+    for node in explains:
+        nm = str(getattr(node, 'decision_name', '') or '')
+        if not nm or nm in declared:
+            continue
+        others = sorted(declared)
+        errors.append(CompileError(
+            f"Line {getattr(node, 'line', 0) or 0}: `ai.explain {nm}` explains a decision, and no "
+            f"`ai.decide {nm}` or `ai.rank {nm}` exists in this program, so there is nothing to explain. Declare the decision first.",
+            line=getattr(node, 'line', 0) or 0,
+            hint=("Name the decision it explains" + (f" (this program declares: {', '.join(others)})"
+                                                     if others else "") +
+                  f", or declare it first:\n    ai.decide {nm} returns boolean\n        ...\n    ai.decide: done"),
+            code='ai_explain_undeclared'))
+    return errors
+
+
 def scan_ai_decide_declared_but_never_invoked(program):
     """A declared `ai.decide` name that is READ but never INVOKED. Item 6, and it is a
     diagnostic gap rather than the binding bug it was reported as.
@@ -4545,6 +4695,7 @@ def scan_table_name_collision(program):
     return errors
 
 
+@_pass_fact
 def _declared_shape_names(program):
     names = set()
 
@@ -4721,6 +4872,7 @@ def spelling_key(name):
     return str(name).replace("_", "").lower()
 
 
+@_pass_fact
 def handler_invoked_shapes(program):
     """{declaration name: the shapes of every handler that invokes it}, for the top-level tasks and
     AI blocks a `listen for sh.X` / `request for sh.X` handler names in its body. Such a declaration
@@ -5727,26 +5879,56 @@ def _names_set_on_other_pages(program):
     _root = os.path.realpath(_root)
     _here = os.path.realpath(_file) if _file else None
     key = (_root, _here)
-    if key in _OTHER_PAGE_SETS:
-        return _OTHER_PAGE_SETS[key]
+    if key not in _OTHER_PAGE_SETS:
+        # Read with the check cache's record suspended: a page's kept verdict depends on the answers its
+        # scanners take from this set, recorded as the questions asked (mohio_check_cache), never on the
+        # text of every other page.
+        with _check_cache.suspended():
+            _OTHER_PAGE_SETS[key] = _other_page_set_names(_root, _here)
+    return _check_cache.recorded_set(_OTHER_PAGE_SETS[key], 'other_page_sets', _root, _here)
+
+
+def _other_page_set_names(_root, _here):
+    """The names every .mho file under `_root` other than `_here` sets (see _names_set_on_other_pages)."""
+    return _union_except(_page_set_names_by_file(_root), _here)
+
+
+def _union_except(by_file, here):
     names = set()
+    for p, found in by_file.items():
+        if p != here:
+            names |= found
+    return frozenset(names)
+
+
+def _page_set_names_by_file(_root):
+    """{real path: the names that .mho file sets} for every .mho file under `_root`."""
+    import os
+    by_file = {}
     for dp, dn, fn in os.walk(_root):
         dn[:] = [d for d in dn if not d.startswith('.')]
         for f in fn:
             p = os.path.realpath(os.path.join(dp, f))
-            if not f.endswith('.mho') or p == _here:
+            if not f.endswith('.mho'):
                 continue
             try:
                 with open(p, encoding='utf-8-sig') as fh:
                     src = fh.read()
             except (OSError, UnicodeDecodeError):   # SILENT-OK: an unreadable page sets nothing here;
                 continue                            # its own check reports it
+            names = set()
             for pat in _PAGE_SETS:
                 names.update(pat.findall(src))
             for tm in _PAGE_TAKE.findall(src):
                 names.update(re.findall(r'\b([A-Za-z_][A-Za-z0-9_]*)\b', tm))
-    _OTHER_PAGE_SETS[key] = frozenset(names)
-    return _OTHER_PAGE_SETS[key]
+            by_file[p] = frozenset(names)
+    return by_file
+
+
+def _other_page_sets_now(_root, _here):
+    """The same set, answered for a kept check verdict: every file under the root is read ONCE per run
+    (the `page_sets_by_file` fact) and each page's set is the union of the others."""
+    return _union_except(_check_cache.fact_value(('page_sets_by_file', _root)), _here)
 
 
 # THE PATHS THE RUNTIME ANSWERS ITSELF, for GET and HEAD: its health checks (mohio_server's create_app,
@@ -5861,6 +6043,7 @@ def scan_duplicate_routes(program):
 _INBOUND_PAYLOAD_HANDLERS = ('NewBlock',)
 
 
+@_pass_fact
 def _webhook_active_sector(program):
     found = [None]
 
@@ -5915,6 +6098,7 @@ def _webhook_is_browser_facing(node):
     return found[0]
 
 
+@_pass_fact
 def _webhook_inbound_handlers(program):
     """Every WEBHOOK-shaped inbound payload handler, each as (node, has_require_role, verify_or_None).
     Browser-facing handlers (they render or redirect -- a person's form, CSRF-guarded) are excluded,
@@ -5988,7 +6172,7 @@ def _webhook_where(node):
 
 # ── secret rotation (item 7) ─────────────────────────────────────────────────────────────────────
 # Rotation frequency and date live in ENVIRONMENT variables, derived from the secret's name: for a
-# secret at env.X, env.X_ROTATED is the date it was last rotated (ISO, e.g. 2026-09-01) and
+# secret at env.X, env.X_ROTATED is the date it was last rotated (an ISO date) and
 # env.X_ROTATION is the interval (e.g. "90 days"). Enforced ONLY under a sector, at CHECK and at
 # STARTUP -- never mid-request. Outside a sector nothing is required. This is the durable-record and
 # refusal half; the reminder half (approaching expiry) belongs to the platform control plane, NOT to
@@ -6012,13 +6196,17 @@ def _parse_rotation_interval(text):
 
 def _rotation_status(secret_env):
     """Read env.{X}_ROTATED and env.{X}_ROTATION and classify. Returns (status, detail) where status
-    is one of 'ok' | 'missing_date' | 'missing_interval' | 'bad_date' | 'bad_interval' | 'expired'.
+    is one of 'ok' | 'missing_both' | 'missing_date' | 'missing_interval' | 'bad_date' | 'bad_interval' | 'expired'.
     Reads os.environ, so it reflects the environment `mio check`/startup runs in -- which is the
     point: the refusal fires wherever the secret is actually configured (or is not)."""
     import os as _os
     from datetime import datetime, timezone
     rotated = _os.environ.get(secret_env + '_ROTATED')
     interval = _os.environ.get(secret_env + '_ROTATION')
+    # BOTH MISSING IS ONE REFUSAL NAMING BOTH, not one per run: it named the date, and only once that was set
+    # did it name the interval, so a first setup took two round trips (measured 2026-11-17 building a battery).
+    if not rotated and not interval:
+        return ('missing_both', secret_env)
     if not rotated:
         return ('missing_date', secret_env + '_ROTATED')
     if not interval:
@@ -6032,23 +6220,36 @@ def _rotation_status(secret_env):
     delta = _parse_rotation_interval(interval)
     if delta is None:
         return ('bad_interval', interval)
+    # TODAY'S DATE DECIDES THIS, so identical source can pass today and be refused tomorrow: a page whose
+    # check reaches here is checked in full every run, never answered from a kept verdict (mohio_check_cache).
+    _check_cache.uncacheable("the webhook secret rotation check reads today's date")
     if datetime.now(timezone.utc) > dt + delta:
         return ('expired', f"rotated {rotated}, interval {interval}")
     return ('ok', f"rotated {rotated}, interval {interval}")
 
 
 def _rotation_error_message(where, secret_env, status, detail):
+    # THE EXAMPLE DATE IS TODAY (2026-11-30). It was a fixed 2026-09-01, which a 90 day interval put past
+    # rotation on 2026-11-30, so a pioneer who copied the example was refused by the next check.
+    from datetime import datetime, timezone
+    today = datetime.now(timezone.utc).date().isoformat()
+    _check_cache.uncacheable("the webhook secret rotation message names today's date")
+    if status == 'missing_both':
+        return (f"`{where}` uses the secret env.{secret_env} under a regulated sector, so when it was last "
+                f"rotated and how often it must rotate are both recorded, and neither "
+                f"env.{secret_env}_ROTATED nor env.{secret_env}_ROTATION is set. Set both:\n"
+                f"        {secret_env}_ROTATED={today}\n        {secret_env}_ROTATION=90 days")
     if status == 'missing_date':
         return (f"`{where}` uses the secret env.{secret_env} under a regulated sector, so its rotation "
                 f"date must be recorded, and env.{secret_env}_ROTATED is not set. Set it to the date "
-                f"the secret was last rotated:\n        {secret_env}_ROTATED=2026-09-01")
+                f"the secret was last rotated:\n        {secret_env}_ROTATED={today}")
     if status == 'missing_interval':
         return (f"`{where}` uses the secret env.{secret_env} under a regulated sector, so its rotation "
                 f"interval must be recorded, and env.{secret_env}_ROTATION is not set. Set how often "
                 f"it must rotate:\n        {secret_env}_ROTATION=90 days")
     if status == 'bad_date':
         return (f"env.{secret_env}_ROTATED is not a date the compiler can read ({detail!r}). Use an "
-                f"ISO date:\n        {secret_env}_ROTATED=2026-09-01")
+                f"ISO date:\n        {secret_env}_ROTATED={today}")
     if status == 'bad_interval':
         return (f"env.{secret_env}_ROTATION is not an interval the compiler can read ({detail!r}). "
                 f"Use a number and a unit:\n        {secret_env}_ROTATION=90 days")
@@ -6359,6 +6560,7 @@ def scan_ai_connect_valid(program):
     return errors
 
 
+@_pass_fact
 def resolve_declared_col_types(program):
     """{table: {field: declared_type_lowercased}}, built STATICALLY from `shape ... as table`
     declarations -- the check-time twin of the interpreter's own registration
@@ -6542,6 +6744,102 @@ _DECL_FIELDS = ("name", "alias", "as_name", "item", "result", "result_name", "ta
                 "item_name", "capture", "into", "shape_var")
 
 
+# Words a bare read never refuses as an undeclared variable, read from the run's own read path: `it` and
+# `random` are exempt there; `now` and `uuid` refuse with their own message (scan_bare_now_uuid_as_value
+# names them at check); `empty` and `value` are read by the condition and list-query code before any variable
+# lookup (`when x is empty`, `where value is ...`). A bare date refuses at run with its own teaching message.
+_NOT_A_VARIABLE_READ = frozenset(('it', 'random', 'now', 'uuid', 'empty', 'value'))
+_BARE_DATE_RE = __import__('re').compile(r'\d{4}-\d{2}-\d{2}')
+# The nodes whose one-word children are VALUES: an assignment's value, arithmetic, joined text, what `show` and
+# `give back` hand on, a field line's value, a comparison's two sides, and the subject of a `check`.
+_VALUE_PARENTS = frozenset(('Assignment', 'MathExpr', 'ConcatExpr', 'ShowStmt', 'GiveBackStmt', 'FieldValue',
+                            'Condition', 'CheckBlock'))
+
+
+def scan_undeclared_top_level_reads(program):
+    """A top-level line reading a plain name that no line ABOVE it sets (T2-CHECK-UNDECLARED-READ,
+    2026-11-23). `ghost (ghost - 1)`, and `ghost.decrease 1`, checked clean and refused at run with
+    `undeclared_variable`. Only TOP-LEVEL code, read in order, can be judged from the file alone: a handler
+    may read what another page or the journey of its directory sets, and a task what its caller passes, so
+    those stay with the run. A name counts as set from the line that sets it (an assignment, a hold or lock, a
+    loop variable, a capture, a task's take line), and a task, shape, handler or journey name from the start."""
+    from mohio_ast import DottedName, TOP_HANDLER_TYPES, Assignment, IncludeDecl
+    # An included file can set what this one reads, and it is not in this program: judge nothing then.
+    if any(isinstance(n, IncludeDecl) for n in _all_nodes(program)):
+        return []
+    _ast = __import__('mohio_ast')
+    scoped = tuple(TOP_HANDLER_TYPES) + tuple(
+        t for t in (getattr(_ast, k, None) for k in ('TaskDecl', 'ShapeDecl', 'JourneyDecl'))
+        if t is not None)
+    # Hoisted: every declaration of its own scope (a task, a shape, a handler, a journey) loads before any
+    # line runs, so its NAME is known from the first line.
+    declared = set()
+    for n in _all_nodes(program):
+        if isinstance(n, scoped):
+            nm = getattr(n, 'name', None)
+            if isinstance(nm, str) and nm:
+                declared.add(nm.split(".")[0])
+    reads = []
+    seen = set()
+
+    def names_of(node):
+        out = []
+        # `named` is the `as NAME` capture of `sign ... url` and the token blocks (`sign upload url for target
+        # as link`); an `ai.connect` names its groups. Both declare; read from mohio_ast, 2026-11-23.
+        for fname in _DECL_FIELDS + ('named',):
+            v = getattr(node, fname, None)
+            if isinstance(v, str) and v:
+                out.append(v.split(".")[0])
+        if type(node).__name__ == 'AiConnectBlock':
+            out.extend(str(n).split(".")[0] for n in (getattr(node, 'names', None) or []) if n)
+        return out
+
+    def visit(node, line, parent):
+        if node is None or isinstance(node, (str, int, float, bool)) or id(node) in seen:
+            return
+        if isinstance(node, (list, tuple)):
+            for x in node:
+                visit(x, line, parent)
+            return
+        if not is_dataclass(node) or isinstance(node, scoped):
+            return
+        seen.add(id(node))
+        line = getattr(node, "line", 0) or line
+        if isinstance(node, DottedName):
+            parts = [str(p) for p in (node.parts or [])]
+            # ONLY WHERE A NAME IS A VALUE. A one-word name elsewhere is often a field, a table or a log
+            # (`cm.retain ssn for 6 years` names a field), so a read is counted only under a node that takes a
+            # value: missing a read there costs a warning, never a false one.
+            if len(parts) == 1 and parts[0] and parts[0] not in declared and parent in _VALUE_PARENTS \
+                    and parts[0] not in _NOT_A_VARIABLE_READ and not _BARE_DATE_RE.fullmatch(parts[0]):
+                reads.append((parts[0], line))
+            return
+        # IN ORDER, as the run reads it. An assignment's value is read before its name is set (`ghost (ghost -
+        # 1)` reads ghost first); a block's own name (a loop variable, a capture) is set before its body runs.
+        after = isinstance(node, Assignment)
+        if not after:
+            declared.update(names_of(node))
+        for f in fields(node):
+            visit(getattr(node, f.name, None), line, type(node).__name__)
+        if after:
+            declared.update(names_of(node))
+
+    _stmts = getattr(program, "statements", program)
+    for st in (_stmts if isinstance(_stmts, (list, tuple)) else [_stmts]):
+        visit(st, getattr(st, "line", 0) or 0, None)
+    out, said = [], set()
+    for name, line in reads:
+        if name in said:
+            continue
+        said.add(name)
+        out.append(CompileWarning(
+            f"Line {line}: `{name}` is read here, and no line above it sets it, so the run stops on "
+            f"this line: a value is read only after it is set.\n"
+            f"Set it on a line above, for example:\n    {name} 0",
+            line, code="undeclared_read"))
+    return out
+
+
 def scan_undeclared_dotted_roots(program):
     from mohio_ast import DottedName, Literal, TOP_HANDLER_TYPES
     declared = set()
@@ -6720,8 +7018,35 @@ def scan_shape_name_collision(program):
     return errors
 
 
+import threading as _threading_nodes
+_KEPT_NODES_TLS = _threading_nodes.local()
+
+
 def _all_nodes(root):
-    """Every dataclass node under `root`, depth first."""
+    """Every dataclass node under `root`, depth first.
+
+    WALKED ONCE PER SCAN RUN for the whole program (T1-CHECK-PERFORMANCE-LARGE-APP, 2026-11-17).
+    `run_scans` hands every scanner the same program, and 22 of them walk all of it, so a page checked
+    with a 2,206-line journey prepended was walked 22 times. While `run_scans` runs, the program's
+    nodes are listed once, in this walk's own order, and a walk of that same program reads the list.
+    The scanners only read the tree (the one rewrite, resolve_condition_words, runs with rewrite off
+    here), so the list is the walk. Any other root is walked as before."""
+    kept = getattr(_KEPT_NODES_TLS, 'kept', None)
+    if kept is not None and kept[0] is root:
+        return iter(kept[1])
+    # A run of one file's statements, scanned on its own by the shared-segment cache (_scan_by_segment),
+    # is listed once too, the first time a scanner walks it, for every scanner after.
+    runs = getattr(_KEPT_NODES_TLS, 'runs', None)
+    if runs is not None:
+        held = runs.get(id(root))
+        if held is not None and held[0] is root:
+            if held[1] is None:
+                held[1] = list(_walk_nodes(root))
+            return iter(held[1])
+    return _walk_nodes(root)
+
+
+def _walk_nodes(root):
     stack = [root]
     while stack:
         n = stack.pop()
@@ -6758,25 +7083,34 @@ def scan_two_statements_one_line(program):
             return 'give back' + (f" [{n.status}]" if getattr(n, 'status', None) else '')
         if k == 'ServiceCallStmt':
             return f"{n.service}.{n.method} ..."
+        # A value line is named by its word, never by the compiler's node name (`Assignment` told a reader
+        # nothing; 2026-11-22, `loop while x ...`).
+        if k == 'Assignment' and getattr(n, 'name', None):
+            return f"{n.name} ..."
         return k
+
+    reported = set()   # one finding per line: three statements on a line were two identical errors
 
     def look(stmts):
         stmts = [s for s in stmts if is_dataclass(s)]
         for a, b in zip(stmts, stmts[1:]):
             la, lb = getattr(a, 'line', 0) or 0, getattr(b, 'line', 0) or 0
-            if not la or la != lb:
+            if not la or la != lb or la in reported:
                 continue
+            reported.add(la)
             arg = getattr(b, 'args', None)
             if isinstance(arg, DottedName) and [str(x) for x in (arg.parts or [])] == ['no', 'symbol']:
                 errors.append(CompileError(
                     f"Line {la}: no.symbol is a field modifier, and here it follows a value. Move it "
                     f"to the money field itself, in its shape:  amount as USD no.symbol", line=la))
                 continue
+            _gb = type(a).__name__ == 'GiveBackStmt'
             errors.append(CompileError(
                 f"Line {la}: this line was read as two statements, `{first_words(a)}` and then "
                 f"`{first_words(b)}`, because nothing joins the second part to the first.\n"
-                f"    Mohio reads one action per line. Put each on its own line, or, if it is one "
-                f"value, group it:  give back [200] (<value>)", line=la))
+                f"    Mohio reads one action per line. Put each on its own line"
+                + (", or, if it is one value, group it:  give back [200] (<value>)" if _gb else "."),
+                line=la))
 
     # BLOCK BODIES ONLY. The top level is assembled from several files (a journey's statements are
     # put in front of the page's, an include's beside them), each carrying its own file's line
@@ -6882,6 +7216,126 @@ def scan_connect_name_twice(program):
             if f.name in _STATEMENT_LISTS and isinstance(v, list):
                 look(v)
     return errors
+
+
+_CONNECT_LINE = re.compile(r'^[ \t]*connect[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+(as[ \t]+[^\n]*)$')
+_APP_CONNECTIONS = {}
+
+
+def _connect_lines(src):
+    """[(name, line, target)] for each `connect NAME as ...` line of a page's source that is code (not in
+    a comment or a text literal), its target the rest of the line with spacing and a trailing comment
+    dropped: `as postgres from env.DATABASE_URL`."""
+    from mohio_segment import _line_end_state
+    out, state = [], "code"
+    for i, line in enumerate(src.split("\n"), 1):
+        if state == "code":
+            m = _CONNECT_LINE.match(line)
+            if m:
+                target = re.sub(r'[ \t]+', ' ', m.group(2).split('//')[0]).strip()
+                out.append((m.group(1), i, target))
+        state = _line_end_state(line, state)
+    return out
+
+
+def _app_connections(root):
+    """{page path: [(name, line, target)]} for every page of the application under `root` (journeys
+    left out: a page and its journey are compared by scan_connect_name_twice). Read once per root."""
+    import os
+    root = os.path.realpath(root)
+    if root not in _APP_CONNECTIONS:
+        # Read with the check cache's record suspended: a page that compares its connections with the
+        # other pages' records the whole map instead (mohio_check_cache.whole), at the comparison.
+        with _check_cache.suspended():
+            _APP_CONNECTIONS[root] = _app_connections_walk(root)
+    return _APP_CONNECTIONS[root]
+
+
+def _app_connections_walk(root):
+    import os
+    pages = {}
+    for dp, dn, fn in os.walk(root):
+        dn[:] = [d for d in dn if not d.startswith('.')]
+        for f in fn:
+            if not f.endswith('.mho') or f == 'journey.mho':
+                continue
+            p = os.path.realpath(os.path.join(dp, f))
+            try:
+                with open(p, encoding='utf-8-sig') as fh:
+                    found = _connect_lines(fh.read())
+            except (OSError, UnicodeDecodeError):   # SILENT-OK: an unreadable page connects nothing here;
+                continue                            # its own check reports it
+            if found:
+                pages[p] = found
+    return pages
+
+
+def scan_connection_name_target_mismatch(program):
+    """One connection name means one database across the pages of an application (RULED 2026-11-07,
+    the pool key: name, target and role). The pages of a served directory share a driver pool only when
+    all three agree, so two pages that both say `connect db` but point it at different databases each
+    get the database they named, and a reader who sees `db` on one page and `db` on another reads them
+    as the same. Refused on each page that disagrees, naming the other. Only a page of an APPLICATION
+    has other pages (`include_app`), as in _names_set_on_other_pages."""
+    import os
+    errors = []
+    _file, _root = getattr(program, 'include_origin', None) or (None, None)
+    if not _file or not _root or not getattr(program, 'include_app', False):
+        return errors
+    if os.path.basename(_file) == 'journey.mho':
+        return errors
+    pages = _app_connections(_root)
+    here = os.path.realpath(_file)
+    mine = pages.get(here) or []
+    if mine:
+        _check_cache.whole('connections', os.path.realpath(_root))   # this verdict compares every page's
+    for name, ln, target in mine:
+        for p, found in sorted(pages.items()):
+            if p == here:
+                continue
+            other = next(((ol, ot) for on, ol, ot in found if on == name and ot != target), None)
+            if other is None:
+                continue
+            rel = os.path.relpath(p, os.path.realpath(_root)).replace('\\', '/')
+            errors.append(CompileError(
+                f"Line {ln}: `{name}` connects `{target}` here, and {rel} line {other[0]} connects `{name}` "
+                f"`{other[1]}`. One connection name is one database across the application: a reader who "
+                f"sees `{name}` on two pages reads them as the same, and the pages share a connection pool "
+                f"only when the name and the database both agree. Give this page's database its own name, "
+                f"for example:\n        connect reports {target}",
+                line=ln, code="connection_name_target_mismatch"))
+            break
+    return errors
+
+
+def scan_connection_names_share_target(program):
+    """Two connection names on one database, across the pages of an application: a notice, never a
+    refusal (RULED 2026-11-07). Each name gets a pool of its own, so the database sees both; using one
+    name lets the pages share one pool."""
+    import os
+    warnings = []
+    _file, _root = getattr(program, 'include_origin', None) or (None, None)
+    if not _file or not _root or not getattr(program, 'include_app', False):
+        return warnings
+    if os.path.basename(_file) == 'journey.mho':
+        return warnings
+    pages = _app_connections(_root)
+    here = os.path.realpath(_file)
+    if pages.get(here):
+        _check_cache.whole('connections', os.path.realpath(_root))   # this verdict compares every page's
+    for name, ln, target in pages.get(here) or []:
+        for p, found in sorted(pages.items()):
+            other = next(((on, ol) for on, ol, ot in found if ot == target and on != name), None)
+            if other is None:
+                continue
+            rel = os.path.relpath(p, os.path.realpath(_root)).replace('\\', '/')
+            warnings.append(CompileWarning(
+                f"Line {ln}: `{name}` and `{other[0]}` ({rel} line {other[1]}) connect to the same database, "
+                f"`{target}`. Each name opens a connection pool of its own, so this database holds both. If "
+                f"they are meant to be one connection, use one name on both pages and they share a pool.",
+                line=ln, code="connection_names_share_target"))
+            break
+    return warnings
 
 
 def scan_shape_name_start(program):
@@ -7035,13 +7489,14 @@ def _sector_classified_names(program):
                 prof = load_sector_profile(name)
                 for fname, ft in ((prof.field_types if prof else None) or {}).items():
                     tag = next((t for t in (getattr(ft, 'classifications', None) or [])
-                                if t in ('phi', 'pci', 'pii')), None)
+                                if t in ENFORCED_CLASSIFIERS), None)
                     if tag:
                         out.setdefault(str(fname), tag)
         stack.extend(getattr(node, f.name, None) for f in fields(node))
     return out
 
 
+@_pass_fact
 def _classified_field_names(program):
     """{field name: tag} for every shape field tagged [phi], [pci] or [pii]. Tags apply by field
     name across the program (the runtime resolver's own rule), so a name is enough to know a value
@@ -7064,7 +7519,7 @@ def _classified_field_names(program):
                     if str(getattr(m, 'modifier_type', '') or '') != 'tag':
                         continue
                     for part in [x.strip().lower() for x in str(getattr(m, 'value', '') or '').split(',')]:
-                        if part in ('phi', 'pci', 'pii') and getattr(fld, 'name', None):
+                        if part in ENFORCED_CLASSIFIERS and getattr(fld, 'name', None):
                             out.setdefault(str(fld.name), part)
         for f in fields(node):
             walk(getattr(node, f.name, None))
@@ -7359,7 +7814,7 @@ def _protected_value_tracker(program, tagged, sector=None):
         for m in (getattr(fld, 'modifiers', None) or []):
             if str(getattr(m, 'modifier_type', '') or '') == 'tag':
                 for part in [x.strip().lower() for x in str(getattr(m, 'value', '') or '').split(',')]:
-                    if part in ('phi', 'pci', 'pii'):
+                    if part in ENFORCED_CLASSIFIERS:
                         return part
         return None
 
@@ -7609,6 +8064,7 @@ def _protected_value_tracker(program, tagged, sector=None):
     return nodes, prot, records, derived, tagged_tables
 
 
+@_pass_fact
 def _table_tagged_fields(program):
     """{table: {field: tag}} for every `as table` shape field tagged [phi], [pci] or [pii], by the
     TABLE it belongs to (a write lands in one table's column, so its own tag is what counts), and
@@ -7634,7 +8090,7 @@ def _table_tagged_fields(program):
                         if str(getattr(m, 'modifier_type', '') or '') != 'tag':
                             continue
                         for part in [x.strip().lower() for x in str(getattr(m, 'value', '') or '').split(',')]:
-                            if part in ('phi', 'pci', 'pii'):
+                            if part in ENFORCED_CLASSIFIERS:
                                 tags.setdefault(str(fld.name), part)
         for f in fields(node):
             walk(getattr(node, f.name, None))
@@ -8537,6 +8993,7 @@ def _dataclass_nodes(root):
             stack.append(getattr(n, f.name, None))
 
 
+@_pass_fact
 def _tasks_and_operations(program):
     """The program's tasks by name, and each connector's operations with their HTTP method."""
     tasks, ops = {}, {}
@@ -9434,6 +9891,131 @@ def scan_handler_reads_file_level_name(program):
                     getattr(n, 'line', 0) or getattr(h, 'line', 0) or 0,
                     hint=(f"Hold it at the top of the file so every request can read it "
                           f"(`hold {name} <value>`), or set it inside the handler.")))
+    return errors
+
+
+def scan_handler_reads_undeclared_request_field(program):
+    """A handler that reads a name its shape does not declare and nothing else sets (0z36, RULED by Ron
+    2026-12-02). A request field the shape does not declare is never bound: a GET query parameter is
+    passed by unread (0z31 lets it through, 0z36 leaves it unbound) and a POST body field is refused (0z30).
+    So the read can never see a value. It checked clean and answered 500 `undeclared_variable` at run, or,
+    with `default`, always took the default without a word.
+
+    The line is who added the field: an external sender's extra field passes by, the coder's own read of
+    one is refused here. Narrow on purpose, so a correct program is never refused: a handler whose shape
+    declares no fields binds what it is sent and is not judged; a one-word read is a candidate only where
+    a value is read (_VALUE_PARENTS); and "set" is read wide, as scan_interpolation_never_set reads it (any
+    name the program writes anywhere other than as a value being read, a route parameter, a name the
+    runtime binds, a name another page of the application sets). A program with an include is not judged
+    (the include may set it). A missed refusal still fails at run."""
+    from mohio_ast import DottedName, IncludeDecl, ShapeDecl
+    HANDLERS = ('NewBlock', 'RequestInboundBlock')
+    nodes = list(_all_nodes(program))
+    if any(isinstance(n, IncludeDecl) for n in nodes):
+        return []
+    with_fields = {}
+    for n in nodes:
+        if isinstance(n, ShapeDecl) and getattr(n, 'name', None):
+            every = getattr(n, 'every_field', None)
+            fl = list(every()) if callable(every) else list(getattr(n, 'fields', None) or [])
+            with_fields[str(n.name)] = bool(fl)
+    handlers = [n for n in nodes if type(n).__name__ in HANDLERS
+                and with_fields.get(str(getattr(n, 'shape', '') or '').split('.')[-1])]
+    if not handlers:
+        return []
+
+    written = set(_RUNTIME_BOUND_ROOTS) | set(_NOT_A_VARIABLE_READ)
+
+    def collect(node):
+        if node is None or isinstance(node, (int, float, bool)):
+            return
+        if isinstance(node, str):
+            if node.startswith('/') and '{{' in node:
+                for _seg in node.split('/'):
+                    _pm = _ROUTE_PARAM_SEG.match(_seg.strip())
+                    if _pm:
+                        written.add(_pm.group(1))
+            elif _SET_NAME.match(node):
+                written.add(node)
+            return
+        if isinstance(node, (list, tuple)):
+            for c in node:
+                collect(c)
+            return
+        if isinstance(node, dict):
+            for k, c in node.items():
+                collect(k)
+                collect(c)
+            return
+        if not is_dataclass(node) or type(node).__name__ in ('DottedName', 'Literal'):
+            return
+        for f in fields(node):
+            if f.name not in ('line', 'col', 'html'):
+                collect(getattr(node, f.name, None))
+
+    collect(getattr(program, 'statements', None) or [])
+
+    reads = []     # (name, line, shape)
+
+    def visit(node, line, parent, shape):
+        if node is None or isinstance(node, (str, int, float, bool)):
+            return
+        if isinstance(node, (list, tuple)):
+            for x in node:
+                visit(x, line, parent, shape)
+            return
+        if not is_dataclass(node) or type(node).__name__ in HANDLERS:
+            return      # a nested handler is judged against its own shape
+        line = getattr(node, 'line', 0) or line
+        if isinstance(node, DottedName):
+            parts = [str(p) for p in (node.parts or [])]
+            if len(parts) == 1 and parts[0] and parent in _VALUE_PARENTS \
+                    and parts[0] not in written and not _BARE_DATE_RE.fullmatch(parts[0]):
+                reads.append((parts[0], line, shape))
+            return
+        for f in fields(node):
+            visit(getattr(node, f.name, None), line, type(node).__name__, shape)
+
+    for h in handlers:
+        _shape = str(getattr(h, 'shape', '') or '').split('.')[-1]
+        _before = len(reads)
+        visit(getattr(h, 'body', None) or [], getattr(h, 'line', 0) or 0, None, _shape)
+        if any(type(s).__name__ == 'VerifySignatureDecl' for s in (getattr(h, 'body', None) or [])):
+            reads[_before:] = [r + ('signed',) for r in reads[_before:]]
+    if not reads:
+        return []
+    elsewhere = _names_set_on_other_pages(program)
+    errors, said = [], set()
+    for name, line, shape, *signed in reads:
+        if name in elsewhere or (name, shape) in said:
+            continue
+        said.add((name, shape))
+        if signed:
+            # A SIGNED ROUTE (0z33): a field the sender adds is accepted and kept in `request`.
+            errors.append(CompileError(
+                f"Line {line}: this handler reads `{name}`, and its shape `{shape}` does not declare it. "
+                f"This route verifies a signature, so a field the sender adds is accepted and kept in "
+                f"`request`, the raw inbound data; it is not bound as `{name}`, so this read can never "
+                f"see it.",
+                line,
+                hint=(f"Read the sender's field as `request.{name}`, or declare it in the shape:\n"
+                      f"        shape {shape}\n"
+                      f"            {name} as text\n"
+                      f"        shape: done"),
+                code="handler_reads_undeclared_field"))
+            continue
+        errors.append(CompileError(
+            f"Line {line}: this handler reads `{name}`, and its shape `{shape}` does not declare it and "
+            f"nothing in the program sets it. A request field its shape does not declare is never bound "
+            f"(a query parameter is passed by unread, a body field is refused), so this read can never see "
+            f"a value.",
+            line,
+            hint=(f"Declare it in the shape if the request carries it:\n"
+                  f"        shape {shape}\n"
+                  f"            {name} as text\n"
+                  f"        shape: done\n"
+                  f"or set `{name}` on a line above if it does not come from the request."),
+            code="handler_reads_undeclared_field"))
     return errors
 
 
@@ -10632,7 +11214,10 @@ def scan_write_field_outside_table_shape(program):
         fvs = [f for f in (items or []) if kind(f) == 'FieldValue']
         # An update's `where <field> is empty` names a field of the table too (MIOQL-EMPTY-UPDATE-01).
         named = [(str(f.name), f) for f in fvs] + [(str(w.field), w) for w in (items or [])
-                                                   if kind(w) == 'UpdateWhereEmpty']
+                                                   if kind(w) in ('UpdateWhereEmpty', 'UpdateDecrease')]
+        # An `only when` guard names a field of the table too (T1-CAS-INEQUALITY-GUARD).
+        named += [(str(getattr(g.clause, 'field', '')).split('.')[-1], g) for g in (items or [])
+                  if kind(g) == 'UpdateGuard']
         extra = [nm for nm, _f in named if nm not in declared and nm != 'id']
         if extra:
             line = next((getattr(f, 'line', 0) for nm, f in named if nm == extra[0]), 0) \
@@ -10641,6 +11226,257 @@ def scan_write_field_outside_table_shape(program):
                 f"Line {line}: " + table_shape_field_message(table, owner.get(table, ''), declared, extra, verb),
                 line=line))
     return errors
+
+
+_GUARD_NUMERIC_OPS = {'above': 'is above', 'below': 'is below', 'not_above': 'is not above',
+                      'not_below': 'is not below', 'between': 'is between', '>': '>', '<': '<',
+                      '>=': '>=', '<=': '<='}
+_GUARD_TEXT_OPS = {'contains': 'contains', 'starts': 'starts with', 'starts_with': 'starts with',
+                   'ends': 'ends with', 'ends_with': 'ends with'}
+_GUARD_MOMENT_OPS = {'before': 'is before', 'after': 'is after', 'older': 'is older than',
+                     'newer': 'is newer than', 'not_after': 'is not after', 'not_before': 'is not before'}
+
+
+def _guard_is_text(type_name):
+    """A declared type a guard's text words can run on: the text types, the reading a run gives too."""
+    return str(type_name).lower() in ('text', 'text.long', 'string')
+
+
+def scan_update_guard_forms(program):
+    """The conditional-update guard at check (T1-CAS-INEQUALITY-GUARD, RULED by Ron 2026-11-18), the
+    mirror of the refusals _compile_update_guards and _run_conditional_set give at run:
+      * `when nothing changed` on a block that is not an update (it asks an update's changed-row count);
+      * an update guarded by `only when` with no `match` (or `where <field> is empty`) to pick the row;
+      * `.decrease`, or an `only when` that compares numbers, on a field its table's shape declares as
+        something other than a number, or as encrypted (the database cannot compare or subtract a sealed
+        value inside the statement, and a guard checked anywhere else is not a guard)."""
+    from mohio_runtime_vocab import guard_numeric_kind
+    kind = lambda n: type(n).__name__
+    shaped = {}
+    for n in _all_nodes(program):
+        if kind(n) == 'ShapeDecl':
+            for tname, t in (getattr(n, 'tables', None) or {}).items():
+                shaped[str(tname)] = {str(getattr(f, 'name', '')): f for f in (getattr(t, 'fields', None) or [])}
+
+    def sealed(f):
+        for m in (getattr(f, 'modifiers', None) or []):
+            mt = getattr(m, 'modifier_type', None)
+            if mt == 'encrypt' or (mt == 'tag' and getattr(m, 'value', None) in ENFORCED_CLASSIFIERS):
+                return True
+        return False
+
+    def table_of(ref):
+        if kind(ref) == 'DbRef':
+            return str(getattr(ref, 'table', '') or '')
+        parts = [str(p) for p in (getattr(ref, 'parts', None) or [])]
+        return parts[1] if len(parts) >= 2 and parts[0] == 'db' else ''
+
+    errors = []
+    for n in _all_nodes(program):
+        handlers = getattr(n, 'handlers', None) or []
+        # `save ... unless <key> exists` answers it too (T1-SAVE-UNLESS-OUTCOME, 2026-11-19): the row
+        # was already there, so the save wrote nothing. A plain save always writes, so it never could.
+        if kind(n) == 'SaveBlock' and getattr(n, 'dedupe_fields', None):
+            continue
+        if kind(n) != 'UpdateBlock':
+            for h in handlers:
+                if kind(h) == 'WhenNothingChanged':
+                    ln = getattr(h, 'line', 0) or getattr(n, 'line', 0) or 0
+                    errors.append(CompileError(
+                        f"Line {ln}: `when nothing changed` asks whether a write changed nothing, and this "
+                        f"block always writes or never writes, so it would never have an answer.\n"
+                        f"Use it on an update, or on a save that may find its row already there:\n"
+                        f"    update db.accounts\n        match id to account.id\n        balance.decrease amount\n"
+                        f"        when nothing changed\n            give back [409] \"Insufficient funds\"\n    update: done\n"
+                        f"    save to db.bookings unless ref, slot exists\n        ref request.ref\n        slot request.slot\n"
+                        f"        when nothing changed\n            give back [409] \"Already booked\"\n    save: done",
+                        line=ln, code='nothing_changed_outside_update'))
+            continue
+        body = getattr(n, 'body', None) or []
+        guards = [b for b in body if kind(b) == 'UpdateGuard']
+        decreases = [b for b in body if kind(b) == 'UpdateDecrease']
+        ln = getattr(n, 'line', 0) or 0
+        if guards and not any(kind(b) in ('MatchClause', 'UpdateWhereEmpty') for b in body):
+            field = str(getattr(guards[0].clause, 'field', '') or 'id').split('.')[-1]  # SILENT-SHAPE-OK: only the example field shown in the message
+            errors.append(CompileError(
+                f"Line {ln}: this update has a `{guards[0].word}` guard and no `match`, so nothing picks the row: "
+                f"a guard checks the row a `match` names, and without one the update would rewrite every "
+                f"row that passes the guard.\n"
+                f"Name the row first, for example:\n    match id to account.id\n    {guards[0].word} "
+                f"{field} ...", line=ln, code='update_guard_without_match'))
+        fields = shaped.get(table_of(getattr(n, 'source', None))) or {}
+
+        def _is_moment_field(g):
+            _f = fields.get(str(g.clause.field).split('.')[-1])
+            return str(getattr(_f, 'type_name', '') or '').lower() == 'datetime'
+        # THE MOMENT WORDS (0z4 slice 4, 2026-11-27): `is between` on a declared datetime is a moment range, and
+        # the moment words need a declared datetime, as the runtime refuses them on anything else.
+        for g in guards:
+            if g.clause.condition in _GUARD_MOMENT_OPS:
+                fname = str(g.clause.field).split('.')[-1]
+                f = fields.get(fname)
+                if f is not None and getattr(f, 'type_name', None) and not _is_moment_field(g):
+                    bl = getattr(g, 'line', 0) or ln
+                    errors.append(CompileError(
+                        f"Line {bl}: `{g.word} {fname} {_GUARD_MOMENT_OPS[g.clause.condition]}` compares moments, "
+                        f"and `{fname}` is declared {f.type_name}, so the database cannot run it.\n"
+                        f"Declare `{fname} as datetime`, or compare it with `is`:  {g.word} {fname} is <value>",
+                        line=bl, code='update_guard_not_a_moment'))
+        uses = [(str(g.clause.field).split('.')[-1], _GUARD_NUMERIC_OPS[g.clause.condition], g)
+                for g in guards if g.clause.condition in _GUARD_NUMERIC_OPS
+                and not (g.clause.condition == 'between' and _is_moment_field(g))]
+        uses += [(str(g.clause.field).split('.')[-1], _GUARD_TEXT_OPS[g.clause.condition], g)
+                 for g in guards if g.clause.condition in _GUARD_TEXT_OPS]
+        uses += [(d.field, d.op, d) for d in decreases]
+        for fname, words, b in uses:
+            f = fields.get(fname)
+            if f is None:
+                continue
+            bl = getattr(b, 'line', 0) or ln
+            adjusts = words in ('decrease', 'increase')
+            text_word = words in _GUARD_TEXT_OPS.values()
+            gw = '' if adjusts else b.word   # an UpdateDecrease has no guard word, and none is shown for it
+            spelled = f"{fname}.{words}" if adjusts else f"{gw} {fname} {words}"
+            if sealed(f):
+                errors.append(CompileError(
+                    f"Line {bl}: `{spelled}` needs the database to {'add to' if words == 'increase' else 'subtract from' if adjusts else 'compare'} "
+                    f"`{fname}` inside the update, and `{fname}` is stored encrypted, so it cannot.\n"
+                    + (f"Write its new value instead:  {fname} <value>" if adjusts else
+                       f"Guard it with equality instead:  {gw} {fname} is <value>"),
+                    line=bl, code='update_guard_sealed_field'))
+            elif text_word and getattr(f, 'type_name', None) and not _guard_is_text(f.type_name):
+                errors.append(CompileError(
+                    f"Line {bl}: `{spelled}` compares text, and `{fname}` is declared "
+                    f"{f.type_name}, so the database cannot run it.\n"
+                    f"Compare it with `is` or `is not` instead:\n"
+                    f"    {gw} {fname} is <value>",
+                    line=bl, code='update_guard_not_text'))
+            elif not text_word and getattr(f, 'type_name', None) and not guard_numeric_kind(f.type_name):
+                errors.append(CompileError(
+                    f"Line {bl}: `{spelled}` works on a number, and `{fname}` is declared "
+                    f"{f.type_name}, so the database cannot run it.\n"
+                    + (f"Write its new value instead:  {fname} <value>" if adjusts else
+                       f"Compare it with `is` or `is not`:  {gw} {fname} is <value>"),
+                    line=bl, code='update_guard_not_a_number'))
+    return errors
+
+
+def scan_update_empty_test_untyped(program):
+    """`is empty` ON A FIELD NO SHAPE TYPES, in an update (0z2, RULED 2026-11-24; T1-EMPTY-TEST-UNTYPED-NUMBER).
+    A WARNING: the run reads the column's real type from the database, so the update is right as written;
+    this teaches declaring the type, which settles the test at check on every engine."""
+    kind = lambda n: type(n).__name__
+    shaped = {}
+    for n in _all_nodes(program):
+        if kind(n) == 'ShapeDecl':
+            for tname, t in (getattr(n, 'tables', None) or {}).items():
+                shaped[str(tname)] = {str(getattr(f, 'name', '')): f for f in (getattr(t, 'fields', None) or [])}
+
+    def table_of(ref):
+        if kind(ref) == 'DbRef':
+            return str(getattr(ref, 'table', '') or '')
+        parts = [str(p) for p in (getattr(ref, 'parts', None) or [])]
+        return parts[1] if len(parts) >= 2 and parts[0] == 'db' else ''
+
+    warnings = []
+    for n in _all_nodes(program):
+        if kind(n) != 'UpdateBlock':
+            continue
+        body = getattr(n, 'body', None) or []
+        ln = getattr(n, 'line', 0) or 0
+        fields = shaped.get(table_of(getattr(n, 'source', None))) or {}
+        # `is empty` ON A FIELD NO SHAPE TYPES (0z2, RULED 2026-11-24; T1-EMPTY-TEST-UNTYPED-NUMBER). It runs:
+        # the column's real type is read from the database at run, so text is empty when blank and a number
+        # only when it holds nothing. A WARNING, not a refusal (a shape-less `where note is empty` on text is
+        # the ruled reading): it teaches declaring the type, which settles the test at check on every engine.
+        # A shaped table that lacks the field is refused already (scan_write_field_outside_table_shape).
+        for b in body:
+            if kind(b) == 'UpdateWhereEmpty':
+                fname, spoken = str(b.field), f"where {b.field} is empty"
+            elif kind(b) == 'UpdateGuard' and getattr(b.clause, 'condition', None) in ('empty', 'not_empty'):
+                fname = str(b.clause.field).split('.')[-1]
+                spoken = f"{b.word} {fname} is {'empty' if b.clause.condition == 'empty' else 'not empty'}"
+            else:
+                continue
+            f = fields.get(fname)
+            if (fields and f is None) or (f is not None and getattr(f, 'type_name', None)):
+                continue
+            bl = getattr(b, 'line', 0) or ln
+            tname = table_of(getattr(n, 'source', None)) or '<table>'  # SILENT-SHAPE-OK: only the example table shown in the hint
+            warnings.append(CompileWarning(
+                f"Line {bl}: `{spoken}` tests a field no shape gives a type, so whether it means blank text "
+                f"or no value at all is read from the database when the update runs. Declare the field's type "
+                f"in the shape, and the test is settled here, the same on every engine.",
+                bl,
+                f"For example:\n    shape Store\n        {tname} as table\n            {fname} as <type>\n"
+                f"    shape: done",
+                code='update_empty_test_untyped'))
+    return warnings
+
+
+def scan_update_new_column(program):
+    """An update that writes a field no other line of the program writes to that shapeless table, a likely
+    typo (RULED by Ron 2026-11-23, 0z16: a WARNING, not a refusal). A table with no shape takes every column its
+    program's writes name (HC-122, RULED 2026-10-08), so `balnce 5` in an update adds a column `balnce` and
+    leaves `balance` alone, with no error. The column is still created; the warning names it first. Judged only
+    for a table this program also saves to (otherwise its columns come from somewhere this file cannot see),
+    and never for a table `save all` writes (its fields come from data, not lines). A shaped table refuses an
+    undeclared field at check already."""
+    kind = lambda n: type(n).__name__
+
+    def table_of(ref):
+        if kind(ref) == 'DbRef':
+            return str(getattr(ref, 'table', '') or '')
+        parts = [str(p) for p in (getattr(ref, 'parts', None) or [])]
+        return parts[1] if len(parts) >= 2 and parts[0] == 'db' else ''
+
+    shaped, saved, known, bulk, updates = set(), set(), {}, set(), []
+    for n in _all_nodes(program):
+        k = kind(n)
+        if k == 'ShapeDecl':
+            shaped.update(str(t) for t in (getattr(n, 'tables', None) or {}))
+        elif k in ('SaveBlock', 'SaveOrUpdateBlock'):
+            t = table_of(getattr(n, 'target', None)) or table_of(getattr(n, 'source', None))
+            if t:
+                saved.add(t)
+                known.setdefault(t, set()).update(str(getattr(f, 'name', '')) for f in (getattr(n, 'fields', None)
+                                                                                         or []))
+                m = getattr(n, 'match', None)
+                for mc in (m if isinstance(m, list) else [m] if m is not None else []):
+                    known[t].add(str(getattr(mc, 'field', '')).split('.')[-1])
+                known[t].update(str(d) for d in (getattr(n, 'dedupe_fields', None) or []))
+        elif k == 'SaveAllBlock':
+            t = table_of(getattr(n, 'target', None)) or table_of(getattr(n, 'source', None))
+            if t:
+                bulk.add(t)
+        elif k == 'UpdateBlock':
+            t = table_of(getattr(n, 'source', None))
+            if t:
+                updates.append((t, n))
+    out, said = [], set()
+    for t, n in updates:
+        if t in shaped or t not in saved or t in bulk:
+            continue
+        cols = known.get(t, set()) | {'id'}
+        for b in (getattr(n, 'body', None) or []):
+            if kind(b) == 'MatchClause':
+                cols.add(str(getattr(b, 'field', '')).split('.')[-1])
+        for b in (getattr(n, 'body', None) or []):
+            name = str(getattr(b, 'name', '') if kind(b) == 'FieldValue' else
+                       getattr(b, 'field', '') if kind(b) == 'UpdateDecrease' else '')
+            if not name or name in cols or (t, name) in said:
+                continue
+            said.add((t, name))
+            ln = getattr(b, 'line', 0) or getattr(n, 'line', 0) or 0
+            near = sorted(c for c in cols if c and c != 'id')
+            out.append(CompileWarning(
+                f"Line {ln}: this update writes `{name}` to db.{t}, and no save in this program writes `{name}` "
+                f"there, so db.{t} gets a new column `{name}` (a table without a shape takes every column its writes "
+                f"name). If `{name}` is a typo, fix it"
+                + (f"; db.{t} is written with {', '.join(near)}" if near else "")
+                + f". To keep the table's columns fixed, declare a shape for db.{t}.",
+                ln, code="update_new_column"))
+    return out
 
 
 def scan_upload_zone_ambiguous(program):
@@ -10747,6 +11583,7 @@ def _same_path_two_classes(program):
     return found
 
 
+@_pass_fact
 def _declared_sector(program):
     for n in _all_nodes(program):
         if type(n).__name__ == 'SectorDecl':
@@ -10965,6 +11802,7 @@ def _flow_destinations(map_decl):
     return out
 
 
+@_pass_fact
 def sector_idempotency(program):
     """What a named sector makes of each `listen for` (the one predicate, read by check and by run):
     {'sector': as written or None, 'auto': [(route, what, line, via)], 'other': [route],
@@ -11411,12 +12249,302 @@ def scan_outcome_lookups(program):
     return errors
 
 
+def scan_when_form_not_answered(program):
+    """A comparison form in a `when` that the runtime does not answer refuses at check, never at run (found
+    2026-11-17: `when deadline is after now` checked clean and answered 500). The forms answered are one
+    table the interpreter answers from (mohio_runtime_vocab.WHEN_FORMS_ANSWERED). A form declared and not
+    built names itself; a form in neither table is a new grammar form nobody wired, and refuses too. A
+    `where` the query does not run (`matches`) refuses the same way."""
+    from lark import Tree
+    from mohio_runtime_vocab import WHEN_FORMS_ANSWERED, WHEN_FORMS_NOT_BUILT, WHERE_CONDITIONS_NOT_BUILT
+    errors = []
+    seen = set()
+    for node in _all_nodes(program):
+        kind = type(node).__name__
+        if kind in ('WhereClause', 'AndClause'):
+            cond = getattr(node, 'condition', None)
+            if cond in WHERE_CONDITIONS_NOT_BUILT:
+                words, fix = WHERE_CONDITIONS_NOT_BUILT[cond]
+                line = getattr(node, 'line', 0) or 0
+                _field = getattr(node, 'field', '') or 'value'  # SILENT-SHAPE-OK: the name shown in the message
+                errors.append(CompileError(
+                    f"`{words}` in a `where` is declared in the grammar but not built in this release, so "
+                    f"`where {_field} {words} ...` would refuse at run. It refuses here instead.",
+                    line, fix, 'where_matches_not_built'))
+            continue
+        for f in fields(node):
+            v = getattr(node, f.name, None)
+            if not isinstance(v, Tree) or not str(v.data).startswith('wc_') or id(v) in seen:
+                continue
+            seen.add(id(v))
+            form = str(v.data)
+            if form in WHEN_FORMS_ANSWERED:
+                continue
+            line = getattr(node, 'line', 0) or getattr(getattr(v, 'meta', None), 'line', 0) or 0
+            if form in WHEN_FORMS_NOT_BUILT:
+                words, fix = WHEN_FORMS_NOT_BUILT[form]
+                errors.append(CompileError(
+                    f"`{words}` in a `when` is declared in the grammar but not built in this release, so "
+                    f"this test would refuse at run. It refuses here instead.",
+                    line, fix, 'when_form_not_built'))
+            else:
+                errors.append(CompileError(
+                    f"this `when` uses the comparison form `{form}`, which the runtime does not answer, so it "
+                    f"would refuse at run. It refuses here instead. This is a Mohio fault worth reporting.",
+                    line, "Write the test another way, for example with `is`, `is above` or `is below`.",
+                    'when_form_not_built'))
+    return errors
+
+
+def _between_bound(node):
+    """A range bound as (kind, value, is_a_whole_day, as_written), or None when it is not a literal this check
+    can judge (a runtime value, a text word, an expression). Numbers compare as numbers; a bare date, a quoted
+    date and a quoted moment compare as moments, read the way the query reads them (an offset moved to UTC)."""
+    import datetime
+    from decimal import Decimal
+    kind = type(node).__name__
+    if kind == 'Literal' and getattr(node, 'literal_type', None) == 'number':
+        return ('number', Decimal(str(node.value)), False, str(node.value))   # a parsed number literal
+    if kind == 'DatetimeExpr' and getattr(node, 'date', None):
+        written = str(node.date) + ('T' + str(node.time) if getattr(node, 'time', None) else '')
+        text = written
+    elif kind == 'Literal' and getattr(node, 'literal_type', None) == 'string':
+        text = str(node.value)
+        written = '"' + text + '"'
+    else:
+        return None   # not a literal this check can judge (a runtime value, an expression): left to the run
+    # A date that does not parse (2026-13-45) answers None, NOT JUDGED: this check only ever refuses, so not
+    # judging leaves the program exactly as it was, and the date is the run's to refuse or answer.
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
+        try:
+            d = datetime.date.fromisoformat(text)
+        except ValueError:
+            return None
+        return ('moment', datetime.datetime(d.year, d.month, d.day), True, written)
+    try:
+        when = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None   # quoted text that is not a moment (`"bob"`): text ordering is T1-TEXT-ORDERING-RETURNS-NOTHING
+    if when.tzinfo is not None:
+        when = when.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return ('moment', when, False, written)
+
+
+def _empty_range(lo_bound, hi_bound):
+    """True when no value can lie in [lo, hi]: the same test the runtime runs, so a date-only high bound
+    stands for its whole day (`between "2026-06-30T09:00:00" and "2026-06-30"` is a real range)."""
+    import datetime
+    if lo_bound is None or hi_bound is None or lo_bound[0] != hi_bound[0]:
+        return False
+    lo, hi, hi_day = lo_bound[1], hi_bound[1], hi_bound[2]
+    if hi_day:
+        hi = hi + datetime.timedelta(days=1, microseconds=-1)
+    return lo > hi
+
+
+def _refuse_reversed_range(errors, subject, lo_node, hi_node, line, consequence):
+    lo, hi = _between_bound(lo_node), _between_bound(hi_node)
+    if _empty_range(lo, hi):
+        errors.append(CompileError(
+            f"`{subject} is between {lo[3]} and {hi[3]}` puts the higher bound first, so no value can lie "
+            f"between them: {consequence}, with no error.",
+            line, f"Write the lower bound first: `{subject} is between {hi[3]} and {lo[3]}`.",
+            'between_bounds_reversed'))
+
+
+def _plain_number(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    return str(int(f)) if f == int(f) else str(v)
+
+
+def _reversed_field(name, lo, hi, line):
+    return CompileError(
+        f"field `{name}` has `min {lo} max {hi}`, so no value can pass it.",
+        line, f"Write the smaller number first: `min {hi} max {lo}`.", 'between_bounds_reversed')
+
+
+def scan_between_reversed_literals(program):
+    """A range written high bound first refuses at check (T1-BETWEEN-REVERSED-LITERAL-BOUNDS, RULED by Ron
+    2026-11-20). `is between 50 and 1` matched nothing on every engine and said nothing; in an update guard it
+    answered `nothing changed` every time. Judged only when BOTH bounds are literals: a runtime bound cannot be
+    known before the run and is left alone. The same shape, folded in with the same message: a shape field's
+    `min`/`max`, a miovalidate `between` or `length ... to`, and `random.number between`, whose reversed range
+    raised and was replaced by a number from 0 to 100."""
+    from lark import Tree, Token
+    errors = []
+    seen = set()
+    guard_clauses = {id(getattr(n, 'clause', None)) for n in _all_nodes(program)
+                     if type(n).__name__ == 'UpdateGuard'}
+    for node in _all_nodes(program):
+        kind = type(node).__name__
+        if kind in ('WhereClause', 'AndClause') and getattr(node, 'condition', None) == 'between':
+            line = getattr(node, 'line', 0) or getattr(node.value, 'line', 0) or 0
+            consequence = ("this update would change nothing, every time, and answer `nothing changed`"
+                           if id(node) in guard_clauses else "this filter matches no row")
+            _refuse_reversed_range(errors, node.field, node.value, node.value2, line, consequence)
+            continue
+        if kind == 'RandomValue' and getattr(node, 'kind', '') == 'number':
+            lo, hi = getattr(node, 'min_val', None), getattr(node, 'max_val', None)
+            if lo is not None and hi is not None and float(lo) > float(hi):
+                errors.append(CompileError(
+                    f"`random.number between {_plain_number(lo)} and {_plain_number(hi)}` puts the higher bound "
+                    f"first, so there is no number to pick.",
+                    getattr(node, 'line', 0) or 0,
+                    f"Write the lower bound first: `random.number between {_plain_number(hi)} and "
+                    f"{_plain_number(lo)}`.", 'between_bounds_reversed'))
+            continue
+        if kind == 'ShapeField':
+            lo = hi = None
+            for m in (getattr(node, 'modifiers', None) or []):
+                mt = getattr(m, 'modifier_type', '')
+                if mt == 'minmax' and isinstance(m.value, (tuple, list)) and len(m.value) == 2:
+                    lo, hi = m.value
+                elif mt == 'min':
+                    lo = m.value
+                elif mt == 'max':
+                    hi = m.value
+            try:
+                if lo is not None and hi is not None and lo > hi:
+                    errors.append(_reversed_field(node.name, lo, hi, getattr(node, 'line', 0) or 0))
+            except TypeError:
+                pass  # SILENT-SHAPE-OK: a min and max of different kinds is the type check's refusal, not this one's
+            continue
+        if kind == 'MiovalidateRule':
+            for mod in (getattr(node, 'modifiers', None) or []):
+                if not isinstance(mod, dict):
+                    continue
+                if mod.get('kind') in ('between', 'length') and mod.get('min') is not None \
+                        and mod.get('max') is not None and mod['min'] > mod['max']:
+                    words = 'between {} and {}' if mod['kind'] == 'between' else 'length {} to {}'
+                    errors.append(CompileError(
+                        f"`check {node.field_name} ... {words.format(mod['min'], mod['max'])}` puts the higher "
+                        f"bound first, so no value can pass it.",
+                        getattr(node, 'line', 0) or 0,
+                        f"Write the lower bound first: `{words.format(mod['max'], mod['min'])}`.",
+                        'between_bounds_reversed'))
+            continue
+        for f in fields(node):
+            v = getattr(node, f.name, None)
+            if isinstance(v, Tree) and v.data == 'wc_between' and id(v) not in seen:
+                seen.add(id(v))
+                parts = [c for c in v.children if not isinstance(c, Token)]
+                if len(parts) == 3:
+                    subject = '.'.join(getattr(parts[0], 'parts', None) or [str(parts[0])])
+                    line = getattr(node, 'line', 0) or getattr(parts[1], 'line', 0) or 0
+                    _refuse_reversed_range(errors, subject, parts[1], parts[2], line,
+                                           "this test is false for every value")
+    return errors
+
+
+_ORDER_NUMBER_WORDS = ('above', 'below', 'not_above', 'not_below')
+# The symbols in a `where` order the same way and refuse the same way (0z10, RULED by Ron 2026-11-21): on
+# text they compared by code point, a collation nobody declared.
+_ORDER_SYMBOLS = ('>', '<', '>=', '<=')
+_TEXT_TYPES = ('text', 'text.long', 'string')
+_MOMENT_TYPES = ('date', 'datetime')
+
+
+def _literal_order_kind(node):
+    """'number', 'moment' or 'text' for a literal bound, or None for a value known only at run."""
+    import datetime
+    kind = type(node).__name__
+    if kind == 'Literal' and getattr(node, 'literal_type', None) == 'number':
+        return 'number'
+    if kind == 'DatetimeExpr' and getattr(node, 'date', None):
+        return 'moment'
+    if kind != 'Literal' or getattr(node, 'literal_type', None) != 'string':
+        return None   # a runtime value: the run refuses it if it is text
+    text = str(node.value)
+    try:
+        float(text)
+        return 'number'
+    except ValueError:
+        pass  # SILENT-SHAPE-OK: not a number, so the next test asks whether it is a moment
+    try:
+        datetime.datetime.fromisoformat(text)
+        return 'moment'
+    except ValueError:
+        return 'text'
+
+
+def scan_text_ordering(program):
+    """An ordering word on text refuses at check where the text is known before the run
+    (T1-TEXT-ORDERING-RETURNS-NOTHING, RULED by Ron 2026-11-20: refuse, ship first). `where name is above "a"`
+    matched no row and said nothing. Refused here: a literal text bound on `is above` / `is below` / `is not
+    above` / `is not below` / `is between`, a field an `as table` shape declares as text, and the number words
+    on a literal moment or a field declared as a date (the moment words are `is after` / `is before`). A bound
+    held in a variable, and a field no shape types, are the run's to refuse, by the value they hold."""
+    errors = []
+    col_types = resolve_declared_col_types(program)
+    # An encrypted field refuses any ordering at run (encrypted_field_not_rangeable), for a reason that
+    # outlives this one: ciphertext has no order even once text does. That refusal speaks, not this one.
+    sealed, loose_enc = _sealed_and_encrypted(program)
+    connections = {'db'} | {str(n.name) for n in _all_nodes(program)
+                            if type(n).__name__ == 'ConnectDecl' and getattr(n, 'name', None)}
+    find_table = {}
+    for n in _all_nodes(program):
+        if type(n).__name__ == 'FindBlock':
+            table = _single_read_table(getattr(n, 'source', None), connections)
+            for c in (getattr(n, 'body', None) or []):
+                find_table[id(c)] = str(table) if table else None
+    for node in _all_nodes(program):
+        if type(node).__name__ not in ('WhereClause', 'AndClause'):
+            continue
+        op = str(getattr(node, 'condition', '') or '')
+        if op not in _ORDER_NUMBER_WORDS and op not in _ORDER_SYMBOLS and op != 'between':
+            continue
+        field = str(getattr(node, 'field', '') or '')
+        _bare = field.split('.')[-1]
+        if _bare in loose_enc or _bare in sealed.get(find_table.get(id(node)) or '', set()):
+            continue
+        words = _FILTER_WORDS.get(op, op)
+        line = getattr(node, 'line', 0) or getattr(getattr(node, 'value', None), 'line', 0) or 0
+        _lp = f"Line {line}: " if line else ""
+        bounds = [getattr(node, 'value', None)] + ([getattr(node, 'value2', None)] if op == 'between' else [])
+        kinds = [_literal_order_kind(b) for b in bounds]
+        declared = str((col_types.get(find_table.get(id(node)) or '', {}) or {}).get(field.split('.')[-1], '')
+                       or '').lower()
+        # A declared field against a literal of another kind is the kind check refusal (scan_value_kinds_known), so
+        # a declared type speaks here only when no literal bound already gives that answer.
+        if 'text' in kinds or (declared in _TEXT_TYPES and 'number' not in kinds and 'moment' not in kinds):
+            why = (f"`{field}` is declared as text" if declared in _TEXT_TYPES
+                   else f"its bound {next(_literal_shown(b) for b, k in zip(bounds, kinds) if k == 'text')} is text")
+            # T1-TEXT-ALPHABETICAL-ORDER: text is not ordered yet; this is the deferral the refusal names.
+            errors.append(CompileError(
+                f"{_lp}`{field} {words}` orders text: {why}. Mohio does not put text in order yet, so it refuses "
+                f"rather than {'order it by character code' if op in _ORDER_SYMBOLS else 'match nothing'}. "
+                f"Alphabetical order is planned, with one order on every database.",
+                line,
+                f"To match text, use `where {field} is \"...\"`, `contains` or `starts with`. To order, compare a "
+                f"number or a date field.", 'text_ordering_not_built'))
+        elif (op in _ORDER_NUMBER_WORDS or op in _ORDER_SYMBOLS) and ('moment' in kinds or (declared in _MOMENT_TYPES and 'number' not in kinds)):
+            errors.append(CompileError(
+                f"{_lp}`{field} {words}` compares numbers, and "
+                + (f"`{field}` is declared as a {declared}" if declared in _MOMENT_TYPES else "its bound is a moment")
+                + ", so nothing would be compared.",
+                line,
+                f"Order moments with the moment words: `where {field} is after 2000-01-01` or `where {field} is "
+                f"before 2000-01-01`.", 'moment_ordered_as_number'))
+    return errors
+
+
+def _literal_shown(node):
+    return '"' + str(node.value) + '"'
+
+
 ERROR_SCANS = (
     scan_outcome_lookups,
+    scan_when_form_not_answered,
+    scan_between_reversed_literals,
+    scan_text_ordering,
     scan_route_idempotency,
     scan_not_idempotent_line,
     scan_suppress_lines,
     scan_connect_name_twice,
+    scan_connection_name_target_mismatch,
     scan_paginate_without_page_size,
     scan_match_to_empty_word,
     scan_same_path_two_classes_refused,
@@ -11430,6 +12558,7 @@ ERROR_SCANS = (
     scan_required_certified_sector,
     scan_give_back_as_word,
     scan_handler_reads_file_level_name,
+    scan_handler_reads_undeclared_request_field,
     scan_unwired,
     scan_unreachable,
     scan_sign_in_outside_password_match,
@@ -11443,6 +12572,7 @@ ERROR_SCANS = (
     scan_secret_egress,
     scan_save_from_record_undeclared,
     scan_write_field_outside_table_shape,
+    scan_update_guard_forms,
     scan_outbound_call_in_transaction,
     scan_grant_role_client_source,
     scan_raw_sql_writes_classified_field,
@@ -11510,6 +12640,7 @@ ERROR_SCANS = (
     scan_bare_random_intrinsic,
     scan_mixed_connector_chain,
     scan_ai_decide_declared_but_never_invoked,
+    scan_ai_explain_undeclared,
     scan_webhook_unverified_error,
     scan_webhook_secret_rotation,
     scan_bare_now_uuid_as_value,
@@ -12497,13 +13628,12 @@ _BRANCHING_NODES = ('CheckBlock', 'UnlessBlock', 'CheckWhen', 'OtherwiseClause')
 def scan_refuse_after_unwrapped_write(program):
     """A handler that can refuse AFTER a write that no transaction covers is warned at check.
 
-    RULED by Ron, 2026-10-06 (day 2, item 3). A handler with ONE write runs it alone (a single
-    write is atomic by itself, and the runtime does not wrap it, on purpose); a handler with its
-    own `transaction` manages its own boundary. In either, a write outside a transaction commits
-    the moment it runs, so a later `give back [4xx/5xx]` or `require role` answers with a refusal
-    while the row it would have refused is already saved. A handler with two or more writes and no
-    transaction of its own is wrapped by the runtime and rolls back on a refusal, so it is not
-    warned. Read conservatively, so the warning is never noise:
+    RULED by Ron, 2026-10-06 (day 2, item 3), narrowed by 0v (2026-11-24): the runtime now wraps every
+    writing handler and rolls it back on a refusal, so only two kinds are warned. A handler with its own
+    `transaction` manages its own boundary, and a write outside it commits the moment it runs; and on
+    MongoDB a single write runs alone, since no program transaction exists there yet. In either, a later
+    `give back [4xx/5xx]` or `require role` answers with a refusal while the row it would have refused is
+    already saved. Read conservatively, so the warning is never noise:
       - a refusal inside the write's OWN on.failure is the write failing, not a later refusal;
       - a refusal in a different branch of the same `check` as the write cannot follow it.
     Whether per-handler atomicity should change is recorded as a post-tag design question.
@@ -12544,11 +13674,35 @@ def scan_refuse_after_unwrapped_write(program):
             return int(st.strip())
         return None     # a computed status is not known at check, so it is not read as a refusal
 
+    # SINCE 0v (RULED by Ron 2026-11-24) THE RUNTIME WRAPS EVERY WRITING HANDLER, one write included, so a
+    # refusal after it rolls it back. Two cases are still not wrapped and are still warned: a handler that
+    # opens its own transaction (a write outside it commits as it runs), and one write on MongoDB, where no
+    # program transaction exists yet (T1-MONGO-PROGRAM-TRANSACTION). A connect with no `as` names its engine
+    # only at run, so one there is not read as MongoDB.
+    _mongo = [False]
+
+    def _find_mongo(x):
+        if x is None or isinstance(x, (str, int, float, bool)):
+            return
+        if isinstance(x, (list, tuple)):
+            for c in x:
+                _find_mongo(c)
+            return
+        if not is_dataclass(x):
+            return
+        if type(x).__name__ == 'ConnectDecl' and str(getattr(x, 'driver', None)
+                                                     or getattr(x, 'connect_type', '') or '').lower() in ('mongodb', 'mongo'):
+            _mongo[0] = True
+            return
+        for f in fields(x):
+            _find_mongo(getattr(x, f.name, None))
+    _find_mongo(program)
+
     for handler in (getattr(program, 'statements', None) or []):
         if not isinstance(handler, TOP_HANDLER_TYPES):
             continue
         count, own = profile(handler)
-        if count == 0 or (count >= 2 and not own):
+        if count == 0 or (not own and (count >= 2 or not _mongo[0])):
             continue            # nothing written, or the runtime wraps it atomically
         writes, refusals = [], []
 
@@ -12594,15 +13748,19 @@ def scan_refuse_after_unwrapped_write(program):
             rline = getattr(r, 'line', 0) or 0
             what = (f"`give back [{_status(r)}]`" if type(r).__name__ == 'GiveBackStmt'
                     else "`require role`")
+            if own:
+                why = "The write is not inside the handler's own transaction"
+                fix = (f"Check first, then write: move the test that refuses (line {rline}) above "
+                       f"the write. Or move the write into the transaction, so the refusal undoes "
+                       f"it:\n    transaction\n        ...\n    transaction: done")
+            else:
+                why = "This program connects MongoDB, which runs no request transaction yet"
+                fix = (f"Check first, then write: move the test that refuses (line {rline}) above "
+                       f"the write.")
             warnings.append(CompileWarning(
                 f"This handler writes at line {wline} and can still refuse at line {rline} "
-                f"({what}). The write is not inside a transaction, so the refusal answers while the "
-                f"row is already saved.",
-                line=wline,
-                hint=(f"Check first, then write: move the test that refuses (line {rline}) above "
-                      f"the write. Or wrap the write and the test in one transaction, so the "
-                      f"refusal undoes the write:\n"
-                      f"    transaction\n        ...\n    transaction: done"), code="refuse_after_unwrapped_write"))
+                f"({what}). {why}, so the refusal answers while the row is already saved. Move the refusal above the write.",
+                line=wline, hint=fix, code="refuse_after_unwrapped_write"))
             break
     return warnings
 
@@ -12716,6 +13874,7 @@ def _static_target_name(target):
     return None
 
 
+@_pass_fact
 def resolve_loose_unique(program):
     """Resolve where every LOOSE `unique` field's shape is written, so plain-shape `unique` can land
     a real database index -- the plain-shape counterpart of `<name> as table` unique. This is the
@@ -13105,6 +14264,7 @@ _FILTER_WORDS = {
 }
 
 
+@_pass_fact
 def _sealed_and_encrypted(program):
     """({table: sealed column names}, loose encrypted field names), read the way the runtime
     registers them: a table column is sealed by `sec.encrypt` or an enforced classification tag (its
@@ -13162,15 +14322,16 @@ def scan_find_filter_runs_in_app(program):
     from mohio_runtime_vocab): a range or text filter is pushed only on a field an `as table` shape
     declares with a type that operator works on (a number for a range, text for contains / starts.with
     / ends.with / is empty / is not), not sealed and not encrypted by name; a `match any` or `no.match`
-    group is pushed only when every field it names is; MongoDB runs none of them natively.
+    group is pushed only when every field it names is. MongoDB pushes a range or text filter by the
+    same rules (T2-MONGO-RANGE-FILTER-PUSHDOWN, 2026-11-19) and runs no group natively.
     NOT SEEN HERE, so not named: a type the database's own column register supplies for a field this
     program does not declare (the runtime may then push it), a bound that is not a plain number at run
     (a variable that holds text keeps that one filter in the app), an engine chosen by the address at
-    run when `connect` names none (a mongodb:// address keeps every filter in the app), and a held
+    run when `connect` names none (a mongodb:// address keeps a group in the app), and a held
     list (it has no database). A range or text filter on an encrypted field is refused, not run in
     the app, so it is not named here either."""
     from mohio_runtime_vocab import (SQL_NUMERIC_PUSHABLE, SQL_TEXT_PUSHABLE, pushdown_numeric_kind,
-                                     pushdown_text_kind)
+                                     pushdown_text_kind, SQL_MOMENT_PUSHABLE, pushdown_moment_kind)
     drivers = {'db': ''}
     finds = []
 
@@ -13223,10 +14384,7 @@ def scan_find_filter_runs_in_app(program):
                     continue                    # refused at run (encrypted_field_not_rangeable), not run in the app
                 what = f"`{fld} {_FILTER_WORDS.get(op, op)}`"
                 ftype = types.get(fld)
-                if mongo:
-                    in_app.append((what, f"{shown_src} is a MongoDB connection, which runs only equality "
-                                         f"matches natively"))
-                elif ftype is None:
+                if ftype is None:
                     in_app.append((what, f"no `as table` shape declares `{fld}` on {shown_src} with a type"))
                     loose_named.append(fld)
                 elif fld in loose_enc:
@@ -13235,12 +14393,17 @@ def scan_find_filter_runs_in_app(program):
                     continue
                 elif pushdown_text_kind(ftype) and op in SQL_TEXT_PUSHABLE:
                     continue
-                else:
+                elif pushdown_moment_kind(ftype) and op in SQL_MOMENT_PUSHABLE and not mongo:
+                    continue            # 0z4 slice 3: a moment word on a declared datetime runs in the database
+                elif op in SQL_TEXT_PUSHABLE or op in SQL_NUMERIC_PUSHABLE:
                     in_app.append((what, f"`{fld}` is declared `{ftype}`, and the database runs "
                                          f"`{_FILTER_WORDS.get(op, op)}` only on "
-                                         + ("text" if op in SQL_TEXT_PUSHABLE else
-                                            "a number" if op in SQL_NUMERIC_PUSHABLE else
-                                            "no declared type")))
+                                         + ("text" if op in SQL_TEXT_PUSHABLE else "a number")))
+                else:
+                    # A word no engine runs in the database at all (a moment, a length). This used to say
+                    # the database ran it "only on no declared type", which is not so on any type.
+                    in_app.append((what, f"`{fld}` is declared `{ftype}`, and no engine runs "
+                                         f"`{_FILTER_WORDS.get(op, op)}` in the database in this release"))
             elif ck == 'TimespanRef':
                 in_app.append((f"`timespan {getattr(c, 'name', '')}`",
                                "a date range runs in the app on every engine"))
@@ -13248,8 +14411,9 @@ def scan_find_filter_runs_in_app(program):
                 group = 'match any' if ck == 'MatchAnyBlock' else 'no.match'
                 gf = [str(f).split('.')[-1] for f, _v in (getattr(c, 'pairs', None) or [])]
                 if mongo:
-                    in_app.append((f"the `{group}` group", f"{shown_src} is a MongoDB connection, which "
-                                                         f"runs only equality matches natively"))
+                    in_app.append((f"the `{group}` group", f"{shown_src} is a MongoDB connection, and a "
+                                                         f"`{group}` group does not run in MongoDB in this "
+                                                         f"release"))
                     continue
                 bad = [f for f in dict.fromkeys(gf) if not types.get(f) or f in loose_enc]
                 if bad:
@@ -13581,7 +14745,37 @@ def scan_default_not_on_ungoverned_save(program):
     return warnings
 
 
+# A TIMESPAN'S `end` WILL INCLUDE ITS OWN MOMENT (0z11, RULED by Ron 2026-11-21). `between` keeps both of its
+# ends; `end` leaves its moment out today, as `until` does. The ruling makes `end` inclusive, matching `between`,
+# with `until` staying exclusive, and ships this warning for one release first, so no running program changes
+# meaning without its author being told: every `end` line is named, with the spelling that keeps today's answer.
+# The flip itself is T1-TIMESPAN-END-INCLUSIVE.
+def scan_timespan_end_becomes_inclusive(program):
+    out = []
+    for n in _all_nodes(program):
+        if type(n).__name__ != 'TimespanAnchor' or getattr(n, 'anchor_type', '') != 'end':
+            continue
+        de = getattr(n, 'datetime_expr', None)
+        if type(de).__name__ == 'DatetimeExpr' and getattr(de, 'date', None):
+            bound = str(de.date) + (' at ' + str(de.time) if getattr(de, 'time', None) else '')   # as written
+        else:
+            bound = 'now'
+        line = getattr(n, 'line', 0) or 0
+        out.append(CompileWarning(
+            f"Line {line}: `end {bound}` leaves {bound} itself out of the timespan today, and from the next "
+            f"release `end` includes it, the way `between` keeps both of its ends.",
+            line=line,
+            hint=(f"To keep leaving it out after the change, write `until {bound}`. To include it, keep `end "
+                  f"{bound}`, or write the window as `between <start> and {bound}`."),
+            code="timespan_end_becomes_inclusive"))
+    return out
+
+
 WARNING_SCANS = (
+    scan_undeclared_top_level_reads,
+    scan_update_new_column,
+    scan_timespan_end_becomes_inclusive,
+    scan_connection_names_share_target,
     scan_default_not_on_ungoverned_save,
     scan_sector_idempotency_notice,
     scan_sector_routes_not_idempotent,
@@ -13593,6 +14787,7 @@ WARNING_SCANS = (
     scan_comparison_can_meet_empty,
     scan_release_never_held,
     scan_claim_result_unread,
+    scan_update_empty_test_untyped,
     scan_retry_after_send,
     scan_password_field_without_format,
     scan_compliance_shape_no_marker,
@@ -13621,7 +14816,241 @@ WARNING_SCANS = (
 )
 
 
+# A SHARED FILE IS SCANNED ONCE PER CHECK (T1-JOURNEY-SCAN-CACHE, 2026-11-29). Every page of a folder
+# is checked with its journeys' statements in front of its own and its includes' in place, so the 2,202
+# lines of a journey were scanned again for each of 147 pages. A scanner in this table judges each node
+# by the node alone (read for that, scanner by scanner, 2026-11-28; see _SCANNER_CLASS), so
+# its findings for a program are its findings for each run of statements from one file, joined in the
+# order its walk visits them. A run from a shared file (a journey, an include) is scanned once and kept,
+# keyed on that file's text and the lines of its statements; the page's own runs are scanned every time.
+# The value is the walk's order: 'last' for a stack walk (`_all_nodes`), which visits the last statement
+# first, 'first' for a recursive walk or a loop over the statements. A scanner that keeps anything from
+# one node to judge another is not in this table: it scans the whole program, as before.
+_SEGMENT_SCANS = {
+    'scan_when_form_not_answered': 'last', 'scan_between_reversed_literals': 'last',
+    'scan_suppress_lines': 'last', 'scan_paginate_without_page_size': 'last',
+    'scan_write_verb_on_audit_relation': 'last', 'scan_raw_sql_writes_audit_relation': 'last',
+    'scan_shape_name_start': 'last', 'scan_two_statements_one_line': 'last',
+    'scan_shape_ref_field': 'last', 'scan_plus_on_text': 'last',
+    'scan_timespan_end_becomes_inclusive': 'last', 'scan_journey_without_timezone': 'last',
+    'scan_private_is_unlisted': 'last', 'scan_claim_result_unread': 'last',
+    'scan_unwired': 'first', 'scan_session_principal_writes': 'first', 'scan_when_is_as_field': 'first',
+    'scan_join_match_must_connect': 'first', 'scan_ai_create_unbuilt_clauses': 'first',
+    'scan_not_found_refusal_in_failure': 'first', 'scan_token_blocks': 'first',
+    'scan_subjectless_when': 'first', 'scan_ai_connect_valid': 'first',
+    'scan_listener_with_no_handler': 'first', 'scan_multi_database_reference': 'first',
+    'scan_give_destination': 'first', 'scan_orphan_vocabulary': 'first', 'scan_take_after_returns': 'first',
+    'scan_not_built_services': 'first', 'scan_unknown_db_driver': 'first',
+    'scan_calculate_unbuilt_functions': 'first', 'scan_text_long_unique': 'first',
+    'scan_deferred_constructs': 'first', 'scan_route_path_param_form': 'first',
+    'scan_otherwise_placement': 'first', 'scan_block_opener_as_variable': 'first',
+    'scan_reserved_namespace_names': 'first', 'scan_give_back_no_value': 'first',
+    'scan_miofile_dangerous_accept': 'first', 'scan_upload_accept_groups': 'first',
+    'scan_audit_destinations': 'first', 'scan_bare_random_intrinsic': 'first',
+    'scan_mixed_connector_chain': 'first', 'scan_bare_now_uuid_as_value': 'first',
+    'scan_release_now_lock_retired': 'first', 'scan_success_on_possibly_empty_lookup': 'first',
+    'scan_retry_after_send': 'first', 'scan_password_field_without_format': 'first',
+    'scan_check_with_no_branches': 'first', 'scan_render_include_bare': 'first',
+    'scan_unrecognized_field_classifier': 'first', 'scan_decorative_shape_modifiers': 'first',
+    'scan_typos': 'first', 'scan_event_name_typos': 'first', 'scan_cookie_samesite_none_insecure': 'first',
+    'scan_transaction_onfailure_success': 'first',
+}
+_SEGMENT_FINDINGS = {}
+_SEGMENT_DEPS = {}       # what each kept segment's findings were built from (mohio_check_cache)
+# EVERY SCANNER IS CLASSED, by reading it, scanner by scanner (2026-11-28). LOCAL judges each node by the
+# node alone; CONTEXT judges a node against facts gathered across the program; FLOW follows a value from
+# one statement to another; WHOLE answers once for the whole program. Only LOCAL may be scanned a shared
+# file at a time. A new scanner is classed here or tests/test_battery_check_segment_cache.py fails.
+_SCANNER_CLASS = {
+    # LOCAL, 57
+    'scan_ai_connect_valid': 'LOCAL', 'scan_ai_create_unbuilt_clauses': 'LOCAL',
+    'scan_audit_destinations': 'LOCAL', 'scan_bare_now_uuid_as_value': 'LOCAL',
+    'scan_bare_random_intrinsic': 'LOCAL', 'scan_between_reversed_literals': 'LOCAL',
+    'scan_block_opener_as_variable': 'LOCAL', 'scan_calculate_unbuilt_functions': 'LOCAL',
+    'scan_check_with_no_branches': 'LOCAL', 'scan_claim_result_unread': 'LOCAL',
+    'scan_connection_name_target_mismatch': 'LOCAL', 'scan_cookie_samesite_none_insecure': 'LOCAL',
+    'scan_decorative_shape_modifiers': 'LOCAL', 'scan_deferred_constructs': 'LOCAL',
+    'scan_event_name_typos': 'LOCAL', 'scan_give_back_no_value': 'LOCAL', 'scan_give_destination': 'LOCAL',
+    'scan_join_match_must_connect': 'LOCAL', 'scan_journey_without_timezone': 'LOCAL',
+    'scan_listener_with_no_handler': 'LOCAL', 'scan_miofile_dangerous_accept': 'LOCAL',
+    'scan_mixed_connector_chain': 'LOCAL', 'scan_multi_database_reference': 'LOCAL',
+    'scan_not_built_services': 'LOCAL', 'scan_not_found_refusal_in_failure': 'LOCAL',
+    'scan_orphan_vocabulary': 'LOCAL', 'scan_otherwise_placement': 'LOCAL',
+    'scan_paginate_without_page_size': 'LOCAL', 'scan_password_field_without_format': 'LOCAL',
+    'scan_plus_on_text': 'LOCAL', 'scan_private_is_unlisted': 'LOCAL',
+    'scan_raw_sql_writes_audit_relation': 'LOCAL', 'scan_release_now_lock_retired': 'LOCAL',
+    'scan_render_include_bare': 'LOCAL', 'scan_reserved_namespace_names': 'LOCAL',
+    'scan_retry_after_send': 'LOCAL', 'scan_route_path_param_form': 'LOCAL',
+    'scan_session_principal_writes': 'LOCAL', 'scan_shape_name_start': 'LOCAL',
+    'scan_shape_ref_field': 'LOCAL', 'scan_subjectless_when': 'LOCAL',
+    'scan_success_on_possibly_empty_lookup': 'LOCAL', 'scan_suppress_lines': 'LOCAL',
+    'scan_take_after_returns': 'LOCAL', 'scan_text_long_unique': 'LOCAL',
+    'scan_timespan_end_becomes_inclusive': 'LOCAL', 'scan_token_blocks': 'LOCAL',
+    'scan_transaction_onfailure_success': 'LOCAL', 'scan_two_statements_one_line': 'LOCAL',
+    'scan_typos': 'LOCAL', 'scan_unknown_db_driver': 'LOCAL', 'scan_unrecognized_field_classifier': 'LOCAL',
+    'scan_unwired': 'LOCAL', 'scan_upload_accept_groups': 'LOCAL', 'scan_when_form_not_answered': 'LOCAL',
+    'scan_when_is_as_field': 'LOCAL', 'scan_write_verb_on_audit_relation': 'LOCAL',
+    # CONTEXT, 65
+    'scan_agent_tool_grants': 'CONTEXT', 'scan_ai_explain_undeclared': 'CONTEXT',
+    'scan_ai_reads_upload': 'CONTEXT', 'scan_call_value_without_returns': 'CONTEXT',
+    'scan_comparison_can_meet_empty': 'CONTEXT', 'scan_condition_words': 'CONTEXT',
+    'scan_connect_default_under_sector': 'CONTEXT', 'scan_connection_access_mode': 'CONTEXT',
+    'scan_default_not_on_ungoverned_save': 'CONTEXT', 'scan_executor_branch_deferrals': 'CONTEXT',
+    'scan_find_filter_runs_in_app': 'CONTEXT', 'scan_give_back_as_word': 'CONTEXT',
+    'scan_handler_reads_undeclared_request_field': 'CONTEXT',
+    'scan_handler_reads_file_level_name': 'CONTEXT', 'scan_interpolation_never_set': 'CONTEXT',
+    'scan_join_key_protection_mismatch': 'CONTEXT', 'scan_list_type_word_declared': 'CONTEXT',
+    'scan_match_to_empty_word': 'CONTEXT', 'scan_miofile_zone_coverage': 'CONTEXT',
+    'scan_mongo_join_unbuilt': 'CONTEXT', 'scan_mongo_tagged_data': 'CONTEXT',
+    'scan_native_join_on_declared_list': 'CONTEXT', 'scan_old_agent_result_underscore_form': 'CONTEXT',
+    'scan_oracle_identifier_safety': 'CONTEXT', 'scan_orphan_it': 'CONTEXT',
+    'scan_other_kinds_known': 'CONTEXT', 'scan_outbound_call_in_transaction': 'CONTEXT',
+    'scan_outcome_lookups': 'CONTEXT', 'scan_query_connection_name': 'CONTEXT',
+    'scan_raw_sql_on_document_store': 'CONTEXT', 'scan_raw_sql_writes_classified_field': 'CONTEXT',
+    'scan_reference_rule': 'CONTEXT', 'scan_refuse_after_unwrapped_write': 'CONTEXT',
+    'scan_regulated_field_needs_type': 'CONTEXT', 'scan_release_never_held': 'CONTEXT',
+    'scan_render_interpolation_unresolvable': 'CONTEXT', 'scan_returning_call_without_capture': 'CONTEXT',
+    'scan_route_idempotency': 'CONTEXT', 'scan_same_path_two_classes_refused': 'CONTEXT',
+    'scan_same_path_two_classes_warning': 'CONTEXT', 'scan_save_from_record_undeclared': 'CONTEXT',
+    'scan_sector_route_unauthenticated': 'CONTEXT', 'scan_shape_field_assign': 'CONTEXT',
+    'scan_shape_may_not_loosen_sector': 'CONTEXT', 'scan_single_read_not_unique': 'CONTEXT',
+    'scan_state_op_requires_held': 'CONTEXT', 'scan_table_as_value': 'CONTEXT',
+    'scan_task_param_undeclared_shape': 'CONTEXT', 'scan_text_long_query_misuse': 'CONTEXT',
+    'scan_text_ordering': 'CONTEXT', 'scan_undeclared_connection': 'CONTEXT',
+    'scan_undeclared_connectors': 'CONTEXT', 'scan_undeclared_dotted_roots': 'CONTEXT',
+    'scan_undeclared_maps': 'CONTEXT', 'scan_undeclared_shapes': 'CONTEXT',
+    'scan_undeclared_tasks': 'CONTEXT', 'scan_unknown_types': 'CONTEXT',
+    'scan_update_empty_test_untyped': 'CONTEXT', 'scan_update_guard_forms': 'CONTEXT',
+    'scan_using_undeclared_chain': 'CONTEXT', 'scan_value_kinds_known': 'CONTEXT',
+    'scan_webhook_freshness_absent': 'CONTEXT', 'scan_webhook_unverified_error': 'CONTEXT',
+    'scan_webhook_unverified_warning': 'CONTEXT', 'scan_write_field_outside_table_shape': 'CONTEXT',
+    # FLOW, 18
+    'scan_audit_grade_requirement': 'FLOW', 'scan_connect_name_twice': 'FLOW',
+    'scan_duplicate_routes': 'FLOW', 'scan_financial_multi_write_no_transaction': 'FLOW',
+    'scan_grant_role_client_source': 'FLOW', 'scan_held_value_restated': 'FLOW',
+    'scan_loose_unique_dynamic_target': 'FLOW', 'scan_protected_data_egress': 'FLOW',
+    'scan_protected_into_untagged_field': 'FLOW', 'scan_secret_egress': 'FLOW',
+    'scan_shape_name_collision': 'FLOW', 'scan_sign_in_outside_password_match': 'FLOW',
+    'scan_table_name_collision': 'FLOW', 'scan_undeclared_top_level_reads': 'FLOW',
+    'scan_unreachable': 'FLOW', 'scan_update_new_column': 'FLOW', 'scan_upload_storage_durability': 'FLOW',
+    'scan_webhook_secret_rotation': 'FLOW',
+    # WHOLE, 12
+    'scan_ai_decide_declared_but_never_invoked': 'WHOLE', 'scan_ai_decide_never_invoked': 'WHOLE',
+    'scan_audit_store_reachable': 'WHOLE', 'scan_compliance_shape_no_marker': 'WHOLE',
+    'scan_connection_names_share_target': 'WHOLE', 'scan_not_idempotent_line': 'WHOLE',
+    'scan_page_class_outranked': 'WHOLE', 'scan_required_certified_sector': 'WHOLE',
+    'scan_sector_idempotency_notice': 'WHOLE', 'scan_sector_routes_not_idempotent': 'WHOLE',
+    'scan_shape_unique_governs_no_table': 'WHOLE', 'scan_upload_zone_ambiguous': 'WHOLE',
+}
+# LOCAL, and still scanned whole: it reads no nodes, only where the program came from and the other pages.
+_SEGMENT_SCANS_NOT = {'scan_connection_name_target_mismatch'}
+
+
+def _segment_mode():
+    """MOHIO_CHECK_SEGMENT_CACHE: unset or `on` scans a shared file once; `off` scans every page whole
+    (the comparison the gate runs); `verify` does both and refuses where they differ."""
+    import os as _os
+    mode = _os.environ.get('MOHIO_CHECK_SEGMENT_CACHE', 'on').strip().lower()
+    if mode not in ('on', 'off', 'verify'):
+        raise ValueError(f"MOHIO_CHECK_SEGMENT_CACHE is {mode!r}; it takes on, off or verify.")
+    return mode
+
+
+def _program_segments(program):
+    """The program's top-level statements as runs from one file: (key, statements), key None for the
+    page's own. A statement from a journey or an include carries its file's key (mio.py sets it where
+    the file is read), so only a run of one shared file can be kept."""
+    runs = []
+    for s in getattr(program, 'statements', None) or []:
+        k = getattr(s, '_segment', None)
+        if runs and runs[-1][0] == k:
+            runs[-1][1].append(s)
+        else:
+            runs.append([k, [s], None])     # the third place holds the run's own program, made once
+    return runs
+
+
+def _run_program(program, run):
+    """The program a scanner sees for one run: the page's program with only the run's statements. Made
+    once per scan run and shared by every scanner, so its nodes are listed once (`_all_nodes`)."""
+    if run[2] is None:
+        import copy as _copy
+        sub = _copy.copy(program)
+        sub.statements = run[1]
+        run[2] = sub
+        held = getattr(_KEPT_NODES_TLS, 'runs', None)
+        if held is not None:
+            held[id(sub)] = [sub, None]
+    return run[2]
+
+
+def _scan_by_segment(scan, program, runs):
+    import copy as _copy
+    name = scan.__name__
+    parts = []
+    for run in runs:
+        key, stmts = run[0], run[1]
+        if key is None:
+            parts.append(list(scan(_run_program(program, run))))
+            continue
+        mkey = (name, key, tuple(int(getattr(s, 'line', 0) or 0) for s in stmts))
+        kept = _SEGMENT_FINDINGS.get(mkey)
+        if kept is None:
+            # What a scanner read to judge a shared segment (a render include it opened) is kept with
+            # the findings, and added to every page that reuses them (mohio_check_cache).
+            with _check_cache.maybe_record() as _sdeps:
+                kept = _SEGMENT_FINDINGS[mkey] = list(scan(_run_program(program, run)))
+            _SEGMENT_DEPS[mkey] = _sdeps
+        else:
+            _check_cache.replay(_SEGMENT_DEPS.get(mkey))
+        parts.append([_copy.copy(f) for f in kept])
+    if _SEGMENT_SCANS[name] == 'last':
+        parts.reverse()
+    return [f for part in parts for f in part]
+
+
+def _finding_shape(f):
+    ln = getattr(f, 'line', 0) or 0
+    return (type(f).__name__, str(getattr(f, 'message', f)), int(ln), getattr(ln, 'file', None),
+            str(getattr(f, 'hint', '') or ''), str(getattr(f, 'code', '') or ''))
+
+
+def _call_scan(scan, program, runs, mode):
+    """One scanner's findings for `program`: whole, or by shared segment when the scanner is in
+    _SEGMENT_SCANS and the program has a shared run. `verify` refuses on any difference, naming it."""
+    if runs is None or scan.__name__ not in _SEGMENT_SCANS:
+        return scan(program)
+    got = _scan_by_segment(scan, program, runs)
+    if mode == 'verify':
+        whole = list(scan(program))
+        if [_finding_shape(f) for f in whole] != [_finding_shape(f) for f in got]:
+            raise AssertionError(
+                f"{scan.__name__}: the shared-segment scan differs from the whole-program scan.\n"
+                f"  whole:   {[_finding_shape(f)[1:4] for f in whole][:6]}\n"
+                f"  segment: {[_finding_shape(f)[1:4] for f in got][:6]}")
+    return got
+
+
 def run_scans(program, only=None):
+    """Every canonical scanner over `program` (`_run_scans`), with the program's nodes listed once for
+    the scanners that walk all of it (`_all_nodes`), and its whole-program facts gathered once for the
+    scanners that ask (`_pass_fact`). Per thread, and put back afterwards, so a scan run inside another
+    never reads the wrong list or the wrong facts."""
+    prev = getattr(_KEPT_NODES_TLS, 'kept', None)
+    prev_runs = getattr(_KEPT_NODES_TLS, 'runs', None)
+    prev_facts = getattr(_KEPT_NODES_TLS, 'facts', None)
+    _KEPT_NODES_TLS.kept = (program, list(_walk_nodes(program)))
+    _KEPT_NODES_TLS.runs = {}
+    _KEPT_NODES_TLS.facts = {None: _fact_memo_mode()}   # this pass's facts (_pass_fact), and its mode
+    try:
+        return _run_scans(program, only)
+    finally:
+        _KEPT_NODES_TLS.kept = prev
+        _KEPT_NODES_TLS.runs = prev_runs
+        _KEPT_NODES_TLS.facts = prev_facts
+
+
+def _run_scans(program, only=None):
     """Run every canonical scanner. Returns (errors, warnings).
 
     A scanner must never take down the check: it reports, or it says nothing. But it must
@@ -13650,9 +15079,15 @@ def run_scans(program, only=None):
     # loads the profile itself); without this, one bad profile reported as many identical errors
     # as scanners happened to read it, which reads as several problems instead of one.
     _refusals_seen = set()
+    _mode = _segment_mode()
+    _runs = None
+    if _mode != 'off':
+        _found = _program_segments(program)
+        if any(r[0] is not None for r in _found):
+            _runs = _found
     for scan in error_scans:
         try:
-            errors.extend(scan(program))
+            errors.extend(_call_scan(scan, program, _runs, _mode))
         except _DELIBERATE_REFUSAL as e:
             # A scanner that reads a sector profile can surface a DELIBERATE refusal (a
             # certified profile that fails verification, or a profile naming a rule nothing
@@ -13698,7 +15133,7 @@ def run_scans(program, only=None):
     errors[:] = _kept
     for scan in warning_scans:
         try:
-            warnings.extend(scan(program))
+            warnings.extend(_call_scan(scan, program, _runs, _mode))
         except _DELIBERATE_REFUSAL as e:
             # Same reasoning as the ERROR_SCANS branch above, reported as an error even though
             # this is nominally a warning-only scanner: a sector refusal is never advisory.
@@ -13721,3 +15156,9 @@ def run_scans(program, only=None):
                 f"findings for this run are missing.\n"
                 f"    Report this bug, naming {_name!r}.", line=_scan_line, code="scanner_crashed"))
     return errors, warnings
+
+
+# The facts the check cache records by the questions asked of them, answered as they are now.
+_check_cache.fact('other_page_sets', _other_page_sets_now)
+_check_cache.fact('page_sets_by_file', _page_set_names_by_file)
+_check_cache.fact('connections', _app_connections_walk)

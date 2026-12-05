@@ -35,32 +35,82 @@ class SourceLine(int):
         obj.file = file
         return obj
 
+    # ONE LINE IS A FILE AND A NUMBER (2026-11-29). A page's program is its journeys' statements, its
+    # includes' and its own, and each keeps its own file's numbers, so journey line 2 and page line 2
+    # are two lines. As a plain int they were one: every scan that kept a set of the lines it had
+    # reported dropped the page's finding behind the journey's (measured: a page's own orphan `it` on
+    # line 2 vanished from `mio check` behind the journey's on its line 2). Two lines of two files are
+    # never equal; a line still equals the plain number it is, so a comparison with a number, a sort
+    # and the hash (the number's own) are unchanged. A line of the page itself carries file None.
+    def __eq__(self, other):
+        if isinstance(other, SourceLine) and not _same_source_file(self.file, other.file):
+            return False
+        return int.__eq__(self, other)
+
+    def __ne__(self, other):
+        same = self.__eq__(other)
+        return same if same is NotImplemented else not same
+
+    __hash__ = int.__hash__
+
     def __reduce__(self):
         return (SourceLine, (int(self), self.file))
 
 
+def _same_source_file(a, b):
+    if a == b:
+        return True
+    if not a or not b:
+        return False
+    return _source_file_key(a) == _source_file_key(b)
+
+
+_SOURCE_FILE_KEYS = {}
+
+
+def _source_file_key(path):
+    key = _SOURCE_FILE_KEYS.get(path)
+    if key is None:
+        import os
+        key = _SOURCE_FILE_KEYS[path] = os.path.normcase(os.path.abspath(path))
+    return key
+
+
 def tag_source_file(nodes, path):
     """Give every node line under `nodes` the file it was written in, unless a deeper include
-    already gave it its own."""
+    already gave it its own. `path` None marks the lines of the checked page itself; a line marked
+    so can still be claimed by a real file later (a journey's own statements, resolved before the
+    journey is stamped as the journey)."""
     from mohio_dc import fields, is_dataclass
+    from lark import Tree
     stack, seen = [nodes], set()
     while stack:
         n = stack.pop()
         if isinstance(n, (list, tuple)):
             stack.extend(n)
             continue
+        # A condition is kept as a parse tree with the program's own nodes inside it (a `when x is
+        # true` holds the DottedName `x`); a finding on that node named the checked file for an
+        # included line until the walk went inside. The tree's own tokens are not stamped: a token
+        # may be shared through the parse cache with another file of the same text.
+        if isinstance(n, Tree):
+            if id(n) not in seen:
+                seen.add(id(n))
+                stack.extend(n.children)
+            continue
         if not is_dataclass(n) or id(n) in seen:
             continue
         seen.add(id(n))
         ln = getattr(n, 'line', None)
-        if isinstance(ln, int) and not isinstance(ln, (bool, SourceLine)) and ln > 0:
+        if (isinstance(ln, int) and not isinstance(ln, bool) and ln > 0
+                and not (isinstance(ln, SourceLine) and ln.file)):
             try:
                 n.line = SourceLine(ln, path)
             except (AttributeError, TypeError):  # SILENT-OK: a frozen node keeps its plain line
                 pass
         for f in fields(n):
             v = getattr(n, f.name, None)
-            if isinstance(v, (list, tuple)) or is_dataclass(v):
+            if isinstance(v, (list, tuple, Tree)) or is_dataclass(v):
                 stack.append(v)
 
 
@@ -428,6 +478,7 @@ class ClientListener(Node):
     selector:    str  = ""         # CSS selector the listener binds to
     body:        list = field(default_factory=list)   # list of client statements
     debounce_ms: int  = 0          # on.pause <duration> — 0 means fire immediately
+    key:         str  = ""         # key.press / key.hold / key.release: the key name as written
 
 
 @dataclass
@@ -1291,6 +1342,31 @@ class UpdateWhereEmpty(Node):
     empty text). Part of the update's own statement, so an expected-empty compare-and-set stays one
     write (MIOQL-EMPTY-UPDATE-01)."""
     field: str = ""
+
+@dataclass
+class UpdateGuard(Node):
+    """`only when balance is not below amount` inside an update (T1-CAS-INEQUALITY-GUARD): the comparison
+    a `where` takes, joined to the WHERE of the update's own statement. `clause` is that WhereClause.
+    `word` is how the guard was written: `only when`, or `where` (RULED by Ron 2026-11-23, the same guard)."""
+    clause: Any = None
+    word: str = "only when"
+
+@dataclass
+class UpdateDecrease(Node):
+    """`balance.decrease amount` inside an update: balance = balance - amount, in the update's own
+    statement. `op` is 'decrease' or 'increase' (`balance.increase amount`, the mirror)."""
+    field: str = ""
+    value: Any = None
+    op: str = "decrease"
+
+@dataclass
+class UpdateWhereOther(Node):
+    """A `where` inside an update that is not `where <field> is empty`: refused at check."""
+    field: str = ""
+
+@dataclass
+class WhenNothingChanged(CheckWhen):
+    """`when nothing changed` on an update: its affected-row count was 0."""
 
 @dataclass
 class RemoveBlock(Node):

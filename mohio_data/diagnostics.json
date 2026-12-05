@@ -119,6 +119,15 @@
       "message": "A value written in a script breaks a shape's min or max, and only a bound request is checked against it.",
       "fix": "Fix the value, or send it through a request bound to the shape."
     },
+    "check_when_twice": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A check writes the same `when` test twice, so the second arm can never run.",
+      "fix": "Keep one arm, or change one test so the two ask different things."
+    },
     "check_without_branches": {
       "type": [
         "warning"
@@ -245,6 +254,24 @@
       "suppressible": false,
       "message": "One name is connected twice to different places.",
       "fix": "Keep one, or give the second its own name."
+    },
+    "connection_name_target_mismatch": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "Two pages of one application connect the same name to different databases.",
+      "fix": "Give the second database its own name."
+    },
+    "connection_names_share_target": {
+      "type": [
+        "warning"
+      ],
+      "class": "advisory",
+      "suppressible": true,
+      "message": "Two connection names reach the same database, so each opens a connection pool of its own.",
+      "fix": "Use one name on both pages so they share one pool, or keep both if they are meant to be separate."
     },
     "connector_retry_changes": {
       "type": [
@@ -786,6 +813,15 @@
       "message": "The sector uses a community or unverified profile.",
       "fix": "Use an official profile for production compliance."
     },
+    "sector_declared_twice": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "A file declares a second, different sector; a program is governed by one.",
+      "fix": "Keep one `sector:` line, with every level on it."
+    },
     "SECTOR_CONFIDENCE_FLOOR": {
       "type": [
         "error"
@@ -812,6 +848,24 @@
       "suppressible": false,
       "message": "A level of the sector declaration has no profile, so it adds no rules.",
       "fix": "Install the level's profile, or remove the level."
+    },
+    "sector_line_extra_words": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "Words follow the sector levels on the same line without a comma, so they would be dropped.",
+      "fix": "Separate every level with a comma, or move the words to their own line."
+    },
+    "sector_line_trailing_comma": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "A sector line ends in a comma, so the next line was read as a sector level.",
+      "fix": "Remove the trailing comma, or put the missing level on the same line."
     },
     "sector_name_format": {
       "type": [
@@ -1118,6 +1172,366 @@
       "suppressible": true,
       "message": "An update claims a field only where it is empty, and nothing reads whether it did.",
       "fix": "Name the count with `update db.x as claimed` and branch on it with `check claimed`."
+    },
+    "between_bounds_reversed": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A range is written with its higher bound first, so no value can lie in it: the filter matches nothing, the test is always false, or the rule refuses every value.",
+      "fix": "Write the lower bound first: `qty is between 1 and 50`, `min 1 max 10`, `random.number between 1 and 10`."
+    },
+    "text_ordering_not_built": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "An ordering word or symbol (`is above`, `is below`, `is between` and their `is not` forms, or `>`, `<`, `>=`, `<=` in a `where`) is used on text. Mohio does not put text in order yet, so it refuses rather than match nothing or order it by character code; alphabetical order is planned, with one order on every database.",
+      "fix": "Match text with `is`, `contains` or `starts with`, or order a number or a date field: `where age is above 30`."
+    },
+    "moment_ordered_as_number": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A number word (`is above`, `is below`) is used on a date or a time, so nothing would be compared.",
+      "fix": "Order moments with the moment words: `where born is after 2000-01-01`, `where born is before 2000-01-01`."
+    },
+    "timespan_bound_twice": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A timespan has a `between`, which gives it both its ends, and a `start`, `end` or `until` beside it, a second answer for one of them.",
+      "fix": "Keep the `between` line, or write `start` and `end` (or `until`) instead."
+    },
+    "timespan_word_not_built": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "`timezone`, `precision`, `every` or `exclude` in a timespan, or a zone written after a time, is declared in the grammar and not built in this release. It used to be accepted and ignored.",
+      "fix": "Remove the line. The window's `start` and `end` (or `between`) still run, and a timespan reads the app zone, the journey's `timezone`."
+    },
+    "when_form_not_built": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A `when` uses a comparison form the runtime does not answer, so it would refuse at run.",
+      "fix": "Write the test with a form that is built: `is`, `is above`, `is after`, `contains`, and the rest."
+    },
+    "where_matches_not_built": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A `where` uses `matches`, which is declared in the grammar but not built in this release.",
+      "fix": "Filter the text with `contains`, `starts.with` or `ends.with`."
+    },
+    "route_claimed_twice": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "Two files in one application claim one route, or two routes of one shape, so neither can be chosen.",
+      "fix": "Change one of the `at` paths, or rename a file, so each route has a single owner."
+    },
+    "include_does_not_parse": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "An include target (a `_name.mho` file) does not parse.",
+      "fix": "Run `mio check` on the file named and correct what it reports."
+    },
+    "update_guard_form_not_built": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "An update's `only when` uses a comparison a guard does not run yet.",
+      "fix": "Guard with is above, is below, is not below, is not above, is between, is, is not, is empty, contains, starts with or ends with."
+    },
+    "update_field_twice": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A field is written and decreased, or decreased twice, in one update.",
+      "fix": "Keep one line for the field, for example `balance.decrease amount`."
+    },
+    "nothing_changed_outside_update": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "`when nothing changed` is on a block that is not an update, so it has no answer.",
+      "fix": "Use it on an update, or name the block's count with `as <name>` and check it."
+    },
+    "update_guard_without_match": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "An update has an `only when` guard and no `match` to pick the row.",
+      "fix": "Name the row first: `match id to account.id`, then `only when ...`."
+    },
+    "update_guard_sealed_field": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "`.decrease`, or an `only when` that compares numbers, names an encrypted field the database cannot compare or subtract.",
+      "fix": "Guard an encrypted field with `is`, or write its new value instead of decreasing it."
+    },
+    "update_guard_not_a_number": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "`.decrease`, or an `only when` that compares numbers, names a field declared as something other than a number.",
+      "fix": "Compare it with `is` or `is not`, or write its new value."
+    },
+    "update_guard_not_text": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "An `only when` with contains, starts with or ends with names a field declared as something other than text.",
+      "fix": "Compare it with `is` or `is not`."
+    },
+    "manifest_invalid": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "The app's mio.app.json is not JSON, or says something its published schema does not accept.",
+      "fix": "Write the field the message names in the form mohio_data/mio.app.schema.json gives it."
+    },
+    "manifest_capability_undeclared": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "The app's code uses a capability (a network host, the filesystem) that its mio.app.json does not list.",
+      "fix": "Add the capability to capabilities in mio.app.json, as the message shows."
+    },
+    "manifest_compiler_mismatch": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "mio.app.json says the app was verified on another compiler build than the one checking it.",
+      "fix": "Build the app on this compiler to earn runtime.verified_compiler again; a check never writes it."
+    },
+    "manifest_runtime_out_of_range": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "This runtime release is outside the runtime.min to runtime.max range the app's mio.app.json gives.",
+      "fix": "Run the app on a runtime in its range, or qualify it on this one and widen the range."
+    },
+    "manifest_storage_in_bundle": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "mio.app.json keeps the app's data inside the app folder, which the next version of the app replaces.",
+      "fix": "Give storage a folder outside the app folder, for example ~/.notes-app/data."
+    },
+    "manifest_asset_missing": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "mio.app.json lists an asset that is not in the app folder, so the package would ship without it.",
+      "fix": "Add the file under the app folder, or remove it from assets."
+    },
+    "manifest_host_unconfirmed": {
+      "type": [
+        "warning"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "Code reaches a host worked out when it runs, so check cannot confirm it is in capabilities.network.",
+      "fix": "Write the address in place to have it checked, or make sure capabilities.network lists the host it reaches."
+    },
+    "join_form_unavailable": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A joined level's `where` uses a form the join does not run yet: a joined find supports `is`, `is not`, `contains`, `is above`, `is below`, `is not above` and `is not below`. Symbols, `between`, `starts.with` and `is.in` there are not built.",
+      "fix": "Write the condition with one of those forms, for example `where age is above 1` in place of `where age > 1`."
+    },
+    "timespan_end_becomes_inclusive": {
+      "type": [
+        "warning"
+      ],
+      "class": "advisory",
+      "suppressible": true,
+      "message": "A timespan's `end` leaves its own moment out today, and from the next release it includes it, the way `between` keeps both of its ends.",
+      "fix": "Write `until` to keep leaving the moment out after the change; keep `end`, or use `between`, to include it."
+    },
+    "adjust_outside_update": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "`.decrease` or `.increase` is written inside a save, an upsert or a save or update, which writes a new value rather than changing a stored one.",
+      "fix": "Change a stored row with an `update` (`balance.decrease 30` inside it), or write the value itself."
+    },
+    "adjust_record_field": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "`.decrease` or `.increase` is written on a field of a record (`acct.balance.decrease 30`), and Mohio has no form that changes a record's field in memory.",
+      "fix": "Change the stored value with an `update`, or give the number its own name and change that."
+    },
+    "adjust_without_amount": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "`.decrease` or `.increase` has no amount on its line.",
+      "fix": "Write the amount straight after the verb, on the same line: `balance.decrease 30`."
+    },
+    "ai_explain_undeclared": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "`ai.explain` names a decision that no `ai.decide` or `ai.rank` in the program declares.",
+      "fix": "Name a declared decision, or declare it first with `ai.decide` or `ai.rank`."
+    },
+    "ai_weigh_not_an_input": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A `weigh` line inside an AI block was read as a variable named `weigh`, so it weighs nothing.",
+      "fix": "Name the changed value on its own line above the block, and weigh the name."
+    },
+    "adjust_verb_first": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "`decrease balance by 50` (or `increase`) reads as a line named `decrease` holding `balance` repeated 50 times, so `balance` would not change.",
+      "fix": "Write the dotted form, the name first: `balance.decrease 50` (inside an update, or on its own line for a value)."
+    },
+    "update_guard_not_a_moment": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "An update guard compares moments (`is after`, `is before`, `is between` on a moment) on a field the shape declares as something other than a datetime, so the database cannot run it.",
+      "fix": "Declare the field `as datetime`, or compare it with `is`: `only when happened is <value>`."
+    },
+    "update_empty_test_untyped": {
+      "type": [
+        "warning"
+      ],
+      "class": "advisory",
+      "suppressible": true,
+      "message": "An update tests a field for empty that no shape gives a type, so whether empty means blank text or no value is read from the database when the update runs.",
+      "fix": "Declare the field's type in the table's shape, and the test is settled at check, the same on every engine."
+    },
+    "shape_field_between": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "`between` is written on a shape field, where a field's bounds go; it is a comparison a `where` or a `when` asks, so the shape around it could not be read.",
+      "fix": "Bound the field with `min` and `max`, or `range`: `age as int min 18 max 65`. On a text field `min` and `max` count its characters."
+    },
+    "handler_reads_undeclared_field": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A handler reads a name its shape does not declare and nothing in the program sets. A request field the shape does not declare is never bound (a query parameter is passed by unread, a body field is refused), so the read can never see a value.",
+      "fix": "Declare the field in the handler's shape (`extra as text`), or set the name on a line above if it does not come from the request."
+    },
+    "undeclared_read": {
+      "type": [
+        "warning"
+      ],
+      "class": "advisory",
+      "suppressible": true,
+      "message": "A top-level line reads a plain name that no line above it sets, so the run stops on that line.",
+      "fix": "Set the name on a line above the read (for example `total 0`), or fix the spelling."
+    },
+    "update_new_column": {
+      "type": [
+        "warning"
+      ],
+      "class": "advisory",
+      "suppressible": true,
+      "message": "An update writes a field no save in the program writes to that shapeless table, so the table gets a new column.",
+      "fix": "Fix the field name if it is a typo, or declare a shape for the table to keep its columns fixed."
+    },
+    "shape_field_dotted_name": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A shape field name has a dot in it. A dot does not declare a nested field, so the line would declare a field named by its first part and drop the rest; what a dotted name in a shape means is not designed yet, so it is refused.",
+      "fix": "Name the field as one word: `mfaVerified as boolean` instead of `mfa.verified as boolean`."
+    },
+    "shape_allowed_without_field": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A `name.allowed` line declares no field: it would declare an empty field and drop its allowed values.",
+      "fix": "Give the values on the field's own line, after its type: `color as text allowed red, blue`."
+    },
+    "shape_status_allowed_misplaced": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A `status.allowed` line gives allowed values to the field `status`, but it follows another field or a group of fields, so the values would land on the wrong field.",
+      "fix": "Put the line under `status` declared on its own line, or write the values after the type: `status as text allowed open, closed`."
     }
   }
 }

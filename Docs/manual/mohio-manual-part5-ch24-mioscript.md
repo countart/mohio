@@ -694,6 +694,92 @@ silently binding a dead listener. This is a design call, flagged, not decided he
 
 ---
 
+### Keyboard events: `key.press`, `key.hold`, `key.release`
+
+A raw `keydown` listener (just above) hears every key and leaves you to sort out which one fired and
+when. For the keyboard, MioScript has three named events that do that sorting for you, each a
+`listen for` form that names the key it waits for:
+
+| Event | Fires |
+|-------|-------|
+| `key.press "<key>"` | once, when the key is pressed. The browser's auto-repeat of a held key does not fire it again. |
+| `key.hold "<key>"` | while the key is held, the browser's auto-repeat included. |
+| `key.release "<key>"` | when the key is let go. |
+
+A listener is page-wide by default, or scoped to one element with `on #selector`, in which case it
+fires only for a key pressed inside that element. The body is ordinary MioScript, and it closes with
+`listen: done`:
+
+```mohio
+listen for key.press "escape"
+    append "closed" to #status
+listen: done
+
+listen for key.press "enter" on #panel
+    append "saved" to #status
+listen: done
+
+listen for key.hold "arrowdown"
+    append "." to #status
+listen: done
+```
+
+**The key name is one of three things, and anything else is refused at check.** A friendly name
+(`escape`, `esc`, `enter`, `up`, `down`, `left`, `right`, `space`, `tab`), a standard
+`KeyboardEvent.key` name spelled in any case (`Backspace`, `PageDown`, `F5`), or a single character,
+which is the key itself (`"k"` is the `k` key, and not `K`). A name that is none of these is refused
+at `mio check` with the key it is nearest to, so a listener that could never fire cannot be written:
+
+```
+x Line 11: "escpae" is not a key name, so `listen for key.press "escpae"` would never fire. Did you
+  mean "escape"?
+    Name the key with a friendly name (escape, enter, up, down, left, right, space, tab), a standard
+    key name (Backspace, PageDown, F5), or one character:
+        listen for key.press "escape"
+```
+
+A friendly name reaches the browser's own key string for you: `up` is `ArrowUp`, `space` is the
+space key, `esc` is `Escape`. You never have to know the exact `KeyboardEvent.key` value, and a typo
+in it fails loud instead of binding a dead listener.
+
+**Migrating off the raw `keydown` pattern.** Before these events, the way to act on a key was to
+listen for the raw `keydown` DOM event and branch on the bare `key` value with the browser's own key
+string:
+
+```
+listen for keydown on #editor
+    check key
+        when key is "Escape"
+            append "closed" to #status
+    check: done
+listen: done
+```
+
+That still runs, but it is unchecked (a wrong key string just never matches) and it makes you spell
+`"Escape"` the browser's way. The named event is the same intent, checked, and in friendly spelling:
+
+```mohio
+listen for key.press "escape" on #editor
+    append "closed" to #status
+listen: done
+```
+
+**The first spelling is refused.** An early internal build spelled these `key.down` and `key.up`; they
+were re-spelled `key.hold` and `key.release`, because down and up are not words for the events they
+named. The old spelling is refused at check and run, naming the new word and showing the line fixed:
+
+```
+x Line 9: key.down is not a key event, so this listener could never fire.
+    The key events are key.press (once per press), key.hold (while the key is held, repeats
+    included) and key.release (when the key is let go).
+    Did you mean key.hold?
+        listen for key.hold "escape"
+```
+
+Held by `tests/test_battery_key_events.py`, which drives a real served page in a browser.
+
+---
+
 ### What is genuinely not built
 
 - **Client arithmetic** -- deliberately declined (compute on the server), not a gap.

@@ -517,7 +517,8 @@ if pg_ok:
     print("\n  -- a unique index that is not the chain's is not taken for it --")
     # On prev_hash WITH another column, or on audit_id only WHERE a condition holds: each allows two
     # records the chain must refuse, so the owner builds its own (T1-AUDIT-RESTRICTED-ROLE-INDEX).
-    for t in ("patients", "mohio_audit_envelope", "mohio_audit_envelope_ack") + AUDIT_TABLES_ALL:
+    for t in ("patients", "mohio_audit_envelope", "mohio_audit_envelope_ack",
+              "mohio_audit_envelope_receipt") + AUDIT_TABLES_ALL:
         pg("DROP TABLE IF EXISTS %s CASCADE" % t)
     for t in AUDIT_TABLES_ALL:
         pg("CREATE TABLE %s (id SERIAL PRIMARY KEY, %s)"
@@ -577,7 +578,7 @@ if role_ok:
         # mohio_key_check too (HC-110, 2026-10-12): the first encrypted write proves its key against
         # it, and one an earlier superuser leg created is not the application role's to use.
         for t in AUDIT_TABLES + ("patients", "mohio_audit_envelope",
-                                 "mohio_audit_envelope_ack", "mohio_key_check"):
+                                 "mohio_audit_envelope_ack", "mohio_audit_envelope_receipt", "mohio_key_check"):
             pg("DROP TABLE IF EXISTS %s CASCADE" % t)
         for r in ("mohio_app_r", "mohio_audit_r"):
             pg("DROP OWNED BY %s" % r)
@@ -646,8 +647,8 @@ if role_ok:
           pg("select count(*) from mohio_audit_envelope") == [(1,)],
           pg("select count(*) from mohio_audit_envelope"))
     check("...and it is acknowledged, because the record was delivered",
-          pg("select count(*) from mohio_audit_envelope_ack") == [(1,)],
-          pg("select count(*) from mohio_audit_envelope_ack"))
+          pg("select count(*) from mohio_audit_envelope_receipt") == [(1,)],
+          pg("select count(*) from mohio_audit_envelope_receipt"))
     # RELAY HONESTY (RULED by Ron 2026-10-17): the relay, run as the same roles, says what is owed from
     # what it finds. Nothing is owed now, so it says so and exits 0, and it never prints a password.
     _renv = dict(os.environ, PYTHONPATH=ROOT, MOHIO_ENCRYPTION_KEY="testkey", PYTHONIOENCODING="utf-8",
@@ -700,9 +701,9 @@ if role_ok:
     check("...and its record is OWED, not in the trail",
           pg("select count(*) from data_audit_log") == [(1,)]
           and pg("select count(*) from mohio_audit_envelope") == [(2,)]
-          and pg("select count(*) from mohio_audit_envelope_ack") == [(1,)],
+          and pg("select count(*) from mohio_audit_envelope_receipt") == [(1,)],
           (pg("select count(*) from data_audit_log"), pg("select count(*) from mohio_audit_envelope"),
-           pg("select count(*) from mohio_audit_envelope_ack")))
+           pg("select count(*) from mohio_audit_envelope_receipt")))
     # RELAY HONESTY (RULED by Ron 2026-10-17): it tries the owed record, cannot deliver it, and says
     # so: "1 owed, delivery failed: <reason>", exit non-zero. Never "Nothing owed", never a password.
     _rr = subprocess.run([sys.executable, "-m", "mio", "audit", "relay", APP_URL, "--program", _rp],
@@ -717,8 +718,8 @@ if role_ok:
     check("...and it names the store without its password",
           "app_pw" not in _rout and "audit_pw" not in _rout, _rout[-400:])
     check("...and the record is still owed after it, not acknowledged by the attempt",
-          pg("select count(*) from mohio_audit_envelope_ack") == [(1,)],
-          pg("select count(*) from mohio_audit_envelope_ack"))
+          pg("select count(*) from mohio_audit_envelope_receipt") == [(1,)],
+          pg("select count(*) from mohio_audit_envelope_receipt"))
 
     _teardown()
 
@@ -814,7 +815,8 @@ def _mysql_as(url, sql):
         c.close()
 
 
-MY_SCRATCH = ("patients", "mohio_audit_envelope", "mohio_audit_envelope_ack", "mohio_key_check")
+MY_SCRATCH = ("patients", "mohio_audit_envelope", "mohio_audit_envelope_ack", "mohio_audit_envelope_receipt",
+              "mohio_key_check")
 
 if my_ok:
     import uuid as _uuid

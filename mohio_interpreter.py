@@ -97,6 +97,75 @@ import decimal as _decimal_mod
 # inherits it, and on this thread's context for the one already running.
 _decimal_mod.DefaultContext.rounding = ROUND_HALF_UP
 _decimal_mod.getcontext().rounding = ROUND_HALF_UP
+
+# WHAT AN IMAGE IS, READ FROM ITS BYTES (MIO-IMG-001 Phase 1, 2026-11-29). An upload's name and its
+# declared type are what the sender says; the bytes are what it is. The upload path took the extension
+# and the size as the whole test, so a text file named logo.png was stored as the logo and served back
+# as image/png. One detector, shared by the upload check and the served type: a raster format by its
+# signature, or None. SVG has no raster signature, so it is never an image here (it can carry script).
+_IMAGE_SIGNATURES = (
+    (b'\x89PNG\r\n\x1a\n', 'png'),
+    (b'\xff\xd8\xff', 'jpeg'),
+    (b'GIF87a', 'gif'),
+    (b'GIF89a', 'gif'),
+    (b'II*\x00', 'tiff'),
+    (b'MM\x00*', 'tiff'),
+)
+_IMAGE_FORMAT_EXTS = {'png': ('png',), 'jpeg': ('jpg', 'jpeg', 'jpe'), 'gif': ('gif',), 'webp': ('webp',),
+                      'bmp': ('bmp',), 'tiff': ('tif', 'tiff')}
+_IMAGE_FORMAT_TYPES = {'png': 'image/png', 'jpeg': 'image/jpeg', 'gif': 'image/gif', 'webp': 'image/webp',
+                       'bmp': 'image/bmp', 'tiff': 'image/tiff'}
+
+
+def _detect_image_format(raw):
+    """The raster format `raw` is, read from its first bytes, or None when it is not one of them."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 12:
+        return None
+    head = bytes(raw[:32])
+    for sig, fmt in _IMAGE_SIGNATURES:
+        if head.startswith(sig):
+            return fmt
+    if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return 'webp'
+    # BMP's own mark is two letters a text file can start with, so the header behind it is read too:
+    # four reserved zero bytes, then a known header size.
+    if (head[:2] == b'BM' and len(head) >= 18 and head[6:10] == b'\x00\x00\x00\x00'
+            and int.from_bytes(head[14:18], 'little') in (12, 40, 52, 56, 64, 108, 124)):
+        return 'bmp'
+    return None
+
+
+# EVERY FORMAT THE BYTES CAN NAME, and the extensions that name it (T1-MIOFILE-AREA-ACCEPT-BY-BYTES,
+# 2026-11-29). The image formats above, and PDF by its `%PDF-` signature.
+_CONTENT_FORMAT_EXTS = dict(_IMAGE_FORMAT_EXTS, pdf=('pdf',))
+_EXT_CONTENT_FORMAT = {_e: _f for _f, _es in _CONTENT_FORMAT_EXTS.items() for _e in _es}
+
+
+def _detect_content_format(raw):
+    """The format `raw` is by its signature (an image format, or 'pdf'), or None."""
+    fmt = _detect_image_format(raw)
+    if fmt is None and isinstance(raw, (bytes, bytearray)) and bytes(raw[:5]) == b'%PDF-':
+        return 'pdf'
+    return fmt
+
+
+def _accept_by_content(ext, raw, accept):
+    """Hold an `accept` list to what the bytes are, and to the name only where bytes cannot say.
+
+    One rule for every door a file comes in by: an upload field typed `as file`, and a declared
+    `miofile` area (a write, a copy or a move into it, and an upload into a cloud area). Returns
+    None when the file is accepted, else (reason, what):
+      ('format_not_accepted', fmt)     the bytes are a known format the list does not name
+      ('bytes_not_named_format', fmt)  the name says a known format and the bytes are not it
+      ('type_not_accepted', ext)       no signature to read, and the name's type is not listed
+    """
+    acc = {str(a).strip().lstrip('.').lower() for a in (accept or ())}
+    fmt = _detect_content_format(raw)
+    if fmt is not None:
+        return None if set(_CONTENT_FORMAT_EXTS[fmt]) & acc else ('format_not_accepted', fmt)
+    if ext in _EXT_CONTENT_FORMAT:
+        return ('bytes_not_named_format', _EXT_CONTENT_FORMAT[ext])
+    return None if ext in acc else ('type_not_accepted', ext)
 from dataclasses import dataclass, field
 from mohio_dc import fields as _dc_fields
 from typing import Any, Optional
@@ -226,6 +295,39 @@ class _PlacedDatetime(str):
     already knows its moment: with no offset it means UTC, the convention for every value Mohio makes (now(), a field
     read from a table). Text with no offset is what the timezone ruling reads in the field's zone. Told apart by this
     type alone, so nothing else about the text changes on the way (T1-DATETIME-WRITE-KEEPS-ITS-MOMENT)."""
+
+
+_DATETIME_LONG_FRACTION = re.compile(r'(\.\d{6})\d+')
+_CANONICAL_DATETIME = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$')
+# The column types a declared datetime is stored in as TEXT, on every SQL engine (TEXT on SQLite, Postgres and MySQL,
+# VARCHAR2 on Oracle) and the text types a table made elsewhere may use for one.
+_DATETIME_TEXT_COLUMN_TYPES = ('TEXT', 'VARCHAR', 'VARCHAR2', 'NVARCHAR2', 'CHARACTER VARYING', 'CHAR', 'LONGTEXT',
+                               'MEDIUMTEXT', 'TINYTEXT', 'NVARCHAR')
+
+
+def _canonical_datetime_text(value):
+    """The ONE stored form of a declared datetime (0z4, RULED by Ron 2026-11-20, 6b): ISO 8601, UTC, fixed
+    width to the microsecond, with a `Z`, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. Fixed width is what makes the stored
+    text order as the moments do, so a database can compare it as text. A value with an offset moves to UTC;
+    one with none means UTC, as every stored Mohio datetime does. Places past the microsecond are TRUNCATED,
+    never rounded, so a moment never moves into the next second. None when `value` is not a moment."""
+    if isinstance(value, datetime.datetime):
+        when = value
+    else:
+        text = str(value or '').strip()
+        if not text:
+            return None
+        if text.endswith(('Z', 'z')):
+            text = text[:-1] + '+00:00'
+        text = _DATETIME_LONG_FRACTION.sub(r'\1', text)
+        try:
+            when = datetime.datetime.fromisoformat(text)
+        except (ValueError, TypeError):  # SILENT-SHAPE-OK: None is the answer "not a moment", and every caller refuses on it
+            return None
+    if when.tzinfo is not None:
+        when = when.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return (f"{when.year:04d}-{when.month:02d}-{when.day:02d}T{when.hour:02d}:{when.minute:02d}:"
+            f"{when.second:02d}.{when.microsecond:06d}Z")
 
 
 class _WallDatetime(str):
@@ -537,6 +639,12 @@ def _coerce_read(v, declared_type=None, db=None):
     function never assumes SQLite's own storage trick is universal."""
     if declared_type is not None and str(declared_type).lower() == 'text':
         return v                       # a declared text column keeps its stored string, never guessed
+    if (str(declared_type or '').lower() == 'datetime' and isinstance(v, str)
+            and _CANONICAL_DATETIME.match(v)):
+        # THE STORED FORM STAYS IN STORAGE (0z4). A declared datetime is stored `...ffffffZ` so the database
+        # can order it as text; read back, it is the naive UTC moment every reader of a datetime already
+        # takes, the same text a read gave before the stored form changed.
+        return datetime.datetime.fromisoformat(v[:-1]).isoformat()
     if str(declared_type or '').lower() in ('boolean', 'bool') and not isinstance(v, bool):
         # ONE ANSWER ON EVERY ENGINE: SQLite's INTEGER, MySQL's TINYINT(1) and Oracle's NUMBER(1)
         # hand a declared boolean back as 1/0 where Postgres hands back true/false, so the same
@@ -557,6 +665,17 @@ def _coerce_read(v, declared_type=None, db=None):
     # exists to avoid. SQLite's bare decimal arrives as a string; Postgres/MySQL/Oracle's
     # arrives as a native Decimal/number -- _decode_bare_decimal parses either the same way.
     if str(declared_type or '').lower().split('.')[0] in ('dec', 'decimal'):
+        return _decode_bare_decimal(v)
+    # A LOOSE decimal is a bare decimal too (T2-MYSQL-LOOSE-DECIMAL-READS-THIRTY-PLACES). An engine
+    # whose bare-decimal column has a FIXED scale (MySQL's DECIMAL(65,30)) hands every value back
+    # padded to that scale, so a loose `amt 1.5` read as 1.500000000000000000000000000000 there and
+    # as 1.5 everywhere else. The engine names its container's scale; a value carrying exactly that
+    # many places with no declared type is the container's padding, not the number, and reads in
+    # the bare-decimal form. A raw table's own scale (DECIMAL(10,2)) is not the container's and is
+    # kept as the table holds it.
+    _container_scale = getattr(db, '_loose_decimal_container_scale', None) if db is not None else None
+    if (declared_type is None and _container_scale is not None and isinstance(v, Decimal)
+            and v.is_finite() and v.as_tuple().exponent == -_container_scale):
         return _decode_bare_decimal(v)
     if not isinstance(v, str):
         return v
@@ -723,6 +842,50 @@ def _length_compare(op, value, bound, name=None, field=False):
     raise MohioRuntimeError(f"`{op}` is not a length comparison (it would otherwise be silently false).")
 
 
+# The moment forms a `when` answers, each with the `_row_matches` condition a `where` uses for it, and the
+# words a refusal quotes. `is between DATE and DATE` joins them when its bounds are moments
+# (_when_between_is_dated); with numbers it stays the number comparison.
+_WHEN_MOMENT_FORMS = {'wc_after': 'after', 'wc_before': 'before', 'wc_not_after': 'not_after',
+                      'wc_not_before': 'not_before', 'wc_older': 'older', 'wc_newer': 'newer',
+                      'wc_time_in': 'time_in_range'}
+_WHEN_MOMENT_WORDS = {'wc_after': 'is after', 'wc_before': 'is before', 'wc_not_after': 'is not after',
+                      'wc_not_before': 'is not before', 'wc_older': 'is older than',
+                      'wc_newer': 'is newer than', 'wc_time_in': 'is.in'}
+
+
+def _written_as_day(node):
+    """True when a comparison side is WRITTEN as a whole day: a date with no time, `today`, `yesterday`."""
+    t = type(node).__name__
+    if t == 'DatetimeExpr':
+        return not getattr(node, 'time', None)
+    if t == 'Literal' and getattr(node, 'literal_type', None) == 'string':
+        # a date as text, `"2026-11-17"`: how a date is written as a value (RULED 2026-10-11)
+        return re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(getattr(node, 'value', '')).strip()) is not None
+    if t == 'TimeExpr':
+        return (str(getattr(node, 'base', '')).lower() in ('today', 'yesterday')
+                and getattr(node, 'offset', None) is None)
+    return False
+
+
+def _carries_time(v):
+    """True when a value is a moment with a time of day, as Mohio holds one (ISO text or a datetime)."""
+    if isinstance(v, datetime.datetime):
+        return True
+    return isinstance(v, str) and re.match(r'^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}', v.strip()) is not None
+
+
+def _when_between_is_dated(non_tok, left):
+    """True when an `is between` in a `when` compares moments: a bound written as a moment (a date,
+    `now`, `today`), or a subject that holds one."""
+    if any(type(n).__name__ in ('TimeExpr', 'DatetimeExpr') for n in non_tok[1:3]):
+        return True
+    # A subject holding a moment as Mohio holds one, a datetime or its ISO text, compares as a moment
+    # whatever the bounds are written as: with a value on the right (Q3, RULED 2026-11-18) the bounds
+    # are names, and `due is between start and finish` is three moments.
+    return isinstance(left, datetime.date) or (
+        isinstance(left, str) and re.match(r'^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}|$)', left.strip()) is not None)
+
+
 def _subject_name(node):
     """The subject of a condition as the coder wrote it (`pw`, `user.name`), for a message; None
     when it is not a plain name."""
@@ -780,7 +943,10 @@ from mohio_runtime_vocab import (SQL_NUMERIC_PUSHABLE as _SQL_NUMERIC_PUSHABLE, 
                                  SQL_TEXT_PUSHABLE as _SQL_TEXT_PUSHABLE,
                                  SQL_GROUP_PUSHABLE as _SQL_GROUP_PUSHABLE,
                                  pushdown_numeric_kind as _pushdown_numeric_kind,
-                                 pushdown_text_kind as _pushdown_text_kind)
+                                 guard_numeric_kind as _guard_numeric_kind,
+                                 pushdown_text_kind as _pushdown_text_kind,
+                                 SQL_MOMENT_PUSHABLE as _SQL_MOMENT_PUSHABLE,
+                                 pushdown_moment_kind as _pushdown_moment_kind)
 
 # A whole number or decimal, optionally signed, optionally with an exponent. Used to decide whether a
 # filter bound is a plain number worth pushing to SQL -- a positive test, so no parse that could raise.
@@ -956,7 +1122,9 @@ def _secret_text_hit(text):
     """The name of the first resolved secret whose value is inside `text`, or None."""
     if not _SECRET_SEEN or not isinstance(text, str):
         return None
-    for raw, key in _SECRET_SEEN.items():
+    # A SNAPSHOT, read in one step: another page's request may note a secret while this loop runs, and a
+    # loop over the live map then raises in the middle of a security check (tests/process_state_table.txt).
+    for raw, key in tuple(_SECRET_SEEN.items()):
         if raw in text:
             return key
     return None
@@ -994,7 +1162,7 @@ def _unkeyed_digest_hit(value, depth=0):
     if isinstance(value, (bytes, bytearray)):
         value = bytes(value).decode('utf-8', 'replace')
     if isinstance(value, str):
-        for digest, hit in _UNKEYED_DIGEST_SEEN.items():
+        for digest, hit in tuple(_UNKEYED_DIGEST_SEEN.items()):   # a snapshot, as _secret_text_hit reads
             if digest in value:
                 return hit
     return None
@@ -1444,36 +1612,66 @@ def _header_text(value, name, owner):
     return str(raw)
 
 
+def _plain_out(v, decimal=None):
+    """A value as it leaves the program for a machine to read: the ONE walk every serializing way out shares (a
+    response body, a connector body, a log file, an export). A Mohio value at any depth is its plain value; a
+    datetime is the one UTC form (`_datetime_out`); a record and a list are walked. `decimal` turns each exact
+    Decimal into what the caller writes (the exact-number placeholder for JSON, its digits for a CSV cell); left
+    None, a Decimal stays a Decimal.
+
+    WHY ONE WALK (HC-092, 2026-11-28). Each way out used to unwrap for itself, and the ones that did not wrote the
+    wrapper's own text: a CSV and a JSON export held `MohioValue('2026-11-28T06:45:31', 'datetime')`, after the
+    same leak had been closed in a connector body, in encode and in hash, one path at a time."""
+    if isinstance(v, MohioValue) and getattr(v, 'mohio_type', None) == 'datetime':
+        return _datetime_out(v.value)
+    while isinstance(v, MohioValue):
+        v = v.value
+    if isinstance(v, datetime.datetime):
+        return (v if v.tzinfo else v.replace(tzinfo=datetime.timezone.utc)).isoformat()
+    if isinstance(v, (datetime.date, datetime.time)):
+        return v.isoformat()
+    if isinstance(v, Decimal):
+        if decimal is None or not v.is_finite():
+            return v if decimal is None else str(v)
+        return decimal(v)
+    if isinstance(v, dict):
+        return {k: _plain_out(x, decimal) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_plain_out(x, decimal) for x in v]
+    return v
+
+
 def _json_dumps_exact(obj, **kwargs):
     """json.dumps that writes a Decimal as an EXACT JSON number (0.3, never "0.3" and never
     0.30000000000000004). The json module has no hook for a raw number, so each Decimal is
     replaced by a unique placeholder string and the quoted placeholder is swapped for the digits
-    after encoding. Everything else is encoded exactly as json.dumps(default=str) would."""
+    after encoding. Every value is its plain form first (`_plain_out`)."""
     import json as _json, uuid as _uuid
     token = '__mohio_dec_' + _uuid.uuid4().hex + '_'
-
-    def _walk(v):
-        # A Mohio value at ANY depth is its plain value first. to_python() is shallow, so a record
-        # holding money reached the encoder still wrapped and default=str wrote the wrapper's own
-        # text into a connector body (measured: "amount": "MohioValue(Decimal('12.30'), 'decimal')").
-        if isinstance(v, MohioValue) and getattr(v, 'mohio_type', None) == 'datetime':
-            return _datetime_out(v.value)
-        while isinstance(v, MohioValue):
-            v = v.value
-        if isinstance(v, datetime.datetime):
-            return (v if v.tzinfo else v.replace(tzinfo=datetime.timezone.utc)).isoformat()
-        if isinstance(v, Decimal):
-            if not v.is_finite():
-                return str(v)
-            return token + format(v, 'f')
-        if isinstance(v, dict):
-            return {k: _walk(x) for k, x in v.items()}
-        if isinstance(v, (list, tuple)):
-            return [_walk(x) for x in v]
-        return v
-    kwargs.setdefault('default', str)
-    text = _json.dumps(_walk(obj), **kwargs)
+    kwargs.setdefault('default', _json_refuse_unknown)
+    text = _json.dumps(_plain_out(obj, decimal=lambda d: token + format(d, 'f')), **kwargs)
     return re.sub('"' + re.escape(token) + r'(-?[0-9.]+)"', r'\1', text)
+
+
+def _csv_cell(v):
+    """One CSV cell: the value's plain form (`_plain_out`) as text. A record or a list in a cell is its JSON."""
+    plain = _plain_out(v)
+    if isinstance(plain, (dict, list)):
+        return _json_dumps_exact(plain)
+    return _mohio_text(plain)
+
+
+def _json_refuse_unknown(v):
+    """What JSON has no form for after `_plain_out`. Bytes that are text are that text, and a set is its items: both
+    used to be written as a Python repr (`b'...'`, `{1, 2}`). Anything else is its text, as before."""
+    if isinstance(v, (bytes, bytearray)):
+        try:
+            return bytes(v).decode('utf-8')
+        except UnicodeDecodeError:
+            return str(v)  # SILENT-OK: binary with no text form keeps the old spelling; encode it to send it
+    if isinstance(v, (set, frozenset)):
+        return sorted((_plain_out(x) for x in v), key=str)
+    return str(v)
 
 
 def _mohio_padded(x, places):
@@ -1489,18 +1687,26 @@ def _mohio_padded(x, places):
 # served program does not re-parse its includes on every request.
 _INCLUDE_PARSER = None
 _INCLUDE_CACHE = {}   # abspath -> (mtime, [statements])
+# Pages load their includes on their own threads: building the parser, the parse, the transform and the
+# cache write happen under this lock, so two pages never share one parse in flight or build the parser
+# twice (tests/process_state_table.txt). Re-entrant, so a load that reaches the parser takes it again.
+_INCLUDE_LOCK = _clock_threading.RLock()
 
 
 def _get_include_parser():
     global _INCLUDE_PARSER
-    if _INCLUDE_PARSER is None:
-        from lark import Lark
-        import mohio_data
-        raw = mohio_data.GRAMMAR_PATH.read_text(encoding="utf-8-sig")
-        grammar = "\n".join(l for l in raw.splitlines() if not l.strip().startswith("//"))
-        _INCLUDE_PARSER = Lark(grammar, parser="earley", ambiguity="resolve",
-                               propagate_positions=True)
-    return _INCLUDE_PARSER
+    with _INCLUDE_LOCK:
+        if _INCLUDE_PARSER is None:
+            from lark import Lark
+            import mohio_data
+            raw = mohio_data.GRAMMAR_PATH.read_text(encoding="utf-8-sig")
+            grammar = "\n".join(l for l in raw.splitlines() if not l.strip().startswith("//"))
+            _parser = Lark(grammar, parser="earley", ambiguity="resolve",
+                           propagate_positions=True)
+            import mohio_earley
+            mohio_earley.install(_parser)     # the Earley core this process runs (mohio_earley.py)
+            _INCLUDE_PARSER = _parser
+        return _INCLUDE_PARSER
 
 
 def _load_include_statements(abspath):
@@ -1510,17 +1716,18 @@ def _load_include_statements(abspath):
         mtime = os.path.getmtime(abspath)
     except OSError:
         raise MohioRuntimeError(f"include cannot read file: {abspath}")
-    cached = _INCLUDE_CACHE.get(abspath)
-    if cached and cached[0] == mtime:
-        return cached[1]
-    from mohio_transformer_ast import transform
-    with open(abspath, encoding="utf-8-sig") as fh:
-        src = fh.read()
-    tree = _get_include_parser().parse(src)
-    prog = transform(tree, src)
-    stmts = list(getattr(prog, 'statements', []))
-    _INCLUDE_CACHE[abspath] = (mtime, stmts)
-    return stmts
+    with _INCLUDE_LOCK:
+        cached = _INCLUDE_CACHE.get(abspath)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        from mohio_transformer_ast import transform
+        with open(abspath, encoding="utf-8-sig") as fh:
+            src = fh.read()
+        tree = _get_include_parser().parse(src)
+        prog = transform(tree, src)
+        stmts = list(getattr(prog, 'statements', []))
+        _INCLUDE_CACHE[abspath] = (mtime, stmts)
+        return stmts
 
 
 def _mohio_is_empty(raw):
@@ -1674,6 +1881,12 @@ class _Raise(Exception):
         return format_runtime_error(self)
 
 
+class _QueryRefused(_Raise):
+    """A query that has no answer as written (an ordering word on text in a join), refused while the
+    statement is built. It is the program's mistake, not the database failing, so a read's failure path
+    passes it through by name instead of reshaping it into `db_error` or handing it to `on.failure`."""
+
+
 class _ColumnTypeRefused(_Raise):
     """A value an existing column cannot hold, refused before anything was written (the
     existing-column type check). Its own type, so a write's failure path passes it through with
@@ -1702,15 +1915,21 @@ _RUNTIME_STATUS_TABLE = {
     'validation_error': 400,
     'coercion_error': 400, 'math_error': 400, 'string_error': 400,
     'division_by_zero': 400, 'timeout': 504, 'run_timeout': 504, 'db_statement_timeout': 504, 'db_error': 500, 'table_created_this_request': 503,
+    'db_busy': 503,   # two requests met on the same data; the caller is told to send it again (ruled 2026-11-28)
     'protected_field_needs_id_key': 400,
     'conflict': 409,   # a duplicate key is a conflict (409), not a server error (500)
     # A whole-record save carrying a field nothing declares is the caller's data being refused, the
     # same answer as a shape validation failure (RULED by Ron 2026-10-09: 422, naming the field).
     'undeclared_field': 422, 'schema_from_input': 422,
+    # A write breaking the shape its table declares (`age as int min 18`) answers 422 with the rule it broke,
+    # the answer a request bound to that shape gets (RULED by Ron 2026-11-27). It answered 500 "something went
+    # wrong on our side", the rule's own message left in the server log.
+    'shape_violation': 422,
     'declared_key_incomplete': 422,   # a save with part of its table's key missing or empty
     'connection_error': 503,  # the datastore is unreachable -- service unavailable
     'provider_error': 502,    # an upstream AI/HTTP provider failed -- bad gateway
     'audit_unavailable': 503, # a governed AI step's record could not be written, so it did not complete
+    'audit.owed_backlog': 503, # the audit sink has been down too long: a regulated write is refused until it is back
     # A changing outbound call whose attempt could not be recorded is not sent (mohio_outbound).
     'outbound_attempt_unrecorded': 503,
     # A field read of a lookup that found nothing is the program's own unguarded miss, not the
@@ -1938,6 +2157,18 @@ def _plain_of(v):
         if isinstance(v, base):
             return base(v)
     return v
+
+
+def _shape_all_fields(shape):
+    """Every field a shape declares, loose or owned by one of its tables (`ShapeDecl.every_field`), for any
+    question about a FIELD. A table shape (`people as table`) keeps its fields under the table, so reading
+    `shape.fields` saw none of them: a request bound to it was never checked against its rules (`age as int
+    min 18` let 5 through with a 200), its values never became their declared types, and its defaults, uploads
+    and form fields were skipped (found 2026-11-27, T1-TABLE-SHAPE-REQUEST-RULES)."""
+    if shape is None:
+        return []
+    every = getattr(shape, 'every_field', None)
+    return list(every()) if callable(every) else list(getattr(shape, 'fields', None) or [])
 
 
 def value_handling_of(v):
@@ -2984,6 +3215,73 @@ def _mongo_id_filter(d):
     return out
 
 
+def _update_extra_fields(guard, adjust):
+    """The columns an update's `only when` guards and `.decrease` lines name, for field validation and
+    the audit record (T1-CAS-INEQUALITY-GUARD)."""
+    g_eq, g_cmp, g_not_empty = guard or ({}, [], [])
+    return (list(g_eq or {}) + [flt[0] for flt in (g_cmp or [])] + [f for f, _t in (g_not_empty or [])]
+            + list(adjust or {}))
+
+
+_MONGO_GUARD_OPS = {'above': '$gt', 'below': '$lt', 'not_above': '$lte', 'not_below': '$gte',
+                    '>': '$gt', '<': '$lt', '>=': '$gte', '<=': '$lte', 'is_not': '$ne'}
+_MONGO_TEXT_WORDS = ('contains', 'starts', 'starts_with', 'ends', 'ends_with')
+
+
+def _mongo_text_pattern(op, v):
+    """A guard's contains / starts with / ends with as a MongoDB pattern: the text escaped, so every
+    character is itself (the LIKE on a SQL engine escapes % and _ the same way), anchored at the start
+    or the very end (\\z, not $, which also matches before a final newline). Case is ignored by the
+    caller's `$options: 'i'`, as LOWER() ignores it in SQL."""
+    needle = re.escape(str(v))
+    if op in ('starts', 'starts_with'):
+        return '^' + needle
+    if op in ('ends', 'ends_with'):
+        return needle + r'\z'
+    if op == 'contains':
+        return needle
+    raise ValueError(f"_mongo_text_pattern: {op!r} is not a text guard word")
+
+
+def _mongo_update_extra(flt, guard, adjust):
+    """Join an update's `only when` guards and `.decrease` lines to a Mongo filter, in place, so the
+    guard and the write are one update_many (T1-CAS-INEQUALITY-GUARD). Several tests on one field are
+    one operator document; a decrease changes only a document that holds a value there."""
+    g_eq, g_cmp, g_not_empty = guard or ({}, [], [])
+
+    def add(f, cond):
+        key = '_id' if f == 'id' else f
+        cur = flt.get(key)
+        if isinstance(cur, dict) and isinstance(cond, dict) and all(str(k).startswith('$') for k in cur):
+            for k, v in cond.items():
+                if k in cur and cur[k] != v:
+                    flt.setdefault('$and', []).append({key: {k: v}})
+                else:
+                    cur[k] = v   # SILENT-SHAPE-OK: a new test on a field already tested, joined to the same operator document
+        elif key in flt:
+            flt.setdefault('$and', []).append({key: cond})
+        else:
+            flt[key] = cond   # SILENT-SHAPE-OK: the field's first test, added to the filter
+    for f, v in (g_eq or {}).items():
+        cond = _mongo_pair(f, v)['_id' if f == 'id' else f]
+        add(f, cond if isinstance(cond, dict) else {'$eq': cond})
+    for f, op, v, v2, _kind in (g_cmp or []):
+        if op == 'between':
+            add(f, {'$gte': v, '$lte': v2})
+        elif op in _MONGO_TEXT_WORDS:
+            add(f, {'$regex': _mongo_text_pattern(op, v), '$options': 'i'})
+        elif _kind == 'moment' and op in ('<', '<='):
+            # A moment guard compares the stored form as text (0z4 slice 4); a field with no moment holds
+            # empty text, which sorts before every moment, so it is left out as a pushed find leaves it out.
+            add(f, {_MONGO_GUARD_OPS[op]: v, '$gt': ''})
+        else:
+            add(f, {_MONGO_GUARD_OPS[op]: v})
+    for f, is_text in (g_not_empty or []):
+        add(f, {'$nin': [None, '']} if is_text else {'$ne': None})
+    for f in (adjust or {}):
+        add(f, {'$ne': None, '$exists': True})
+
+
 def _spec_to_mongo(spec):
     ands = []
     for kind, pairs in spec:
@@ -3066,6 +3364,15 @@ class _UniqueBuildRefused(MohioRuntimeError):
     race and swallows it."""
 
 
+def _unique_cols_for(rt, table):
+    """The columns a unique rule sits on for `table`, as every engine's `ensure_table` builds them: the
+    ones a shape declares (`_shaped_unique_cols`), and the ones a relation of Mohio's own carries
+    (`_mohio_owned_unique`: one acknowledgement per audit envelope, T1-AUDIT-ACK-ONCE-PER-ENVELOPE)."""
+    declared = list((getattr(rt, '_shaped_unique_cols', {}) or {}).get(table, []) or [])
+    owned = (getattr(rt, '_mohio_owned_unique', None) or {}).get(table, [])
+    return declared + [c for c in owned if c not in declared]
+
+
 def _unique_build_refusal(rt, table, col, exc):
     """The refusal when a declared `unique` cannot be built because the table already holds
     duplicates (MHC-B019): the FIELD (not its blind index), how many values repeat and across how
@@ -3096,6 +3403,11 @@ def _unique_build_refusal(rt, table, col, exc):
         f"cannot enforce `unique` on {table}.{field}: {found}. Nothing was changed: the rule is "
         f"not created partially, and it is not skipped.\n"
         f"    To fix it, remove the duplicate rows, or drop `unique` from `{field}`.")
+
+
+# Which (runtime kind, relation) has already said its repeated acknowledgements, so a served directory of
+# many pages says it once per process. A set add is atomic; at worst two pages both say it.
+_ACK_REPEAT_SAID = set()
 
 
 class _UniqueKeyRegistry:
@@ -3439,6 +3751,31 @@ class _QueryableRuntime:
                        else f"{col} IS NULL")
         return out
 
+    def _update_extra_sql(self, table, guard=None, adjust=None):
+        """The SQL an update's `only when` guards and `.decrease` lines add to its own statement
+        (T1-CAS-INEQUALITY-GUARD), with `?` placeholders for the caller to translate:
+        (set_parts, set_params, where_parts, where_params). `guard` is (equality {field: value},
+        compared [(field, op, value, value2, kind)], not-empty [(field, text?)]), already bound as the
+        columns store them; the compared filters are the ones a pushed `find` builds, so a guard and a
+        `where` say the same thing in SQL. A decrease subtracts in place and changes only a row that
+        holds a value: a row with nothing there is not changed, and the count says so."""
+        set_parts, set_params, where_parts, where_params = [], [], [], []
+        g_eq, g_cmp, g_not_empty = guard or ({}, [], [])
+        if g_eq or g_cmp:
+            clause, params = self._filter_where_sql(g_eq, g_cmp, None, table)
+            where_parts.append(clause[len(' WHERE '):])
+            where_params.extend(params)
+        for f, is_text in (g_not_empty or ()):
+            col = self.quote_ident(f)
+            where_parts.append(f"({col} IS NOT NULL AND {col} != '')" if is_text and not self.EMPTY_TEXT_IS_NULL
+                               else f"{col} IS NOT NULL")
+        for f, v in (adjust or {}).items():
+            col = self.quote_ident(f)
+            set_parts.append(f'{col} = {col} - ?')
+            set_params.append(v)
+            where_parts.append(f'{col} IS NOT NULL')
+        return set_parts, set_params, where_parts, where_params
+
     def _no_empty_text_match(self, conditions):
         """On an engine that stores empty text as NULL, a match on "" can never be true: the
         empty value was stored as NULL, and `= ''` there is `= NULL`. It answered no rows (and an
@@ -3739,12 +4076,22 @@ class _QueryableRuntime:
         rows = self._bookkeeping_run('SELECT check_value FROM mohio_key_check WHERE id = 1', fetch=True)
         return rows[0]['check_value'] if rows else None
 
-    def _key_check_clear_failed(self, err):
+    def _key_check_clear_failed(self, err, separate=False):
         """End the transaction a failed key-check statement left behind, so the next statement can
         run. Outside a program's own transaction that is a rollback of nothing but the failed
         statement. Inside one, a rollback would discard the program's work, so it refuses instead:
         the transaction is already unusable on Postgres, and saying so beats every later write
         failing with "current transaction is aborted"."""
+        if separate and self._token_ddl_exists(err):
+            # THE TABLE ANOTHER REQUEST HAS JUST MADE, on a connection of its own (Oracle and MySQL make DDL off the
+            # request transaction): that transaction is untouched, so there is nothing to clear and it goes on.
+            return
+        if getattr(self, '_in_transaction', False) and (_is_write_race(err) or self._token_ddl_exists(err)):
+            # ANOTHER REQUEST RECORDING IT AT THE SAME MOMENT (RULED by Ron 2026-11-28): two first writes on a new
+            # database each made the table inside their request transaction, and one met the other (a deadlock,
+            # or the table another just created). Handed back as a race, so the interpreter starts the first
+            # write's transaction again and records it, rather than refusing the request with the engine's words.
+            raise _WriteRace(err) from err
         if getattr(self, '_in_transaction', False):
             raise MohioRuntimeError(
                 f"recording this database's key check failed inside a transaction ({err}), which "
@@ -3770,7 +4117,7 @@ class _QueryableRuntime:
                 # Postgres). The loser's failure ends its transaction there, and leaving it open
                 # made every later statement fail with "current transaction is aborted": five of
                 # six concurrent first writers refused (found 2026-10-12, test_cross_process_audit).
-                self._key_check_clear_failed(e)
+                self._key_check_clear_failed(e, separate=bool(ddl_cursor))
                 if not self._token_ddl_exists(e):
                     raise
             finally:
@@ -3818,6 +4165,13 @@ class _QueryableRuntime:
         rows = self._bookkeeping_run(f'SELECT COUNT(*) AS n FROM {q(table)} WHERE {q(col)} IS NOT NULL '
                                f'AND {q(col)} NOT LIKE ?', ('enc:%',), fetch=True)
         return int(rows[0]['n']) if rows else 0
+
+    def stored_value_count(self, table, col):
+        """How many stored values of `col` are not NULL, sealed or not."""
+        q = self.quote_ident
+        rows = self._bookkeeping_run(f'SELECT COUNT(*) AS n FROM {q(table)} WHERE {q(col)} IS NOT NULL',
+                                     (), fetch=True)
+        return int(rows[0]['n']) if rows else 0
     # ── What this CONNECTOR can emit (the declared half of the capability model) ────────
     #
     # Phase 3 of the write planner. A planner that asks `if postgres` is not a planner, so the
@@ -3849,6 +4203,44 @@ class _QueryableRuntime:
     # which unique indexes it has (each engine answers `unique_index_sets` in its own dialect), which
     # keys repeat, and to add the key. Asked of the database, never inferred from what Mohio created.
     _index_name_limit = 60
+
+    # ONE ROW PER KEY ON A RELATION OF MOHIO'S OWN (T1-AUDIT-ACK-ONCE-PER-ENVELOPE, RULED by Ron 2026-11-19).
+    # The check is inside the statement, so it holds whether or not the relation carries its unique rule;
+    # where it does, the engine's conflict clause makes a row another process inserted a moment ago a
+    # no-op rather than an error that would abort the request's transaction.
+    _insert_once_from = ''
+
+    def _insert_once_conflict(self, key):
+        return ' ON CONFLICT DO NOTHING'
+
+    def insert_unless_present(self, table, cols, rows, key):
+        """Insert each row of `rows` (values in `cols` order) unless a row with the same `key` is there."""
+        q, ph = self.quote_ident, self.sql_placeholder
+        sql = (f'INSERT INTO {q(table)} ({", ".join(q(c) for c in cols)}) '
+               f'SELECT {", ".join([ph] * len(cols))}{self._insert_once_from} WHERE NOT EXISTS '
+               f'(SELECT 1 FROM {q(table)} WHERE {q(key)} = {ph}){self._insert_once_conflict(key)}')
+        k = list(cols).index(key)
+        cur = self.raw_cursor()
+        try:
+            for r in rows:
+                cur.execute(sql, list(r) + [r[k]])
+        finally:
+            cur.close()
+
+    def insert_once(self, table, cols, row, key):
+        """Insert `row` unless a row with the same `key` is there; True when this call inserted it. A key another
+        writer holds, committed or not yet, is not inserted again (the relation's unique rule settles the race)."""
+        q, ph = self.quote_ident, self.sql_placeholder
+        sql = (f'INSERT INTO {q(table)} ({", ".join(q(c) for c in cols)}) '
+               f'SELECT {", ".join([ph] * len(cols))}{self._insert_once_from} WHERE NOT EXISTS '
+               f'(SELECT 1 FROM {q(table)} WHERE {q(key)} = {ph}){self._insert_once_conflict(key)}')
+        k = list(cols).index(key)
+        cur = self.raw_cursor()
+        try:
+            cur.execute(sql, list(row) + [row[k]])
+            return (cur.rowcount or 0) > 0
+        finally:
+            cur.close()
 
     def repeated_keys(self, table, cols, limit=5):
         """The values of `cols` that more than one row holds, most rows first, as ([(values, rows)],
@@ -3918,6 +4310,72 @@ class _QueryableRuntime:
         if not list(rows or []):
             return []
         return None
+
+    def datetime_rewrites(self, table, col):
+        """(rewrites, refused) for the declared datetime column `col` (0z4 R2, RULED 2026-11-20): every stored value
+        not in the one canonical text (_canonical_datetime_text), as rewrites [(stored, canonical, rows)], and every
+        stored value that is not a moment at all, as refused [(stored, rows)]. Asked of a TEXT column only: a column
+        of a real timestamp type (a table this app did not create) holds moments already, not text to order. Empty
+        text names no moment and is left as it is, as a write leaves it."""
+        types = {str(k).lower(): str(v or '').upper() for k, v in (self._read_column_types(table) or {}).items()}
+        kind = types.get(str(col).lower(), '')
+        if kind and not kind.split('(')[0].strip() in _DATETIME_TEXT_COLUMN_TYPES:
+            return [], []
+        q = self.quote_ident
+        cur = self.raw_cursor()
+        try:
+            cur.execute(f'SELECT {q(col)}, COUNT(*) FROM {q(table)} WHERE {q(col)} IS NOT NULL GROUP BY {q(col)}')
+            found = cur.fetchall()
+        finally:
+            cur.close()
+        rewrites, refused = [], []
+        for r in found:
+            stored, n = (list(r.values()) if isinstance(r, dict) else list(r))[:2]
+            if not isinstance(stored, str):
+                return [], []           # the driver hands back moments: not a text column after all
+            if not stored.strip() or _CANONICAL_DATETIME.match(stored):
+                continue
+            canonical = _canonical_datetime_text(stored)
+            if canonical is None:
+                refused.append((stored, int(n)))
+            else:
+                rewrites.append((stored, canonical, int(n)))
+        return sorted(rewrites), sorted(refused)
+
+    def rewrite_datetimes(self, table, col, rewrites):
+        """Store each value `datetime_rewrites` named as its canonical text, in one transaction: every row or none.
+        Two stored values that are one moment, in a column that holds each value once, refuse, naming both, and
+        nothing changes."""
+        q = self.quote_ident
+        sql = self._translate_ph(f'UPDATE {q(table)} SET {q(col)} = ? WHERE {q(col)} = ?')
+        self.begin_transaction()
+        cur = self.raw_cursor()
+        try:
+            for stored, canonical, _n in rewrites:
+                cur.execute(sql, (canonical, stored))
+            cur.close()
+            self.commit_transaction()
+        except Exception as e:
+            try:
+                cur.close()
+            finally:
+                self.rollback_transaction()
+            same = {}
+            for stored, canonical, _n in rewrites:
+                same.setdefault(canonical, []).append(stored)
+            pairs = [' and '.join(v) for v in same.values() if len(v) > 1][:3]
+            if pairs:
+                raise MohioRuntimeError(
+                    f"db.{table}.{col} holds each value once, and it stores {'; '.join(pairs)}, which are one moment "
+                    f"written two ways. Storing each in the one datetime form would hold that moment twice, so nothing "
+                    f"was changed ({e}).\n    Keep one row for each moment, then start the program again.") from e
+            raise
+        left, _bad = self.datetime_rewrites(table, col)
+        if left:
+            raise MohioRuntimeError(
+                f"db.{table}.{col}: {sum(r[2] for r in left)} stored datetime value(s) are still not in the one form after "
+                f"the rewrite (first: {left[0][0]!r}). Something else may be writing to db.{table} while the program "
+                f"starts.\n  To proceed: stop it, then start the program again.")
 
     def raw_cursor(self):
         """A cursor for a statement this runtime did not compose.
@@ -4049,6 +4507,9 @@ class _QueryableRuntime:
     # one -- it is always an app-side residual. Unit 1 establishes this seam; units 2+ set
     # `PUSHABLE_OPS` per engine and add the SQL lowering for each op they turn on.
     PUSHABLE_OPS = frozenset()
+    # The moment words are their own capability: `between` is also a number word, so asking for the op alone
+    # handed MongoDB a moment its number lowering could not read (found 2026-11-27).
+    PUSHES_MOMENTS = False
 
     def can_push(self, op, field_type=None):
         """True when this adapter can execute `op` natively in SQL for a field of `field_type`
@@ -4109,7 +4570,8 @@ class _QueryableRuntime:
         _ENG = {'DbRuntime': 'sqlite', 'PostgresRuntime': 'postgres', 'MySQLRuntime': 'mysql',
                 'OracleRuntime': 'oracle', 'MongoRuntime': 'mongo'}
         _mine = _ENG.get(type(self).__name__)
-        _theirs = _sniff_driver(audit_source) if audit_source != source else _mine
+        _theirs = (_sniff_driver(audit_source, 'MOHIO_AUDIT_DATABASE_URL') if audit_source != source
+                   else _mine)
         if _mine and _theirs and _theirs != _mine:
             raise MohioRuntimeError(
                 f"MOHIO_AUDIT_DATABASE_URL names a {_theirs} database, and this app's database is "
@@ -4151,7 +4613,13 @@ class _QueryableRuntime:
             if _shared is not None:
                 self._audit_twin = _shared
                 return _shared
-        twin = type(self)(audit_source)
+        # Built under the audit role, so the twin's driver pool is its own and never the data pool the
+        # pages share (_shared_driver_pool): the trail does not wait behind application connections.
+        _POOL_ROLE.audit = True
+        try:
+            twin = type(self)(audit_source)
+        finally:
+            _POOL_ROLE.audit = False
         # MARKED, so nothing mistakes the twin for an app connection, and so a twin can never be
         # asked for a twin of its own.
         twin._is_audit_twin = True
@@ -4240,7 +4708,7 @@ class _QueryableRuntime:
         # enforced, and a table already holding duplicates was never told. The full path builds the
         # index (IF NOT EXISTS) or refuses naming the field and the duplicate count. Audit tables
         # declare no unique field, so the append-only role above is untouched.
-        if ((getattr(self, '_shaped_unique_cols', None) or {}).get(table)
+        if (_unique_cols_for(self, table)
                 and table not in self.__dict__.setdefault('_unique_checked', set())):
             return False    # marked once the engine has built the rule (see ensure_table)
         return all(c == 'id' or c in have for c in columns)
@@ -4338,6 +4806,48 @@ class _QueryableRuntime:
     _JOIN_RANGES = ('above', 'below', 'not_above', 'not_below')
     _JOIN_SYM = {'is': '=', 'above': '>', 'below': '<', 'not_above': '<=', 'not_below': '>='}
 
+    _JOIN_RANGE_WORDS = {'above': 'is above', 'below': 'is below', 'not_above': 'is not above',
+                         'not_below': 'is not below'}
+
+    def _join_range_orderable(self, table, field, op, val):
+        """A joined level's range compares numbers, as SQL with the column cast to a number. On text that
+        answered silently (T1-TEXT-ORDERING-RETURNS-NOTHING, found in its sibling sweep 2026-11-20): SQLite
+        casts the text "bob" to 0, so `nick is above -1` kept it and `nick is above "a"` matched nothing.
+        A bound that is not a number refuses, and so does a column the shape declares, or the database's own
+        catalog lists, as text."""
+        words = self._JOIN_RANGE_WORDS.get(op, op)
+        v = val.to_python() if isinstance(val, MohioValue) else val
+        if v not in (None, '') and not isinstance(v, (int, float, Decimal)):
+            try:
+                float(str(v).strip('"'))
+            except ValueError:
+                raise _QueryRefused(
+                    error_name='text_ordering_not_built',
+                    message=(f"`{field} {words}` in the join on {table} compares numbers, and its bound "
+                             f"\"{str(v).strip(chr(34))}\" is not one. Mohio does not put text in order yet, so it "
+                             f"refuses rather than match nothing."),
+                    hint=f"Give it a number, or match text with `where {field} is \"...\"` or `contains`.")
+        self._join_column_orderable(table, field, op)
+
+    def _join_column_orderable(self, table, field, op):
+        """The column half of `_join_range_orderable`, also asked of both columns of a range that compares a
+        level's column with an ancestor's: a column declared as text, or listed as text by the catalog,
+        refuses."""
+        words = self._JOIN_RANGE_WORDS.get(op, op)
+        declared = ((getattr(self, '_shaped_col_types', None) or {}).get(table) or {}).get(field)
+        if declared:
+            is_text = str(declared).lower() in ('text', 'text.long', 'string')
+        else:
+            got = (self.column_kinds(table) or {}).get(str(field).lower())
+            is_text = bool(got) and got[0] == 'text'
+        if is_text:
+            raise _QueryRefused(
+                error_name='text_ordering_not_built',
+                message=(f"`{words}` in the join compares numbers, and the column `{field}` of {table} holds text. "
+                         f"Mohio does not put text in order yet, so it refuses rather than answer from text read "
+                         f"as a number."),
+                hint=f"Order a number column, or match text with `where {field} is \"...\"` or `contains`.")
+
     def _join_lit_cond(self, table, col, field, op, val, num_kind='decimal'):
         """(sql, params) for a joined level's own column compared with a literal."""
         if op == 'contains':
@@ -4346,6 +4856,8 @@ class _QueryableRuntime:
             needle = str(val).strip('"') if val is not None else ''
             return (f"LOWER({self._sql_text_cast(col)}) LIKE LOWER(?) {self._like_escape_clause()}",
                     [f"%{_like_escape(needle)}%"])
+        if op in self._JOIN_RANGES:
+            self._join_range_orderable(table, field, op, val)
         bound = self._join_bound(table, field, op, val, self._JOIN_RANGES)
         if op == 'is_not':
             self._no_empty_text_match({field: val})
@@ -4443,6 +4955,12 @@ class _QueryableRuntime:
         sel = ', '.join(f'{self._sql_text_cast("NULL")} AS {q(c)}' for c in cols)
         return f'(SELECT {sel}{self._EMPTY_FROM} WHERE 1=0)'
 
+    def _sql_bytewise(self, expr):
+        """A text expression compared BYTE BY BYTE, whatever collation the column or the session carries. A
+        stored datetime is its one fixed-width form, so byte order is moment order (0z4 slice 3); a collation that
+        weighs punctuation or letters differently would not be. SQLite's default collation is already byte order."""
+        return expr
+
     def _sql_text_cast(self, expr):
         """Wrap a SQL expression so it compares as TEXT. The standard `CAST(x AS TEXT)` is right for
         SQLite and Postgres; MySQL and Oracle override with their own spelling. Used to make a join
@@ -4499,8 +5017,10 @@ class _QueryableRuntime:
     # ── T1-DB-TYPED-STORAGE (RULED by Ron, 2026-10-05) ──────────────────────────────────────
     # Every shape field is stored as its declared type, on every engine, one storage model.
     # SQLite has no native fixed-point type, so this BASE implementation (inherited as-is by
-    # DbRuntime) is the SCALED-INTEGER one: a currency or dec.N value is multiplied by its scale
-    # and stored as a real INTEGER column. Postgres/MySQL/Oracle override all four of these on
+    # DbRuntime) is the SCALED-INTEGER one for a CURRENCY: its value is multiplied by its scale
+    # and stored as a real INTEGER column. A declared-scale decimal (dec.N) is kept as exact TEXT
+    # (_declared_column_sql_type, _decimal_scaled_for), compared through a numeric cast and never
+    # scaled (corrected 2026-11-19: this said dec.N was scaled too). Postgres/MySQL/Oracle override all four of these on
     # their own Runtime classes -- their native DECIMAL/NUMERIC/NUMBER types store an exact
     # decimal directly, no Python-side scaling at all, only the shared never-round-silently
     # check (_quantize_decimal_or_raise). _decimal_storage_is_scaled_integer is the capability
@@ -4869,6 +5389,9 @@ class _QueryableRuntime:
                 if kind[0] != 'col':
                     continue
                 _, anc_idx, anc_field = kind
+                if op in self._JOIN_RANGES:
+                    self._join_column_orderable(levels[i]['table'], field, op)
+                    self._join_column_orderable(levels[anc_idx]['table'], anc_field, op)
                 cl.append(self._join_col_cond(f"{this_alias}.{q(field)}",
                                               f"{prev_alias}.{q(f't{anc_idx}__{anc_field}')}", op))
             return cl
@@ -5035,6 +5558,10 @@ class _QueryableRuntime:
                         conds.append(sql)
                         params.extend(ps)
                     elif kind[0] == 'col':
+                        # A range between two columns is not checked for text here: every EXISTS
+                        # spec also runs as a chain level, in its own sibling query or in this
+                        # same build, and `join_select_chain`'s `_cross_where` refuses text there
+                        # (measured 2026-11-20: a guard here never fired first on any path).
                         _, anc, anc_field = kind
                         conds.append(self._join_col_cond(f"{alias}.{q(field)}", f"{al[anc]}.{q(anc_field)}", op))
                 for child in (spec.get('children') or []):
@@ -5267,6 +5794,21 @@ class _QueryableRuntime:
                 elif op == 'is_not':
                     self._no_empty_text_match({field: val})
                     clauses.append(f'({qf} IS NULL OR {qf} != ?)')
+                    params.append(val)
+                continue
+            if kind == 'moment':
+                # A MOMENT WORD ON A DECLARED DATETIME (0z4 slice 3). `op` is already the comparison and the
+                # bounds are already in the stored form, the whole-day grain applied (_pushdown_moment_bounds).
+                # A row with no moment is left out, as the app-side words leave it out: NULL by itself, and empty
+                # text by the first test (an engine that stores empty text as NULL needs only the second).
+                qf = q(field)
+                present = f'{qf} IS NOT NULL' if self.EMPTY_TEXT_IS_NULL else f"{qf} IS NOT NULL AND {qf} <> ''"
+                bw = self._sql_bytewise
+                if op == 'between':
+                    clauses.append(f'({present} AND {bw(qf)} >= {bw("?")} AND {bw(qf)} <= {bw("?")})')
+                    params.extend([val, val2])
+                else:
+                    clauses.append(f'({present} AND {bw(qf)} {op} {bw("?")})')
                     params.append(val)
                 continue
             if kind == 'exact':
@@ -5653,6 +6195,9 @@ _SQLITE_RELAY_CLAIMS = {}
 # Open audit-sink outages, keyed by sink (see Interpreter._audit_outage_key).
 _AUDIT_OUTAGES = {}
 _AUDIT_OUTAGES_GUARD = _clock_threading.Lock()
+# The owed backlog's refusal and count, keyed by sink the same way (see Interpreter._owed_state).
+_AUDIT_OWED_STATE = {}
+_AUDIT_OWED_STATE_GUARD = _clock_threading.Lock()
 _SQLITE_RELAY_CLAIMS_GUARD = _clock_threading.Lock()
 
 
@@ -5663,6 +6208,7 @@ _wrap_compare_methods(_QueryableRuntime)
 class DbRuntime(_QueryableRuntime):
     # Numeric range/compare filters push to SQL (the base _sql_numeric_cast casts to INTEGER / REAL).
     PUSHABLE_OPS = _SQL_NUMERIC_PUSHABLE | _SQL_TEXT_PUSHABLE | _SQL_GROUP_PUSHABLE
+    PUSHES_MOMENTS = True     # the moment words on a declared datetime (0z4 slice 3), see _filter_where_sql
     # WHAT THIS CONNECTOR CAN EMIT. The development engine, and deliberately the plainest: one
     # row at a time, no batch path, so a feature proven here is proven on the narrowest backend.
     write_capabilities = {
@@ -5799,10 +6345,42 @@ class DbRuntime(_QueryableRuntime):
             lock = _SQLITE_RELAY_CLAIMS.setdefault(key, _clock_threading.Lock())
         if not lock.acquire(blocking=False):
             return False
+        # ACROSS PROCESSES TOO (0z1, RULED by Ron 2026-11-27). The lock above is this process's; two
+        # processes on one file each held their own, so their drains, and a `mio audit relay` beside a
+        # running app, delivered the same owed record together (measured 2026-11-19: up to 8 acks on one
+        # envelope). A lock on a file beside the database is the operating system's, released when the
+        # process ends, so a process that dies mid-drain leaves nothing stuck.
+        fd = None
+        if not self._is_memory:
+            try:
+                fd = os.open(str(self._db_path) + '-mohio-relay', os.O_RDWR | os.O_CREAT, 0o600)
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if fd is not None:
+                    os.close(fd)
+                lock.release()
+                return False
         self._relay_claim_held = lock
+        self._relay_claim_fd = fd
         return True
 
     def release_relay_lock(self):
+        fd = self.__dict__.pop('_relay_claim_fd', None)
+        if fd is not None:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:  # SILENT-OK: closing the file below releases the lock on every platform
+                pass
+            finally:
+                os.close(fd)        # closing ends a POSIX flock, and any lock left on Windows
         lock = self.__dict__.pop('_relay_claim_held', None)
         if lock is not None:
             lock.release()
@@ -6033,7 +6611,7 @@ class DbRuntime(_QueryableRuntime):
         # being decorative. Only governed tables reach here with a unique column (see
         # _exec_ShapeDecl). Fail loud if existing data already violates it: silently skipping the
         # index would leave the declaration a lie again.
-        for c in [_c for _c in (getattr(self, '_shaped_unique_cols', {}) or {}).get(table, [])
+        for c in [_c for _c in _unique_cols_for(self, table)
                   if _c in existing]:
             _idx = _index_name('ux', table, c)
             try:
@@ -6434,20 +7012,23 @@ class DbRuntime(_QueryableRuntime):
                 return self._tolerate_missing_read(table, e, [])
             raise
 
-    def update_multi(self, table, updates, conditions, empty=()):
+    def update_multi(self, table, updates, conditions, empty=(), guard=None, adjust=None):
         # T1-FIELD-VALIDATION: validates the WHERE-side field set (conditions) -- that's where
         # the quoting quirk lives. The SET-side fields (updates) already fail loud via a real
         # SQLite "no such column" error (UPDATE's SET clause validates columns natively; see
         # the T1-GUARD-FAILOPEN comment on update() above), so no redundant check is needed
         # there.
-        self._validate_fields(table, list(conditions) + [f for f, _t in empty])
+        self._validate_fields(table, list(conditions) + [f for f, _t in empty]
+                              + _update_extra_fields(guard, adjust))
         try:
             if not conditions and not empty:
                 return 0
-            set_clause = ', '.join(f'"{k}" = ?' for k in updates)
+            x_set, x_set_p, x_where, x_where_p = self._update_extra_sql(table, guard, adjust)
+            set_clause = ', '.join([f'"{k}" = ?' for k in updates] + x_set)
             where = ' AND '.join([f'"{f}" = ?' for f in conditions]
-                                 + self._empty_test_sql(lambda c: f'"{c}"', empty))
-            params = list(updates.values()) + self._match_values(table, conditions.items())
+                                 + self._empty_test_sql(lambda c: f'"{c}"', empty) + x_where)
+            params = (list(updates.values()) + x_set_p + self._match_values(table, conditions.items())
+                      + x_where_p)
             cur = self._write(
                 f'UPDATE "{table}" SET {set_clause} WHERE {where}', params)
             return cur.rowcount
@@ -6521,6 +7102,19 @@ class DbRuntime(_QueryableRuntime):
             list(fields.values()) + [fields.get(c) for c in key_cols]
         )
         return cur.lastrowid if cur.rowcount else None
+
+    def audit_record_lands_inside_open_write(self):
+        """Would an audit record written now land INSIDE this connection's open transaction?
+
+        SQLite admits one writer at a time. Once this connection has written inside a transaction it
+        holds the write lock until the transaction ends, so the audit's own connection to the same file
+        would wait for it and be refused `database is locked` (measured 2026-11-27: a decision after a
+        save in a `transaction` waited 82 seconds and was refused). An in-memory database's audit twin IS
+        this connection, so there a record always lands inside the transaction. In both cases a record
+        that must be written now is written on this connection, and commits or rolls back with it."""
+        if not getattr(self, '_in_transaction', False):
+            return False
+        return bool(self._is_memory or getattr(self.conn, 'in_transaction', False))
 
     def begin_transaction(self):
         # For an in-memory db the single shared connection cannot isolate two concurrent
@@ -6730,6 +7324,87 @@ _SHARED_AUDIT_TWINS = _weakref.WeakValueDictionary()
 _SHARED_AUDIT_TWINS_LOCK = _threading.Lock()
 
 
+# ONE DRIVER POOL PER DATABASE, ROLE AND SETTINGS, PER PROCESS (T1-SERVE-DIRECTORY-POOL-PER-PAGE, the
+# banking build's workaround replaced, 2026-11-17). Every page of a served directory has its own
+# interpreter and its own runtime, and each runtime opened a driver pool of its own: a 150-page
+# directory rested at about 151 connections and could grow toward 150 times MOHIO_DB_POOL_MAX, which
+# is why the banking deployment pinned MOHIO_DB_POOL_MIN=1 and MOHIO_DB_POOL_MAX=1 and sized its
+# database by counting pages. A runtime now takes its driver pool from here, so the pages of one process
+# share it and MOHIO_DB_POOL_MAX is what the process opens, as the pool-exhausted message always said.
+#
+# WHAT IS SHARED IS ONLY THE POOL OF CONNECTIONS. Each runtime keeps its own per-thread lease, its own
+# transaction state and everything it knows about its program; a lease is one connection held by one
+# runtime on one thread until the request boundary, exactly as before. Two runtimes on one thread hold
+# two different connections.
+#
+# THE AUDIT KEEPS ITS OWN POOL. A runtime built as an audit twin (audit_sibling) is keyed under the
+# role "audit", never "data", so the trail never waits behind application connections and an audit
+# commit can never land on a connection an application transaction holds. The twin was already one per
+# engine and audit address per process; that is unchanged.
+#
+# The key is the declared connection name, the role and everything a pool's connections are made from:
+# the engine, the address, the per-connection statement limit and the pool's own size settings. A pool lives as long as a runtime
+# that uses it: each user holds a reference, dropped by close() or when the runtime is collected, and
+# the last one closes the pool.
+_SHARED_DRIVER_POOLS = {}
+_SHARED_DRIVER_POOLS_LOCK = _threading.Lock()
+_POOL_ROLE = _threading.local()
+
+
+def _shared_driver_pool(runtime, engine, address, settings, make, close):
+    """The driver pool `runtime` leases from: the one already open for this engine, role, address and
+    settings, or a new one from `make()`. `close(pool)` closes it when its last user lets go. Records on
+    the runtime a callable that lets go, `_release_shared_pool`, which close() calls."""
+    role = 'audit' if getattr(_POOL_ROLE, 'audit', False) else 'data'
+    # The declared connection name, the target and the role (ruled 2026-11-07, Option 3): pages share
+    # a pool only when all three agree, so `connect db` and `connect reports` on one address keep two.
+    key = (engine, role, getattr(_POOL_ROLE, 'name', None), address, settings)
+    if role == 'audit':
+        # NOT SHARED HERE: the audit twin is already one per engine and audit address per process
+        # (audit_sibling), and that is the one place the audit is shared. Sharing it here as well made each
+        # layer hide the other, so turning either off changed nothing a battery could see (measured
+        # 2026-11-17, test_battery_directory_background_connections_engines mutation 2). A key of its own
+        # per twin keeps the twin's pool its own and closes it with the twin.
+        key = key + (object(),)
+    with _SHARED_DRIVER_POOLS_LOCK:
+        entry = _SHARED_DRIVER_POOLS.get(key)
+        if entry is None:
+            entry = [make(), 0, close]
+            _SHARED_DRIVER_POOLS[key] = entry
+        entry[1] += 1
+        pool = entry[0]
+    runtime.__dict__['_release_shared_pool'] = _weakref.finalize(runtime, _drop_shared_pool, key, pool)
+    # WHICH DATABASE THIS RUNTIME IS, for what belongs to the database rather than to one page (the owed
+    # audit backlog, an audit outage, the one relay per database; T1-SERVE-DIRECTORY-ONE-RELAY-PER-DATABASE).
+    # A digest of the address, so no credential is kept in it.
+    import hashlib as _hl
+    runtime.__dict__['_pool_sink'] = (engine, _hl.sha256(str(address).encode('utf-8')).hexdigest())
+    return pool
+
+
+def _drop_shared_pool(key, pool):
+    """One user of a shared driver pool let go. The last one closes it."""
+    with _SHARED_DRIVER_POOLS_LOCK:
+        entry = _SHARED_DRIVER_POOLS.get(key)
+        if entry is None or entry[0] is not pool:
+            return
+        entry[1] -= 1
+        if entry[1] > 0:
+            return
+        del _SHARED_DRIVER_POOLS[key]
+    entry[2](pool)
+
+
+def _close_driver_pool(runtime, close_now):
+    """close()'s half: let go of the shared pool now, once, rather than when the runtime is collected.
+    A runtime built without the registry (a test fixture made with object.__new__) closes its own."""
+    fin = runtime.__dict__.get('_release_shared_pool')
+    if fin is not None:
+        fin()
+    else:
+        close_now()
+
+
 class _PoolSettingInvalid(MohioRuntimeError):
     """A pool setting that is not a whole number of 1 or more: a misconfiguration named by itself."""
 
@@ -6763,6 +7438,22 @@ def _pool_settings():
             f"MOHIO_DB_POOL_MIN.")
     return mn, mx, float(_int('MOHIO_DB_POOL_TIMEOUT', 10,
                               'the seconds a request waits for a free connection'))
+
+
+def _pg_pool_keeping_open(pg_pool_module, minconn, maxconn, url, kwargs):
+    """psycopg2's ThreadedConnectionPool, keeping what it is handed back up to the ceiling (M1, 2026-11-23).
+
+    psycopg2 reads `minconn` twice: the connections it opens at the start, and the most it keeps IDLE: a
+    connection handed back while `minconn` already sit idle is CLOSED. Mohio's MOHIO_DB_POOL_MIN (default 1)
+    means only the first, "the connections the pool keeps open", so under any concurrency nearly every lease
+    after the first opened a new connection and every hand-back closed one. Measured through `mio serve` on
+    Postgres: 934 leases in six seconds of mixed traffic at 3.5 ms each, most of the time an audit record
+    spent. MySQL's pool (_BoundedConnPool) always kept them. After the pool has opened its minimum, its
+    keep-idle count is the ceiling the operator set, MOHIO_DB_POOL_MAX, which already bounds how many it
+    may open; psycopg2 reads `minconn` nowhere else, and only under its own lock."""
+    pool = pg_pool_module.ThreadedConnectionPool(minconn, maxconn, url, **kwargs)
+    pool.minconn = maxconn
+    return pool
 
 
 _STATEMENT_TIMEOUT_UNDER_SERVE_MS = 0
@@ -6838,6 +7529,53 @@ def _is_db_statement_timeout(reason):
     return any(sig in text for sig in _DB_STATEMENT_TIMEOUT_SIGNATURES)
 
 
+def _ddl_lock_wait_seconds():
+    """How long a table-widening statement waits for other requests' open transactions before it gives up and its
+    first write is tried again (MOHIO_DDL_LOCK_WAIT_SECONDS, default 5). A whole number of 1 or more."""
+    raw = str(os.environ.get('MOHIO_DDL_LOCK_WAIT_SECONDS', '5')).strip()
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0  # SILENT-OK: refused just below, naming the value
+    if n < 1:
+        raise MohioRuntimeError(
+            f"MOHIO_DDL_LOCK_WAIT_SECONDS is `{raw}`, and it sets how many seconds a statement adding a column or an "
+            f"index waits for other requests' transactions. To fix it, set a whole number of seconds, such as 5, "
+            f"or unset it for the default.")
+    return n
+
+
+# TWO WRITERS MEETING (RULED by Ron 2026-11-28): what each engine says when it stops one of two requests that wanted
+# the same rows or the same table at once. A deadlock it broke, a lock wait it gave up on, a lock it could not take.
+_WRITE_RACE_SIGNATURES = (
+    'deadlock detected', 'could not serialize access', 'could not obtain lock',     # Postgres 40P01, 40001, 55P03
+    'deadlock found when trying to get lock', 'lock wait timeout exceeded',         # MySQL 1213, 1205
+    'ora-00060', 'ora-00054', 'ora-04021',                                           # Oracle
+)
+_WRITE_RACE_CODES = {'40P01', '40001', '55P03'}
+
+
+class _WriteRace(Exception):
+    """A statement another request's write stopped, named as such where the engine's own error would not say so
+    (two first writes creating one bookkeeping table at once). Its text is the engine's, for the log only."""
+
+
+def _is_write_race(reason):
+    """True when a write failed because another request was writing the same data, or adding the same column, at
+    that moment: a deadlock or a lock the database gave up on, or a protected field's search column (`__bidx`) that
+    another request's first write was still adding. Never a mistake in the program, so never its raw text."""
+    if isinstance(reason, _WriteRace) or getattr(reason, 'pgcode', None) in _WRITE_RACE_CODES:
+        return True
+    args = getattr(reason, 'args', ()) or ()
+    if args and args[0] in (1213, 1205):
+        return True
+    text = str(reason).lower()
+    if any(sig in text for sig in _WRITE_RACE_SIGNATURES):
+        return True
+    _missing = ('does not exist' in text and 'column' in text) or 'unknown column' in text or 'ora-00904' in text  # SILENT-OK: a boolean test, no default
+    return _missing and _BIDX_SUFFIX.lower() in text
+
+
 def _is_oracle_text_overflow(reason):
     """True when `reason` is Oracle's own ORA-12899 ('value too large for column'), the
     signature a plain `text` write hits once the value exceeds the blanket VARCHAR2(4000) every
@@ -6893,6 +7631,13 @@ class _ThreadLeasedPool:
             tl = _threading.local()
             self.__dict__['_local'] = tl
         return tl
+
+    def _relay_claim_key(self):
+        """The database this runtime is, so every page on it shares what belongs to the database: the owed
+        audit backlog and its refusal, an audit outage, the one relay (as a SQLite file already does). A
+        runtime built without the shared pool registry is its own."""
+        sink = self.__dict__.get('_pool_sink')
+        return ('pool',) + tuple(sink) if sink else ('runtime', id(self))
 
     # -- subclasses supply these two --------------------------------------------------
     def _pool_get(self):
@@ -7034,7 +7779,96 @@ class _ThreadLeasedPool:
                 pass
 
 
-class PostgresRuntime(_ThreadLeasedPool, _QueryableRuntime):
+class _SessionLockRelayClaim:
+    """THE AUDIT DRAIN CLAIM, TAKEN PER DRAIN, ON AN ENGINE WITH A SESSION LOCK (Postgres, MySQL; 0z1, RULED by
+    Ron 2026-11-27: the `mio audit relay` drain claim is consistent on every engine).
+
+    Both engines lend a lock the server releases when its session ends, so a process that dies mid-drain leaves
+    nothing stuck. It used to be taken on the pooled lease the drain happened to hold and NEVER released, so the
+    first process to drain held it for its life and no other process drained again; and `mio audit relay`
+    therefore took no claim on these engines, because it would have been refused whenever an app was running,
+    which let it deliver beside a live drain. Taken now on a dedicated connection of this runtime, the way
+    Oracle's row lock is, and released when the drain ends, so a relay and every app take turns."""
+
+    _RELAY_CLAIM_SQL = None
+    _RELAY_RELEASE_SQL = None
+    _RELAY_CLAIM_GUARD = _clock_threading.Lock()
+
+    def _relay_claim_new_connection(self):
+        raise NotImplementedError
+
+    def _relay_claim_connection(self):
+        conn = getattr(self, '_relay_lock_conn', None)
+        if conn is not None:
+            try:
+                c = conn.cursor()
+                c.execute("SELECT 1")
+                c.fetchall()
+                c.close()
+                return conn
+            except Exception:
+                import contextlib
+                with contextlib.suppress(Exception):
+                    conn.close()
+                self._relay_lock_conn = None
+        self._relay_lock_conn = self._relay_claim_new_connection()
+        return self._relay_lock_conn
+
+    def claim_relay_lock(self):
+        """True if this drain may run now, False if another drain, in any process, holds the claim."""
+        with self._RELAY_CLAIM_GUARD:
+            if getattr(self, '_relay_claimed', False):
+                return False            # a sibling thread of this runtime is draining
+            cur = self._relay_claim_connection().cursor()
+            try:
+                cur.execute(self._RELAY_CLAIM_SQL)
+                row = cur.fetchone()
+            finally:
+                cur.close()
+            got = bool((list(row.values())[0] if hasattr(row, 'values') else row[0]) if row else False)
+            self._relay_claimed = got
+            return got
+
+    def release_relay_lock(self):
+        with self._RELAY_CLAIM_GUARD:
+            if not getattr(self, '_relay_claimed', False):
+                return
+            self._relay_claimed = False
+            conn = getattr(self, '_relay_lock_conn', None)
+            if conn is None:
+                return
+            try:
+                cur = conn.cursor()
+                cur.execute(self._RELAY_RELEASE_SQL)
+                cur.fetchall()
+                cur.close()
+            except Exception:
+                # The session is gone, and the server released its lock with it.
+                import contextlib
+                with contextlib.suppress(Exception):
+                    conn.close()
+                self._relay_lock_conn = None
+
+    def _close_relay_claim(self):
+        conn = getattr(self, '_relay_lock_conn', None)
+        self._relay_lock_conn = None
+        self._relay_claimed = False
+        if conn is not None:
+            import contextlib
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+class PostgresRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRuntime):
+    _RELAY_CLAIM_SQL = 'SELECT pg_try_advisory_lock(3720401) AS got'
+    _RELAY_RELEASE_SQL = 'SELECT pg_advisory_unlock(3720401) AS released'
+
+    def _relay_claim_new_connection(self):
+        import psycopg2
+        conn = psycopg2.connect(self._conn_source)
+        conn.autocommit = True
+        return conn
+
     # A bare `%` in the statement reads as a `%s` placeholder here (_QueryableRuntime._SQL_PERCENT).
     _SQL_PERCENT = 'CHR(37)'
 
@@ -7082,9 +7916,13 @@ class PostgresRuntime(_ThreadLeasedPool, _QueryableRuntime):
     key_check_insert = ('INSERT INTO mohio_key_check (id, check_value, created_at) VALUES (1, ?, ?) '
                         'ON CONFLICT (id) DO NOTHING')
     PUSHABLE_OPS = _SQL_NUMERIC_PUSHABLE | _SQL_TEXT_PUSHABLE | _SQL_GROUP_PUSHABLE
+    PUSHES_MOMENTS = True     # the moment words on a declared datetime (0z4 slice 3), see _filter_where_sql
 
     # A failed statement ends the open transaction here (see _tolerate_missing_read).
     _failed_read_ends_transaction = True
+
+    def _sql_bytewise(self, expr):
+        return f'{expr} COLLATE "C"'      # byte order, whatever the database's own collation (0z4 slice 3)
 
     def _sql_numeric_cast(self, expr, kind):
         # Postgres is exact: BIGINT for integers, NUMERIC for decimals and money (no float rounding).
@@ -7153,7 +7991,12 @@ class PostgresRuntime(_ThreadLeasedPool, _QueryableRuntime):
             _stmt_tmo = _db_statement_timeout_ms()
             if _stmt_tmo > 0:
                 _pg_pool_kwargs['options'] = f'-c statement_timeout={_stmt_tmo}'
-            self._pg_pool = psycopg2.pool.ThreadedConnectionPool(_min, _max, url, **_pg_pool_kwargs)
+            # One pool per process for this database, role and settings, shared by the pages of a
+            # served directory (_shared_driver_pool). Each runtime still leases per thread.
+            self._pg_pool = _shared_driver_pool(
+                self, 'postgres', url, (_min, _max, tuple(sorted(_pg_pool_kwargs.items()))),
+                lambda: _pg_pool_keeping_open(psycopg2.pool, _min, _max, url, _pg_pool_kwargs),
+                lambda pool: pool.closeall())
             self._conn_source = url      # so an audit sibling can reach the same database
             self._cursor_factory = psycopg2.extras.RealDictCursor
             # Prove the credentials and the pool work NOW, at connect time, rather than
@@ -7325,21 +8168,41 @@ class PostgresRuntime(_ThreadLeasedPool, _QueryableRuntime):
         for _col in (columns or []):
             _check_ident(_col, 'column name')
         import time as _t, random as _r
+        # INSIDE A PROGRAM TRANSACTION THE RETRY UNDOES ONLY ITS OWN ATTEMPT (banking R71 chunk C, 2026-11-28).
+        # A failed statement aborts the whole Postgres transaction, and the retry used to clear that by rolling
+        # the connection back: every write the transaction made before this table's first write went with it,
+        # and the transaction carried on and committed the rest. MEASURED through mio serve: a handler that
+        # saved to db.ledger and then first-wrote a table another connection was creating answered 201, kept
+        # only the second row, and its record of the first was acknowledged against an envelope the database
+        # no longer held. A savepoint around each attempt rolls back the attempt and nothing before it.
+        _sp = bool(self._in_transaction)
         for attempt in range(12):
+            if _sp:
+                _spc = self.conn.cursor()
+                _spc.execute('SAVEPOINT mohio_ensure_table')
+                _spc.close()
+            self._ensure_savepoint = _sp
             try:
-                return self._ensure_table_once(table, columns, id_value=id_value,
-                                               allow_new_columns=allow_new_columns)
+                out = self._ensure_table_once(table, columns, id_value=id_value,
+                                              allow_new_columns=allow_new_columns)
+                self._ensure_savepoint = False
+                if _sp:
+                    _spc = self.conn.cursor()
+                    _spc.execute('RELEASE SAVEPOINT mohio_ensure_table')
+                    _spc.close()
+                return out
             except _UniqueBuildRefused:
+                self._undo_ensure_attempt(_sp)
                 raise           # a refused `unique` is not the create race this loop tolerates
             except Exception as e:
                 # ONLY THE RACE IS RETRIED. A schema the program genuinely disagrees with is a
                 # permanent error, and retrying it twelve times would turn one clear message
                 # into a slow one. The race announces itself: the database says the relation
                 # already exists, or the index does. Same test the audit chain already uses.
+                self._undo_ensure_attempt(_sp)
                 _text = str(e).lower()
                 if 'already exists' not in _text and 'duplicate' not in _text:
                     raise
-                self._rollback_after_failure()
                 getattr(self, '_column_cache', {}).pop(table, None)
                 if self.schema_already_has(table, columns):
                     return          # somebody else finished it while this attempt was failing
@@ -7349,8 +8212,23 @@ class PostgresRuntime(_ThreadLeasedPool, _QueryableRuntime):
         # not a saved copy of the first error: by now that one is minutes old and describes a
         # moment that has passed, and the audit path's own retry ends the same way for the same
         # reason.
+        self._ensure_savepoint = False
         return self._ensure_table_once(table, columns, id_value=id_value,
                                        allow_new_columns=allow_new_columns)
+
+    def _undo_ensure_attempt(self, savepoint):
+        """Clear one failed attempt of ensure_table: back to its savepoint inside a program transaction, so
+        the writes before it stay, or the whole connection outside one, where nothing of the program's is open."""
+        self._ensure_savepoint = False
+        if not savepoint:
+            self._rollback_after_failure()
+            return
+        cur = self.conn.cursor()
+        try:
+            cur.execute('ROLLBACK TO SAVEPOINT mohio_ensure_table')
+            cur.execute('RELEASE SAVEPOINT mohio_ensure_table')
+        finally:
+            cur.close()
 
     def _join_index_spec(self, table, col):
         idx = _index_name('ix', table, col)
@@ -7441,14 +8319,19 @@ class PostgresRuntime(_ThreadLeasedPool, _QueryableRuntime):
             # instead of silently skipped. ADD COLUMN IF NOT EXISTS is idempotent.
             _col_types = self._create_col_types(table) if table else {}
             for c in columns:
-                if c == 'id':
+                # ONLY A COLUMN THAT IS MISSING (found 2026-11-28, the receipt relation): ADD COLUMN IF NOT EXISTS
+                # takes ACCESS EXCLUSIVE even when the column is there, so it waited behind any open reader of
+                # the table and every write queued behind it. Measured: `mio audit relay` stalled 600 s on the
+                # receipt relation while another connection held a plain SELECT open (a table with a declared or
+                # owned unique rule takes this path once per process). MySQL's path already diffs first.
+                if c == 'id' or c in _existing:
                     continue
                 cur.execute(f'ALTER TABLE "{table}" ADD COLUMN IF NOT EXISTS "{c}" '
                            f'{self._declared_column_sql_type(_col_types.get(c))}')
             # A field declared `unique` on a shape-governed table becomes a real single-column
             # unique index (same rule as the SQLite runtime), so a duplicate is refused on every
             # write verb. Fail loud if existing data already violates it rather than skipping.
-            for c in [_c for _c in (getattr(self, '_shaped_unique_cols', {}) or {}).get(table, [])
+            for c in [_c for _c in _unique_cols_for(self, table)
                       if _c in _existing and _c != 'id']:
                 _idx = _index_name('ux', table, c)
                 try:
@@ -7486,7 +8369,9 @@ class PostgresRuntime(_ThreadLeasedPool, _QueryableRuntime):
             # column that could not be added, produced no error here; the program carried
             # on and died later on a raw Postgres string, or worse, dropped the write.
             # A schema the runtime cannot build is not a warning. Fail loud, name the fix.
-            self._rollback_after_failure()
+            # Inside a program transaction ensure_table rolls back to its own savepoint instead.
+            if not getattr(self, '_ensure_savepoint', False):
+                self._rollback_after_failure()
             raise RuntimeError(
                 f"Could not build the schema for table '{table}'.\n"
                 f"  columns: {', '.join(columns)}\n"
@@ -7659,6 +8544,48 @@ class PostgresRuntime(_ThreadLeasedPool, _QueryableRuntime):
             try: cur.close()
             except Exception: pass
             raise   # re-raise so the executor routes to on.failure as before
+
+    def save_rows(self, table, rows):
+        """MultiInsertPlan's executor (PlanGuard, the runtime slice): the rows a loop of one `save`
+        buffered, written as ONE INSERT and written exactly as `save` writes each one -- the same
+        audit-relation refusal, the same column rule (no column is added, a field the table lacks is
+        refused), the same id rule (an id is asked for only where the table has one). Returns the ids
+        in order, or None when the rows do not share one column list, and the caller writes them one at
+        a time, in order. Chunked under Postgres's bind-parameter limit, so a large batch is several
+        statements of many rows, never one that the server refuses."""
+        rows = list(rows or [])
+        if not rows:
+            return []
+        cols = list(rows[0].keys())
+        if not cols or any(set(r.keys()) != set(cols) for r in rows):
+            return None
+        from mohio_audit_grades import assert_write_allowed as _awa
+        _awa(table)          # audit relations only via the chaining path
+        self.ensure_table(table, cols, id_value=rows[0].get('id'), allow_new_columns=False)
+        import psycopg2.extras as _pgx
+        q = self.quote_ident
+        _has_id = self._table_has_id(table)
+        stmt = ('INSERT INTO %s (%s) VALUES %%s%s'
+                % (q(table), ', '.join(q(c) for c in cols), (' RETURNING %s' % q('id')) if _has_id else ''))
+        cur = self.conn.cursor()
+        try:
+            values = [tuple(r[c] for c in cols) for r in rows]
+            returned = _pgx.execute_values(cur, stmt, values, fetch=_has_id,
+                                           page_size=max(1, min(1000, 65535 // len(cols))))
+            ids = ([(r['id'] if isinstance(r, dict) else r[0]) for r in returned] if _has_id
+                   else [None] * len(rows))
+            if not self._in_transaction:
+                self.conn.commit()
+            cur.close()
+            return ids
+        except Exception:
+            # Heal the connection exactly as `save` does after a failed insert.
+            self._rollback_after_failure()
+            try:
+                cur.close()
+            except Exception:  # SILENT-SHAPE-OK: closing a cursor whose statement already failed
+                pass
+            raise
 
     def unique_index_sets(self, table):
         """Every unique index on `table` but its primary key, as sets of lower-case column names, or
@@ -7846,15 +8773,18 @@ class PostgresRuntime(_ThreadLeasedPool, _QueryableRuntime):
                 return self._tolerate_missing_read(table, e, [])
             raise
 
-    def update_multi(self, table, updates, conditions, empty=()):
-        self._validate_fields(table, list(conditions) + [f for f, _t in empty])
+    def update_multi(self, table, updates, conditions, empty=(), guard=None, adjust=None):
+        self._validate_fields(table, list(conditions) + [f for f, _t in empty]
+                              + _update_extra_fields(guard, adjust))
         try:
             if not conditions and not empty:
                 return 0
-            set_clause = ', '.join(f'"{k}" = %s' for k in updates)
+            x_set, x_set_p, x_where, x_where_p = self._update_extra_sql(table, guard, adjust)
+            set_clause = ', '.join([f'"{k}" = %s' for k in updates] + [p.replace('?', '%s') for p in x_set])
             where = ' AND '.join([f'"{f}" = %s' for f in conditions]
-                                 + self._empty_test_sql(lambda c: f'"{c}"', empty))
-            params = list(updates.values()) + list(conditions.values())
+                                 + self._empty_test_sql(lambda c: f'"{c}"', empty)
+                                 + [p.replace('?', '%s') for p in x_where])
+            params = list(updates.values()) + x_set_p + list(conditions.values()) + x_where_p
             cur = self.conn.cursor()
             cur.execute(f'UPDATE "{table}" SET {set_clause} WHERE {where}', params)
             count = cur.rowcount
@@ -8121,7 +9051,8 @@ class PostgresRuntime(_ThreadLeasedPool, _QueryableRuntime):
         try:
             self.release_thread_connection()
         finally:
-            self._pg_pool.closeall()
+            self._close_relay_claim()
+            _close_driver_pool(self, lambda: self._pg_pool.closeall())
 
 
 class _BoundedConnPool:
@@ -8173,7 +9104,44 @@ class _BoundedConnPool:
                 pass
 
 
-class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
+class MySQLRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRuntime):
+    _insert_once_from = ' FROM DUAL'
+    _RELAY_CLAIM_SQL = "SELECT GET_LOCK('mohio_audit_relay', 0) AS got"
+    _RELAY_RELEASE_SQL = "SELECT RELEASE_LOCK('mohio_audit_relay') AS released"
+
+    def _relay_claim_new_connection(self):
+        conn = self._make_conn()
+        conn.autocommit(True)
+        return conn
+
+    def _insert_once_conflict(self, key):
+        # A key another process inserted a moment ago is a no-op; INSERT IGNORE would turn every other
+        # error into a warning too.
+        return f' ON DUPLICATE KEY UPDATE {self.quote_ident(key)} = {self.quote_ident(key)}'
+
+    def insert_once(self, table, cols, row, key):
+        """MySQL's insert_once: True when this call inserted the row. Not through the ON DUPLICATE KEY clause: this
+        connection counts matched rows (FOUND_ROWS), so a duplicate set to itself also reads as one row. The key
+        another writer holds meets the relation's unique rule (1062), which InnoDB undoes for that statement
+        alone, and is the answer no; any other refusal raises."""
+        import pymysql
+        q = self.quote_ident
+        sql = (f'INSERT INTO {q(table)} ({", ".join(q(c) for c in cols)}) '
+               f'SELECT {", ".join(["%s"] * len(cols))} FROM DUAL WHERE NOT EXISTS '
+               f'(SELECT 1 FROM {q(table)} WHERE {q(key)} = %s)')
+        k = list(cols).index(key)
+        cur = self.raw_cursor()
+        try:
+            try:
+                cur.execute(sql, list(row) + [row[k]])
+            except pymysql.err.IntegrityError as e:
+                if not e.args or e.args[0] != 1062:
+                    raise
+                return False
+            return (cur.rowcount or 0) > 0
+        finally:
+            cur.close()
+
     # WHAT THIS CONNECTOR CAN EMIT. No bulk path: `save_many` is not overridden here, so this
     # connector declines the batch and the caller writes one row at a time. LOAD DATA is a MySQL
     # feature and this code does not emit it either.
@@ -8214,13 +9182,16 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
         ' max_uses INT NOT NULL DEFAULT 1, uses INT NOT NULL DEFAULT 0,'
         ' INDEX mohio_tokens_subject (subject))',
     )
-    own_reads_open_snapshot = True       # a read opens the snapshot (see _QueryableRuntime)
+    # A read no longer opens a lasting snapshot: every MySQL connection reads committed (0z0, 2026-11-27), so
+    # a table the request then creates is writable by key like any other, as on Postgres (see _QueryableRuntime).
+    own_reads_open_snapshot = False
     key_check_ddl = ('CREATE TABLE IF NOT EXISTS mohio_key_check (id INT PRIMARY KEY,'
                      ' check_value VARCHAR(128) NOT NULL, created_at DOUBLE NOT NULL)',)
     key_check_insert = ('INSERT IGNORE INTO mohio_key_check (id, check_value, created_at) '
                         'VALUES (1, ?, ?)')
     ident_quotes = ('`', '`')      # MySQL and MariaDB: a double-quoted word is a STRING here
     PUSHABLE_OPS = _SQL_NUMERIC_PUSHABLE | _SQL_TEXT_PUSHABLE | _SQL_GROUP_PUSHABLE
+    PUSHES_MOMENTS = True     # the moment words on a declared datetime (0z4 slice 3), see _filter_where_sql
 
     # A failed statement ends the open transaction here (see _tolerate_missing_read).
     _failed_read_ends_transaction = True
@@ -8230,6 +9201,9 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
     def _sql_text_cast(self, expr):
         # MySQL has no CAST AS TEXT; the character target is CHAR.
         return f'CAST({expr} AS CHAR)'
+
+    def _sql_bytewise(self, expr):
+        return f'CAST({expr} AS BINARY)'  # byte order, whatever the column's collation (0z4 slice 3)
 
     def _sql_numeric_cast(self, expr, kind):
         # MySQL: SIGNED for integers, DECIMAL for decimals and money (exact, generous scale).
@@ -8247,6 +9221,7 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
     _decimal_storage_is_scaled_integer = False
     _BARE_DECIMAL_MAX_DIGITS = 65
     _BARE_DECIMAL_SCALE = 30
+    _loose_decimal_container_scale = _BARE_DECIMAL_SCALE   # read back trimmed, see _coerce_read
 
     def _declared_column_sql_type(self, declared_type):
         dt = (declared_type or '').lower()
@@ -8374,6 +9349,7 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
         try:
             import pymysql
             import pymysql.cursors
+            import pymysql.constants.CLIENT
             # Parse URL: mysql://user:pass@host:port/dbname
             import urllib.parse as _up
             p = _up.urlparse(url)
@@ -8393,7 +9369,7 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
                          f'lock_wait_timeout={_lock_tmo}' if _stmt_tmo > 0 else None)
 
             def _make():
-                return pymysql.connect(
+                conn = pymysql.connect(
                     host=p.hostname or 'localhost',
                     port=p.port or 3306,
                     user=p.username,
@@ -8402,8 +9378,26 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
                     cursorclass=pymysql.cursors.DictCursor,
                     autocommit=False,
                     init_command=_init_cmd,
+                    # AN UPDATE COUNTS THE ROWS IT MATCHED, as Postgres, SQLite and Oracle count them
+                    # (2026-11-23). MySQL's default counts only rows whose value moved, so a row written
+                    # with the value it already held answered `when nothing changed` here alone.
+                    client_flag=pymysql.constants.CLIENT.FOUND_ROWS,
                 )
-            self._my_pool = _BoundedConnPool(_max, _make)
+                # READ COMMITTED, AS POSTGRES AND ORACLE READ (0z0, RULED by Ron 2026-11-27: align to Postgres).
+                # MySQL's default, REPEATABLE READ, read every statement of a transaction through the snapshot
+                # its first read took: a read, then an outbound call that made another process write, then a
+                # read again saw the row on Postgres and not on MySQL. A session setting, so every connection
+                # this factory makes reads alike: the pool's, the DDL sibling's, the relay claim's and the
+                # audit twin's. A paged read that wants one snapshot asks for it itself (_begin_read_snapshot).
+                _ic = conn.cursor()
+                try:
+                    _ic.execute('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED')
+                finally:
+                    _ic.close()
+                return conn
+            self._my_pool = _shared_driver_pool(
+                self, 'mysql', url, (_min, _max, _init_cmd),
+                lambda: _BoundedConnPool(_max, _make), lambda pool: pool.closeall())
             self._make_conn = _make      # the DDL sibling's factory (see _ddl_cursor)
             self._conn_source = url      # so an audit sibling can reach the same database
             # Prove the credentials work at connect time rather than on the first request,
@@ -8685,7 +9679,7 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
         # index (same rule as the other runtimes). MySQL cannot index a TEXT column without a
         # prefix length, so the (255) the composite path already uses applies here too. CREATE
         # UNIQUE INDEX has no IF NOT EXISTS on MySQL, so a duplicate-name create is tolerated.
-        for c in [_c for _c in (getattr(self, '_shaped_unique_cols', {}) or {}).get(table, [])
+        for c in [_c for _c in _unique_cols_for(self, table)
                   if _c in existing]:
             _idx = _index_name('ux', table, c)
             try:
@@ -8941,15 +9935,18 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
                 return self._tolerate_missing_read(table, e, [])
             raise
 
-    def update_multi(self, table, updates, conditions, empty=()):
-        self._validate_fields(table, list(conditions) + [f for f, _t in empty])
+    def update_multi(self, table, updates, conditions, empty=(), guard=None, adjust=None):
+        self._validate_fields(table, list(conditions) + [f for f, _t in empty]
+                              + _update_extra_fields(guard, adjust))
         try:
             if not conditions and not empty:
                 return 0
-            set_clause = ', '.join(f'`{k}` = %s' for k in updates)
+            x_set, x_set_p, x_where, x_where_p = self._update_extra_sql(table, guard, adjust)
+            set_clause = ', '.join([f'`{k}` = %s' for k in updates] + [p.replace('?', '%s') for p in x_set])
             where = ' AND '.join([f'`{f}` = %s' for f in conditions]
-                                 + self._empty_test_sql(lambda c: f'`{c}`', empty))
-            params = list(updates.values()) + list(conditions.values())
+                                 + self._empty_test_sql(lambda c: f'`{c}`', empty)
+                                 + [p.replace('?', '%s') for p in x_where])
+            params = list(updates.values()) + x_set_p + list(conditions.values()) + x_where_p
             cur = self.conn.cursor()
             cur.execute(f'UPDATE `{table}` SET {set_clause} WHERE {where}', params)
             count = cur.rowcount
@@ -9085,27 +10082,17 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
             self._rollback_after_failure()
             raise
 
-    _DEADLOCK_TRIES = 5
-
-    def _retry_deadlock(self, attempt):
-        """MySQL ANSWERS A RACE ON THE KEY WITH A DEADLOCK (1213), and rolls the losing transaction
-        back whole (measured 2026-10-27: 20 saves of one key over four servers, the losers refused
-        with `Deadlock found`, a `save or update` loser with a 500). Outside a program transaction
-        the guarded write IS the whole transaction, so it is run again, and finds the row that won.
-        Inside one, everything before it in the transaction is gone too, so it is raised as it was."""
-        for n in range(self._DEADLOCK_TRIES):
-            try:
-                return attempt()
-            except Exception as e:
-                if (self._in_transaction or n == self._DEADLOCK_TRIES - 1
-                        or not ('1213' in str(e) or 'deadlock found' in str(e).lower())):
-                    raise
-
+    # MySQL ANSWERS A RACE ON THE KEY WITH A DEADLOCK (1213) and rolls the losing transaction back whole
+    # (measured 2026-10-27: 20 saves of one key over four servers). The loser is tried again ONCE, by the one
+    # write-race retry every write verb on every engine goes through (_regulated_write, RULED 2026-11-28),
+    # which starts the transaction again when nothing in it was written. This driver ran its own five tries
+    # under that one as well (T1-ONE-WRITE-RACE-RETRY, 2026-11-29): up to twenty attempts for one race, and
+    # a mutation of either layer could not show the other doing the work.
     def save_if_not_exists(self, table, fields, key_cols):
-        return self._retry_deadlock(lambda: self._save_if_not_exists_once(table, fields, key_cols))
+        return self._save_if_not_exists_once(table, fields, key_cols)
 
     def upsert(self, table, fields, match_field, insert_only=()):
-        return self._retry_deadlock(lambda: self._upsert_once(table, fields, match_field, insert_only))
+        return self._upsert_once(table, fields, match_field, insert_only)
 
     def _save_if_not_exists_once(self, table, fields, key_cols):
         """Insert only if no row matches key_cols -- `save ... unless a, b exists`. One atomic
@@ -9181,6 +10168,16 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
         if ddl is None:
             ddl = self._make_conn()
             ddl.autocommit(True)
+            # A BOUNDED WAIT FOR THE TABLE (RULED by Ron 2026-11-28). This DDL waits for every open transaction
+            # that has touched the table, and two requests widening one table each waited on the other's open
+            # request transaction with no limit, past their deadline: MEASURED with two `mio serve` processes,
+            # both answered 504 and 500. A few seconds, then MySQL says lock wait timeout, and the first write
+            # starts its transaction again (_first_write_may_retry), which lets the other request's DDL finish.
+            _c = ddl.cursor()
+            try:
+                _c.execute(f'SET SESSION lock_wait_timeout = {_ddl_lock_wait_seconds()}')
+            finally:
+                _c.close()
             self._tls.ddl_conn = ddl
         return ddl.cursor()
 
@@ -9212,12 +10209,19 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
         # the page and the count both read it; READ ONLY lets InnoDB skip transaction-id overhead.
         # START TRANSACTION implicitly commits any pending autocommit statement, which for reads is
         # a no-op.
+        # A consistent snapshot needs REPEATABLE READ: at READ COMMITTED, the session's own level (0z0),
+        # MySQL ignores WITH CONSISTENT SNAPSHOT and the page and the count would read apart. Asked for this
+        # one transaction, as Postgres asks (`SET TRANSACTION`, without SESSION, lasts one transaction).
+        # A read left open refuses the SET (1568, measured on a paged join 2026-11-27); START TRANSACTION would
+        # have ended it anyway, so it is ended first, as begin_transaction ends one.
+        self.end_idle_transaction()
         cur = self.conn.cursor()
         try:
+            cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
             cur.execute('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
         finally:
             cur.close()
-        return 'MySQL InnoDB consistent-snapshot READ ONLY transaction'
+        return 'MySQL InnoDB REPEATABLE READ consistent-snapshot READ ONLY transaction'
 
     def _end_read_snapshot(self):
         # Read-only: a rollback releases the snapshot transaction. ROLLBACK with nothing pending is
@@ -9229,7 +10233,8 @@ class MySQLRuntime(_ThreadLeasedPool, _QueryableRuntime):
         try:
             self.release_thread_connection()
         finally:
-            self._my_pool.closeall()
+            self._close_relay_claim()
+            _close_driver_pool(self, lambda: self._my_pool.closeall())
 
 
 # MariaDB is MySQL-compatible — same class, same driver
@@ -9237,6 +10242,73 @@ MariaDBRuntime = MySQLRuntime
 
 
 class MongoRuntime(_QueryableRuntime):
+    def datetime_rewrites(self, table, col):
+        """MongoDB's form of _QueryableRuntime.datetime_rewrites: the stored strings of `col` that are not the one
+        canonical datetime text. A BSON date a document holds is a moment already, not text to order, and is left."""
+        coll = self._mongo_db[table]
+        rewrites, refused = [], []
+        for stored in coll.distinct(col):
+            if not isinstance(stored, str) or not stored.strip() or _CANONICAL_DATETIME.match(stored):
+                continue
+            n = coll.count_documents({col: stored})
+            canonical = _canonical_datetime_text(stored)
+            if canonical is None:
+                refused.append((stored, n))
+            else:
+                rewrites.append((stored, canonical, n))
+        return sorted(rewrites), sorted(refused)
+
+    def rewrite_datetimes(self, table, col, rewrites):
+        """Each value `datetime_rewrites` named, stored as its canonical text. MongoDB runs no transaction here, so
+        each value is rewritten on its own; a run stopped halfway leaves canonical and old values, and the next start
+        rewrites the rest. A unique index that two old values would meet refuses, naming both. The declared
+        indexes are built first (prepare_write): with no unique index under the rewrite, two old values naming
+        one moment would both become the same canonical text and the collection would hold it twice, unrefused."""
+        from pymongo.errors import DuplicateKeyError
+        self.prepare_write(table)
+        coll = self._mongo_db[table]
+        for stored, canonical, _n in rewrites:
+            try:
+                coll.update_many({col: stored}, {'$set': {col: canonical}})
+            except DuplicateKeyError as e:
+                raise MohioRuntimeError(
+                    f"db.{table}.{col} holds each value once, and {stored!r} is the moment another stored value already "
+                    f"names, so storing it in the one datetime form would hold that moment twice ({e}).\n"
+                    f"    Keep one document for each moment, then start the program again.") from e
+        left, _bad = self.datetime_rewrites(table, col)
+        if left:
+            raise MohioRuntimeError(
+                f"db.{table}.{col}: {sum(r[2] for r in left)} stored datetime value(s) are still not in the one form after "
+                f"the rewrite (first: {left[0][0]!r}). Something else may be writing to db.{table} while the program "
+                f"starts.\n  To proceed: stop it, then start the program again.")
+
+    def insert_unless_present(self, table, cols, rows, key):
+        """MongoDB's form of _QueryableRuntime.insert_unless_present: an upsert on the key that only ever
+        inserts. Two at once meet the collection's unique index, and the loser's duplicate-key refusal is
+        the no-op; any other refusal raises. The index is built first (prepare_write), as for every
+        write verb here: an upsert with no unique index under it lets two at once both insert."""
+        from pymongo.errors import DuplicateKeyError
+        self.prepare_write(table)
+        coll = self._mongo_db[table]
+        k = list(cols).index(key)
+        for r in rows:
+            try:
+                coll.update_one({key: r[k]}, {'$setOnInsert': dict(zip(cols, r))}, upsert=True)
+            except DuplicateKeyError:
+                continue   # SILENT-SHAPE-OK: the row is there, inserted by the other deliverer
+
+    def insert_once(self, table, cols, row, key):
+        """MongoDB's insert_once: an upsert on the key that only inserts; True when this call inserted it."""
+        from pymongo.errors import DuplicateKeyError
+        self.prepare_write(table)
+        k = list(cols).index(key)
+        try:
+            res = self._mongo_db[table].update_one({key: row[k]}, {'$setOnInsert': dict(zip(cols, row))},
+                                                   upsert=True, session=getattr(self, '_mongo_session', None))
+        except DuplicateKeyError:
+            return False   # the other deliverer's row is there
+        return res.upserted_id is not None
+
     # DECLARED exemption from field validation, with the reason, per the safety floor's
     # contract. This is NOT "Mongo was forgotten" -- the idea genuinely does not transfer.
     #
@@ -9252,11 +10324,43 @@ class MongoRuntime(_QueryableRuntime):
     # decision on the record rather than an oversight nobody wrote down.
     supports_field_validation = False
     # MongoDB multi-document transactions require a REPLICA SET (they are built on the oplog, which a
-    # standalone node does not have). Until Mohio wires real Mongo sessions/transactions, a multi-write
-    # handler on Mongo cannot be made atomic, so the interpreter refuses it loudly with the fix rather
-    # than wrapping it in a begin/commit that does nothing. A single-write handler is already atomic
-    # and is unaffected.
+    # standalone node does not have). Mohio runs a session transaction around ONE verb on a replica set
+    # (a regulated write and its envelope, WP-A6; a `save all`, ATOM-2, through one_commit_scope), but
+    # not yet around a program's several statements (T1-MONGO-PROGRAM-TRANSACTION), so a multi-write
+    # handler or a `transaction` block on Mongo refuses loudly with the fix rather than wrapping it in a
+    # begin/commit that does nothing. A single-write handler is already atomic and is unaffected.
     supports_transactions = False
+
+    def one_commit_scope(self):
+        """A scope in which several writes on this connection commit as ONE, or None when this deployment
+        cannot make one (ATOM-2: a `save all` keeps all of its rows or none).
+
+        A replica set or a sharded cluster runs a session transaction, the same one a regulated write's
+        envelope uses (WP-A6); every write here passes the ambient `_mongo_session`, so the rows join it.
+        A standalone server has no multi-document transaction, and a topology that cannot be read is
+        treated as one, so both answer None and the caller refuses. Inside a regulated write's own session
+        the batch is already in one transaction, so it joins that one rather than opening another."""
+        if getattr(self, '_mongo_session', None) is not None:
+            return _nullcontext()
+        if getattr(self, '_one_commit_atomic', None) is None:
+            from mohio_capability import _mongo_deployment_atomic
+            self._one_commit_atomic = _mongo_deployment_atomic(self) is True
+        if not self._one_commit_atomic:
+            return None
+        return self._session_transaction()
+
+    @_contextmanager
+    def _session_transaction(self):
+        session = self._client.start_session()
+        self._mongo_session = session
+        try:
+            with session.start_transaction():
+                yield
+            # a clean exit from the `with` committed the transaction; an exception aborted it
+        finally:
+            self._mongo_session = None
+            session.end_session()
+
     field_validation_note = (
         "MongoDB is schemaless: a collection has no column list to validate against, and "
         "documents legitimately differ in shape. Field-name safety for Mongo comes from the "
@@ -9355,7 +10459,7 @@ class MongoRuntime(_QueryableRuntime):
         # `unique` that silently does not apply is the decorative-modifier lie this build removes.
         # `id` is stored as `_id`, which is already unique; an index on a field `id` that no
         # document carries would refuse the second write as a duplicate null.
-        for c in [_c for _c in (getattr(self, '_shaped_unique_cols', {}) or {}).get(table, [])
+        for c in [_c for _c in _unique_cols_for(self, table)
                   if _c != 'id']:
             try:
                 self._mongo_db[table].create_index([(c, 1)], unique=True, name=f"ux_{c}"[:120])
@@ -9368,12 +10472,40 @@ class MongoRuntime(_QueryableRuntime):
                     continue
                 raise _unique_build_refusal(self, table, c, _e)
 
+    def _declared_filled(self, table, doc):
+        """`doc` with every field the table's shape declares and the document lacks, as empty (None).
+        A SQL engine creates every declared column, so a field the program never wrote reads as empty
+        there; a document simply has no key, and the read refused "'x' is not a field"
+        (T2-MONGO-DECLARED-FIELD-READS-EMPTY). A field no shape declares is still absent, and still
+        refuses: only what the program declared is promised."""
+        for c in (getattr(self, '_shaped_all_cols', {}) or {}).get(table, []):
+            if c != 'id' and c not in doc:
+                doc[c] = None
+        # A BARE DECIMAL READS AS ITS ONE NUMBER HERE TOO (T2-MONGO-BARE-DECIMAL-LEGACY-READ, RULED
+        # 2026-11-24): a Decimal128 keeps the places it was written with, and a document written before
+        # 6.0.3 still carries them, so `100.0` read back `100.0` here and `100` on every SQL engine. The
+        # trim every SQL read applies (_decode_bare_decimal) runs for each field the shape declares as
+        # a bare `decimal`; a loose field and a dec.N keep their own rules. Every read of program data
+        # (one row, many rows, a join's two sides) passes through here.
+        for c, t in ((getattr(self, '_shaped_col_types', None) or {}).get(table) or {}).items():
+            if _is_bare_decimal_type(t) and isinstance(doc.get(c), Decimal):
+                doc[c] = _decode_bare_decimal(doc[c])
+            elif str(t or '').lower() == 'datetime' and isinstance(doc.get(c), str):
+                # The stored datetime form stays in storage (0z4), read back as every SQL read does (_coerce_read).
+                doc[c] = _coerce_read(doc[c], 'datetime')
+        return doc
+
+    def _row_out(self, table, doc):
+        """A document as the row a read hands back: `_id` as `id`, declared fields filled."""
+        doc['id'] = _mongo_id_out(doc.pop('_id', ''))
+        return self._declared_filled(table, doc)
+
     def retrieve_one(self, table, match_field, match_value):
         try:
             col = self._mongo_db[table]
             doc = col.find_one(_mongo_id_filter({match_field: match_value}))
             if doc:
-                doc['id'] = _mongo_id_out(doc.pop('_id', ''))
+                self._row_out(table, doc)
             return doc
         except Exception:
             # T1-GUARD-FAILOPEN: "no document matched" is the plain `doc is None`
@@ -9465,12 +10597,13 @@ class MongoRuntime(_QueryableRuntime):
         for d in docs:
             child = d.pop('mohio_joined', None) or {}
             row = {}
-            for k, v in d.items():
+            for k, v in self._declared_filled(spec['outer'], d).items():
                 if k == '_id':
                     row['o__id'] = str(v)
                 else:
                     row['o__' + k] = v
-            for k, v in child.items():
+            # A parent with no child keeps no i__ keys at all, which is how the nesting reads "none".
+            for k, v in (self._declared_filled(spec['inner'], child) if child else {}).items():
                 if k == '_id':
                     row['i__id'] = str(v)
                 else:
@@ -9516,9 +10649,13 @@ class MongoRuntime(_QueryableRuntime):
         # schemaless store has no fixed row shape to narrow a SELECT list against -- the
         # parameters are accepted (not used) only so this method's signature matches the shared
         # SQL-engine call site in _exec_FindBlock, which always passes them.
+        return self._find_query(table, _mongo_id_filter(where or {}), limit, order_by, order_dir, offset,
+                                order_keys)
+
+    def _find_query(self, table, query, limit=None, order_by=None, order_dir='asc', offset=0, order_keys=None):
+        """Run one find query, sorted, skipped and limited in the driver; shared by find_many and find_filtered."""
         try:
             col = self._mongo_db[table]
-            query = _mongo_id_filter(where or {})
             cursor = col.find(query)
             if order_by or order_keys:
                 import pymongo
@@ -9536,7 +10673,7 @@ class MongoRuntime(_QueryableRuntime):
                 cursor = cursor.limit(int(limit))
             rows = []
             for doc in cursor:
-                doc['id'] = _mongo_id_out(doc.pop('_id', ''))
+                self._row_out(table, doc)
                 rows.append(doc)
             return rows
         except Exception:
@@ -9553,6 +10690,81 @@ class MongoRuntime(_QueryableRuntime):
             # T1-GUARD-FAILOPEN sibling of find_many above -- same reasoning, same fix
             # missed for this backend when count() was hardened elsewhere.
             raise
+
+    # ── A filtered find runs in the database (T2-MONGO-RANGE-FILTER-PUSHDOWN, 2026-11-19) ─────────────
+    # Every range, `is not` and text filter ran in the app on MongoDB, against the pushdown invariant,
+    # although MongoDB can run each of them. The same ops a SQL engine pushes push here, decided by the
+    # same shared code (can_push, on a declared, unencrypted field); a match-any / no.match group still
+    # runs in the app and is named so. Each filter means what the SQL engines' does (_filter_where_sql):
+    #   * a number compares through a $convert to decimal, as SQL casts, so a value stored as text by
+    #     another writer is still compared as the number it is; a document with no value there is never
+    #     above or below anything, as a SQL NULL is not;
+    #   * `is not` keeps a document with no value there, as SQL's `IS NULL OR !=` does;
+    #   * contains / starts with / ends with ignore case and take every character as itself;
+    #   * empty is no value or "", and not empty is neither.
+    PUSHABLE_OPS = _SQL_NUMERIC_PUSHABLE | _SQL_TEXT_PUSHABLE
+
+    _MONGO_RANGE = {'above': '$gt', 'below': '$lt', 'not_above': '$lte', 'not_below': '$gte',
+                    '>': '$gt', '<': '$lt', '>=': '$gte', '<=': '$lte'}
+
+    def _mongo_filter_query(self, table, where, range_filters, group_filters):
+        if group_filters and any(group_filters):
+            raise MohioRuntimeError(
+                "internal: a match-any / no.match group reached MongoDB's filtered find, which does not "
+                "run one; can_push should have kept it in the app. Please report it.")
+        from bson.decimal128 import Decimal128
+        declared = (getattr(self, '_shaped_col_types', None) or {}).get(table) or {}
+        ands = []
+        if where:
+            ands.append(_mongo_id_filter(where))
+        for flt in (range_filters or []):
+            field, op, val = flt[0], flt[1], flt[2]
+            val2 = flt[3] if len(flt) > 3 else None
+            kind = flt[4] if len(flt) > 4 else 'decimal'
+            key = '_id' if field == 'id' else field
+            if kind == 'text':
+                if op in _MONGO_TEXT_WORDS:
+                    ands.append({key: {'$regex': _mongo_text_pattern(op, val), '$options': 'i'}})
+                elif op == 'empty':
+                    ands.append({key: {'$in': [None, '']}})
+                elif op == 'not_empty':
+                    ands.append({key: {'$nin': [None, '']}})
+                elif op == 'is_not':
+                    ands.append({key: {'$ne': val}})
+                else:
+                    raise MohioRuntimeError(f"internal: MongoDB has no text filter for {op!r}; please report it.")
+                continue
+            num = {'$convert': {'input': '$' + key, 'to': 'decimal', 'onError': None, 'onNull': None}}
+
+            def bound(v):
+                return Decimal128(str(_canon_compare_value(Decimal(str(v)), declared.get(field))))
+            if kind == 'exact':
+                # No value is unequal to every number in an aggregation comparison, so `is not` keeps it.
+                ands.append({'$expr': {'$ne': [num, bound(val)]}})
+            elif op == 'between':
+                # no value sorts below every number, so its `$gte` the lower bound is already false
+                ands.append({'$expr': {'$and': [{'$gte': [num, bound(val)]}, {'$lte': [num, bound(val2)]}]}})
+            elif op in self._MONGO_RANGE:
+                # ...and below every number, so a below / not-above test must first ask for a value
+                ands.append({'$expr': {'$and': [{'$ne': [num, None]}, {self._MONGO_RANGE[op]: [num, bound(val)]}]}})
+            else:
+                raise MohioRuntimeError(f"internal: MongoDB has no numeric filter for {op!r}; please report it.")
+        if not ands:
+            return {}
+        return ands[0] if len(ands) == 1 else {'$and': ands}
+
+    def find_filtered(self, table, where=None, range_filters=None, limit=None,
+                      order_by=None, order_dir='asc', offset=0, order_keys=None,
+                      group_filters=None, push_order=False, push_order_keys=None,
+                      project_cols=None):
+        """find_many with the pushed filters joined to its query; ordering, skip and limit as find_many."""
+        return self._find_query(table, self._mongo_filter_query(table, where, range_filters, group_filters),
+                                limit, order_by, order_dir, offset, order_keys)
+
+    def count_filtered(self, table, where=None, range_filters=None, group_filters=None):
+        """The paginated total for a pushed find, counted by the same query, so the count and the page agree."""
+        return self._mongo_db[table].count_documents(
+            self._mongo_filter_query(table, where, range_filters, group_filters))
 
     # ── The one-time link ledger, the document-store answer (see _QueryableRuntime) ──────────
     # The same five questions; redeeming is one find_one_and_update whose filter is the whole
@@ -9682,6 +10894,13 @@ class MongoRuntime(_QueryableRuntime):
     # A BARE DECIMAL IS STORED AS ITS ONE NUMBER (T0-SQLITE-BARE-DECIMAL-EQUALITY, 2026-10-31): a
     # Decimal128 keeps the places it was given, and a document is read back without the trim every
     # SQL read applies (_decode_bare_decimal), so 100.0 showed as 100.0 here and 100 everywhere else.
+    # AND SAYS SO TO THE SHARED CODE: the base class's capability flag says a currency is stored as a
+    # scaled integer (SQLite's model), and this runtime inherited it, so every bound the shared code
+    # scales for that model was scaled here too. An `only when balance is not below amount` on a USD
+    # balance compared 100.00 with 3000 and answered 409 for a payment of 30 from 100, and a
+    # `.decrease` of 30.00 would subtract 3000 (found 2026-11-19, a plausible wrong answer, no error).
+    _decimal_storage_is_scaled_integer = False
+
     def _encode_typed_value(self, value, declared_type):
         if _is_bare_decimal_type(declared_type):
             text = _bare_decimal_text(value)
@@ -9733,10 +10952,12 @@ class MongoRuntime(_QueryableRuntime):
                 {'$set': updates},
                 session=getattr(self, '_mongo_session', None)   # WP-A6 ambient transaction
             )
-            return result.modified_count
+            # THE ROWS THE UPDATE MATCHED, as every SQL engine counts them (2026-11-23): a document
+            # written with the value it already held is a matched row, not "nothing changed".
+            return result.matched_count
         except Exception:
             # T1-GUARD-FAILOPEN: "0 documents matched" is the normal successful-execution
-            # outcome (modified_count == 0), which never reaches this except block. Any
+            # outcome (matched_count == 0), which never reaches this except block. Any
             # exception here is a genuine write failure and must not read as "matched
             # nothing."
             raise
@@ -9746,7 +10967,7 @@ class MongoRuntime(_QueryableRuntime):
             col = self._mongo_db[table]
             doc = col.find_one(_mongo_id_filter(dict(conditions)))
             if doc:
-                doc['id'] = _mongo_id_out(doc.pop('_id', ''))
+                self._row_out(table, doc)
             return doc
         except Exception:
             # T1-GUARD-FAILOPEN sibling of retrieve_one: no missing-collection ambiguity
@@ -9761,7 +10982,7 @@ class MongoRuntime(_QueryableRuntime):
                 raise _SeveralRows(table)
             doc = docs[0] if docs else None
             if doc:
-                doc['id'] = _mongo_id_out(doc.pop('_id', ''))
+                self._row_out(table, doc)
             return doc
         except Exception:
             raise
@@ -9772,7 +10993,7 @@ class MongoRuntime(_QueryableRuntime):
             q = _spec_to_mongo(spec) if spec else {}
             out = []
             for doc in self._mongo_db[table].find(q):
-                doc['id'] = _mongo_id_out(doc.pop('_id', ''))
+                self._row_out(table, doc)
                 out.append(doc)
             return out
         except Exception:
@@ -9803,7 +11024,7 @@ class MongoRuntime(_QueryableRuntime):
         """
         return ('id',)
 
-    def update_multi(self, table, updates, conditions, empty=()):
+    def update_multi(self, table, updates, conditions, empty=(), guard=None, adjust=None):
         self.prepare_write(table)   # an update can collide on a declared `unique` too (MHC-B019)
         try:
             col = self._mongo_db[table]
@@ -9812,8 +11033,20 @@ class MongoRuntime(_QueryableRuntime):
             # empty text too, in the same filter, so the update stays one atomic write.
             for f, is_text in (empty or ()):
                 flt[f] = {'$in': [None, '']} if is_text else None
-            result = col.update_many(flt, {'$set': updates})
-            return result.modified_count
+            # `only when` and `.decrease` (T1-CAS-INEQUALITY-GUARD) join the same filter and the same
+            # update_many, so the guard and the write stay one atomic operation here too.
+            _mongo_update_extra(flt, guard, adjust)
+            change = {'$set': updates} if updates else {}
+            if adjust:
+                change['$inc'] = {f: -v for f, v in adjust.items()}
+            # THE AMBIENT TRANSACTION (WP-A6), as update() and save() join it: a regulated update's
+            # data write and its audit envelope commit or abort together (2026-11-23; it ran outside).
+            result = col.update_many(flt, change, session=getattr(self, '_mongo_session', None))
+            # MATCHED, not modified (2026-11-23): `when nothing changed` is the guard or the match
+            # finding no document (RULED 2026-11-18). modified_count also said 0 for a document written
+            # with the value it already held, so a same-value write answered `nothing changed` here and
+            # changed on every SQL engine.
+            return result.matched_count
         except Exception:
             # T1-GUARD-FAILOPEN sibling of update(): "0 documents matched" is the normal
             # outcome, never this except block.
@@ -9855,7 +11088,8 @@ class MongoRuntime(_QueryableRuntime):
 
     def remove_all(self, table):
         try:
-            return self._mongo_db[table].delete_many({}).deleted_count
+            return self._mongo_db[table].delete_many(
+                {}, session=getattr(self, '_mongo_session', None)).deleted_count   # WP-A6 ambient transaction
         except Exception:
             # T1-GUARD-FAILOPEN sibling of remove(): "0 documents matched" is the normal
             # outcome, never this except block.
@@ -9864,7 +11098,8 @@ class MongoRuntime(_QueryableRuntime):
     def remove(self, table, match_field, match_value):
         try:
             col = self._mongo_db[table]
-            result = col.delete_many(_mongo_id_filter({match_field: match_value}))
+            result = col.delete_many(_mongo_id_filter({match_field: match_value}),
+                                     session=getattr(self, '_mongo_session', None))   # WP-A6 ambient transaction
             return result.deleted_count
         except Exception:
             # T1-GUARD-FAILOPEN: "0 documents matched" is the normal outcome, never this
@@ -9874,7 +11109,8 @@ class MongoRuntime(_QueryableRuntime):
     def remove_multi(self, table, conditions):
         try:
             col = self._mongo_db[table]
-            result = col.delete_many(_mongo_id_filter(dict(conditions)))
+            result = col.delete_many(_mongo_id_filter(dict(conditions)),
+                                     session=getattr(self, '_mongo_session', None))   # WP-A6 ambient transaction
             return result.deleted_count
         except Exception:
             # T1-GUARD-FAILOPEN sibling of remove_all()/remove(): "0 documents matched"
@@ -9916,7 +11152,7 @@ class MongoRuntime(_QueryableRuntime):
 def _make_db_runtime(driver: str, db_path: str = ':memory:', url: str = None):
     """
     Factory — returns the right DbRuntime based on declared driver type.
-    driver: 'postgres' | 'postgresql' | 'mysql' | 'sqlite' | anything else → sqlite
+    driver: a name in mohio_db_drivers.SUPPORTED_DB_DRIVERS; any other name refuses, below
 
     A NAMED backend with no connection string raises. It used to fall back to SQLite
     with a printed notice, as a local-dev convenience, and that convenience is the trap:
@@ -10046,26 +11282,20 @@ def _floor_checked(runtime, driver_name):
     return runtime
 
 
-def _sniff_driver(target):
+def _sniff_driver(target, source=None):
     """Detect a database driver from a connection string's own URL scheme.
 
     `connect ... as postgres` always names its driver explicitly, so _make_db_runtime
     never needed to guess. A consumer with no such declaration to read from (mio audit
     verify, pointed at a bare DATABASE_URL) has nothing else to go on -- this is that
     one detection point, feeding the same _make_db_runtime everything else already
-    goes through. A value with no recognized scheme (a bare filesystem path, the
-    common case) is sqlite, unchanged from today.
+    goes through. A value with no scheme (a bare filesystem path, the common case) is
+    sqlite, unchanged. A scheme Mohio does not open refuses, naming the ones it does
+    (M069, 2026-11-25): it used to return sqlite here, so `db2://` opened as a file name.
+    The schemes live in mohio_db_drivers.ADDRESS_SCHEMES.
     """
-    s = str(target or '').strip().lower()
-    if s.startswith(('postgres://', 'postgresql://')):
-        return 'postgres'
-    if s.startswith(('mysql://', 'mariadb://')):
-        return 'mysql'
-    if s.startswith(('mongodb://', 'mongodb+srv://')):
-        return 'mongo'
-    if s.startswith('oracle://'):
-        return 'oracle'
-    return 'sqlite'    # a `sqlite:` address, or a bare file path
+    from mohio_db_drivers import driver_from_address
+    return driver_from_address(target, source)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -10198,6 +11428,51 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
     all-or-nothing.
     """
 
+    def insert_unless_present(self, table, cols, rows, key):
+        """Oracle's form of _QueryableRuntime.insert_unless_present: numbered binds, FROM dual, and no
+        conflict clause, so the row another process inserted a moment ago meets this relation's own
+        unique rule (ORA-00001 naming it) and is passed over; a statement error rolls back that
+        statement alone, never the transaction. Any other refusal raises."""
+        q = self.quote_ident
+        n = len(cols)
+        sql = (f'INSERT INTO {q(table)} ({", ".join(q(c) for c in cols)}) '
+               f'SELECT {", ".join(":%d" % (i + 1) for i in range(n))} FROM dual WHERE NOT EXISTS '
+               f'(SELECT 1 FROM {q(table)} WHERE {q(key)} = :{n + 1})')
+        rule = _index_name('ux', table, key, limit=30).upper()
+        k = list(cols).index(key)
+        cur = self.raw_cursor()
+        try:
+            for r in rows:
+                try:
+                    cur.execute(sql, list(r) + [r[k]])
+                except self._oracledb.IntegrityError as e:
+                    if getattr(e.args[0], 'code', None) != 1 or rule not in str(e).upper():
+                        raise
+        finally:
+            cur.close()
+
+    def insert_once(self, table, cols, row, key):
+        """Oracle's insert_once: True when this call inserted the row. The row another writer holds meets the
+        relation's own unique rule (ORA-00001 naming it), which is the answer no; any other refusal raises."""
+        q = self.quote_ident
+        n = len(cols)
+        sql = (f'INSERT INTO {q(table)} ({", ".join(q(c) for c in cols)}) '
+               f'SELECT {", ".join(":%d" % (i + 1) for i in range(n))} FROM dual WHERE NOT EXISTS '
+               f'(SELECT 1 FROM {q(table)} WHERE {q(key)} = :{n + 1})')
+        rule = _index_name('ux', table, key, limit=30).upper()
+        k = list(cols).index(key)
+        cur = self.raw_cursor()
+        try:
+            try:
+                cur.execute(sql, list(row) + [row[k]])
+            except self._oracledb.IntegrityError as e:
+                if getattr(e.args[0], 'code', None) != 1 or rule not in str(e).upper():
+                    raise
+                return False
+            return (cur.rowcount or 0) > 0
+        finally:
+            cur.close()
+
     EMPTY_TEXT_IS_NULL = True     # Oracle stores '' as NULL (see _QueryableRuntime)
 
     sql_placeholder = ':1'   # informational; the methods below build `?` and renumber
@@ -10231,12 +11506,16 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
         # every other engine's. Every SQL this class builds, data and audit alike, quotes through here.
         return '"' + _check_ident(name).upper() + '"'
     PUSHABLE_OPS = _SQL_NUMERIC_PUSHABLE | _SQL_TEXT_PUSHABLE | _SQL_GROUP_PUSHABLE
+    PUSHES_MOMENTS = True     # the moment words on a declared datetime (0z4 slice 3), see _filter_where_sql
 
     _EMPTY_FROM = ' FROM DUAL'
 
     def _sql_text_cast(self, expr):
         # Oracle's portable text cast is TO_CHAR; CAST(... AS TEXT) is not a type Oracle knows.
         return f'TO_CHAR({expr})'
+
+    def _sql_bytewise(self, expr):
+        return f"NLSSORT({expr}, 'NLS_SORT=BINARY')"   # byte order, whatever NLS_COMP says (0z4 slice 3)
 
     def _sql_numeric_cast(self, expr, kind):
         # Oracle NUMBER holds both integers and decimals exactly; TO_NUMBER parses the stored text.
@@ -10354,10 +11633,13 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
             # An oracledb session pool, the Oracle-native equivalent of psycopg2's pool. NOWAIT so a
             # request for a busy pool fails fast (DPY-4005); _ThreadLeasedPool's deadline loop turns
             # that into a bounded wait and finally a loud _PoolExhausted, same as the other engines.
-            self._ora_pool = oracledb.create_pool(
-                min=_min, max=_max, increment=1,
-                getmode=oracledb.POOL_GETMODE_NOWAIT, session_callback=_sess_cb,
-                **self._conn_params)
+            self._ora_pool = _shared_driver_pool(
+                self, 'oracle', repr(sorted(self._conn_params.items())), (_min, _max, _stmt_tmo),
+                lambda: oracledb.create_pool(
+                    min=_min, max=_max, increment=1,
+                    getmode=oracledb.POOL_GETMODE_NOWAIT, session_callback=_sess_cb,
+                    **self._conn_params),
+                lambda pool: pool.close(force=True))
         except Exception as e:
             _ml = str(e).lower()
             # The Thin driver cannot talk to a server below 12.1 (it raises when it opens the pool's
@@ -10865,7 +12147,7 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
                         if getattr(e.args[0], 'code', None) != 1430:   # column already exists
                             raise
             # single-column unique index for a shape-declared `unique` field
-            for c in [_c for _c in (getattr(self, '_shaped_unique_cols', {}) or {}).get(table, [])
+            for c in [_c for _c in _unique_cols_for(self, table)
                       if _c != 'id']:
                 _idx = _index_name('ux', table, c, limit=30)
                 try:
@@ -11126,15 +12408,17 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
             except Exception: pass
             raise
 
-    def update_multi(self, table, updates, conditions, empty=()):
-        self._validate_fields(table, list(conditions) + [f for f, _t in empty])
+    def update_multi(self, table, updates, conditions, empty=(), guard=None, adjust=None):
+        self._validate_fields(table, list(conditions) + [f for f, _t in empty]
+                              + _update_extra_fields(guard, adjust))
         self._no_empty_text_match(conditions)
         if not conditions and not empty:
             return 0
-        set_clause = ', '.join(f'{self.quote_ident(k)} = ?' for k in updates)
+        x_set, x_set_p, x_where, x_where_p = self._update_extra_sql(table, guard, adjust)
+        set_clause = ', '.join([f'{self.quote_ident(k)} = ?' for k in updates] + x_set)
         where = ' AND '.join([f'{self.quote_ident(f)} = ?' for f in conditions]
-                             + self._empty_test_sql(self.quote_ident, empty))
-        params = list(updates.values()) + list(conditions.values())
+                             + self._empty_test_sql(self.quote_ident, empty) + x_where)
+        params = list(updates.values()) + x_set_p + list(conditions.values()) + x_where_p
         cur = self.conn.cursor()
         try:
             cur.execute(self._renum(f'UPDATE {self.quote_ident(table)} SET {set_clause} WHERE {where}'), params)
@@ -11362,7 +12646,7 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
                 self._relay_lock_conn.close()
             self._relay_lock_conn = None
         with contextlib.suppress(Exception):
-            self._ora_pool.close(force=True)
+            _close_driver_pool(self, lambda: self._ora_pool.close(force=True))
 
     def _is_missing_table(self, e):
         code = getattr(getattr(e, 'args', [None])[0], 'code', None)
@@ -11684,55 +12968,72 @@ class _InMemorySessionStore:
 
     __invalidated__ is its own explicit set, not a magic dict key sharing space with real
     sessions (the old shape this replaces). __base__ is not part of this store at all --
-    it lives on MohioInterpreter._base_ctx instead (see run_with_session)."""
+    it lives on MohioInterpreter._base_ctx instead (see run_with_session).
+
+    ONE LOCK FOR THE STORE'S OWN STATE. The pages of a served directory share it, and the server's
+    event loop reads it beside them (the session check before dispatch): every read and write of the
+    two collections holds `_lock` (tests/process_state_table.txt). It guards the store, not a session's
+    contents; one session used by two pages at once is the per-session lock's job."""
 
     def __init__(self):
+        self._lock = _clock_threading.RLock()
         self._sessions = {}
         self._invalidated = set()
 
     def get(self, session_id, base_ctx):
-        ctx = self._sessions.get(session_id)
+        with self._lock:
+            ctx = self._sessions.get(session_id)
         # A SESSION RUNS OVER THE DECLARATIONS OF THE PAGE ASKING FOR IT (RDC-V6-UPLOAD-READ-2). The
         # pages of a served directory share this store, and the session came back parented on the
         # base of whichever page minted it: a visitor who opened `/` first ran every later handler
         # over the index page's shapes, tasks and connections, so a route file's own upload shape was
         # never seen and its upload never stored. The durable store already rebuilds on the base it
         # is handed; this does the same, keeping the session's own state as it is. The request ends
-        # with a put, so the rebuilt session is the one kept.
+        # with a put, so the rebuilt session is the one kept. The state is copied in one step: a
+        # loop over the live attributes raised when another page's request changed them mid-copy.
         if ctx is not None and base_ctx is not None and getattr(ctx, '_parent', None) is not base_ctx:
             moved = base_ctx.child()
-            moved.__dict__.update({k: v for k, v in ctx.__dict__.items() if k != '_parent'})
+            state = dict(ctx.__dict__)
+            state.pop('_parent', None)
+            moved.__dict__.update(state)
             ctx = moved
         return ctx
 
     def put(self, session_id, context):
-        self._sessions[session_id] = context
+        with self._lock:
+            self._sessions[session_id] = context
 
     def delete(self, session_id):
-        self._sessions.pop(session_id, None)
+        with self._lock:
+            self._sessions.pop(session_id, None)
 
     def sweep_expired(self, now, idle_ceiling, absolute_ceiling):
-        stale = [sid for sid, ctx in self._sessions.items()
-                 if _is_session_expired(getattr(ctx, '_created_at', None),
-                                         getattr(ctx, '_last_accessed', None),
-                                         now, idle_ceiling, absolute_ceiling)]
-        for sid in stale:
-            self._sessions.pop(sid, None)
+        with self._lock:
+            stale = [sid for sid, ctx in self._sessions.items()
+                     if _is_session_expired(getattr(ctx, '_created_at', None),
+                                             getattr(ctx, '_last_accessed', None),
+                                             now, idle_ceiling, absolute_ceiling)]
+            for sid in stale:
+                self._sessions.pop(sid, None)
         return stale
 
     def is_invalidated(self, session_id):
-        return session_id in self._invalidated
+        with self._lock:
+            return session_id in self._invalidated
 
     def mark_invalidated(self, session_id):
-        self._invalidated.add(session_id)
+        with self._lock:
+            self._invalidated.add(session_id)
 
     def session_ids_for_person(self, person):
         """Every live session this person holds (`end every session for person`)."""
-        return [sid for sid, c in self._sessions.items() if getattr(c, '_person', None) == person]
+        with self._lock:
+            return [sid for sid, c in self._sessions.items() if getattr(c, '_person', None) == person]
 
     def count(self):
         """Live session count, for MohioServer.stats()."""
-        return len(self._sessions)
+        with self._lock:
+            return len(self._sessions)
 
 
 class _PostgresSessionStore(_ThreadLeasedPool):
@@ -11773,7 +13074,9 @@ class _PostgresSessionStore(_ThreadLeasedPool):
         # per thread, released at the request boundary by run_with_session's finally.
         _min, _max, _timeout = _pool_settings()
         self._init_pool(_min, _max, _timeout)
-        self._pg_pool = psycopg2.pool.ThreadedConnectionPool(_min, _max, database_url)
+        # Kept open up to the ceiling, as the data pool is (_pg_pool_keeping_open): this store is touched on
+        # every request of a stateful app, so psycopg2 closing each hand-back cost a connect per request.
+        self._pg_pool = _pg_pool_keeping_open(psycopg2.pool, _min, _max, database_url, {})
         self._ensure_tables()
         self._ensure_person_column()
         self.release_thread_connection()
@@ -12035,6 +13338,7 @@ class _PostgresSessionStore(_ThreadLeasedPool):
 # when a run starts (_with_request_deadline). Unset outside a served request, so `mio run` keeps its
 # own deadline and its loop-only check exactly as before.
 _SERVED_REQUEST = _threading.local()   # this thread's served request: its deadline and its id
+_ONE_REQUEST_LOCK = _threading.Lock()  # guards each interpreter's _request_thread (_enter_one_request)
 
 
 def set_request_deadline(deadline_at, timeout_s=None, record=None):
@@ -12172,6 +13476,7 @@ class MohioInterpreter:
                                         # (an explicit `purpose` wrapper), so a plain [pii] read
                                         # with no purpose block was silently unaudited.
         self._tagged_tables    = set() # tables ever written with a sensitive field -> writes stay trailed
+        self._write_plans      = None  # PlanGuard's legal plan set, set at load; read by no executor
         self._compliance_active = False # set True when the program carries a .cm marker -> writes are
                                         # regulated exactly as a sector or a field tag makes them (the
                                         # third opt-in marker, ruled 2026-09-24). Program-level: a
@@ -12360,6 +13665,15 @@ class MohioInterpreter:
         # the request answered 504. At a larger pool every worker thread kept one, so a page held
         # up to MOHIO_DB_POOL_MAX audit connections on top of its own pool.
         runtimes += [getattr(c, '_audit_twin', None) for c in list(runtimes)]
+        # THE OUTBOUND ATTEMPT LOG'S OWN CONNECTION TOO (banking R71 chunk C, 2026-11-28). Its runtime writes
+        # an attempt row on a connection of its own, so the row commits before the call leaves, whatever the
+        # request does after. It leases per thread from the page's pool like any other runtime, and nothing
+        # gave that lease back: each thread that made a changing call kept a second connection for good, so
+        # at MOHIO_DB_POOL_MAX=1 the next call was refused unsent (outbound_attempt_unrecorded) and at 2 every
+        # background reconcile pass waited out the pool. The row is committed by then, so letting the lease
+        # go undoes nothing.
+        _log = self.__dict__.get('_outbound_attempts')
+        runtimes.append(getattr(_log, '_side', None) if _log is not None else None)
         for c in runtimes:
             rel = getattr(c, 'release_thread_connection', None)
             if rel is not None and c not in seen:
@@ -12541,8 +13855,11 @@ class MohioInterpreter:
         if not isinstance(value, str) or not self._is_declared_datetime(table, field_name):
             return value
         if isinstance(value, _PlacedDatetime) and 'T' in value:
+            if not self._datetime_is_protected(table, field_name):
+                canonical = _canonical_datetime_text(value)          # a placed moment is UTC already
+                return _PlacedDatetime(canonical) if canonical else value
             try:
-                when = datetime.datetime.fromisoformat(value)
+                when = datetime.datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
             except ValueError:
                 return value
             if when.tzinfo is None:
@@ -12584,15 +13901,29 @@ class MohioInterpreter:
         explicit offset the value itself carries.
         NAIVE (no offset at all): interpreted as being IN the resolved zone, THEN converted to
         UTC -- this is the "read in the field's declared zone" half of the ruling.
-        An unparseable string is returned UNCHANGED -- not this helper's job to validate datetime
-        syntax; the save path's own type coercion is where a genuinely malformed value is refused.
+        A value that is NOT A MOMENT REFUSES (0z4 R1, 2026-11-26). It was returned unchanged on the
+        reasoning that the save path's own coercion refuses it; measured, nothing did: `at "not a date"`
+        saved into a declared datetime column with no error, and every later comparison skipped the row.
+        Empty text is left as it is (no moment was given).
+
+        THE STORED FORM (0z4, RULED 2026-11-20): `YYYY-MM-DDTHH:MM:SS.ffffffZ` (_canonical_datetime_text), so
+        the text orders as the moments do. A PROTECTED field keeps the form it had (`isoformat()` of the UTC
+        moment): its text is sealed and matched through a blind index of that text, so changing it would make
+        every row written before miss an equality, and no range ever runs on it.
         """
         import zoneinfo as _zoneinfo
         if isinstance(val, str):
-            try:
-                val = datetime.datetime.fromisoformat(val)
-            except (ValueError, TypeError):
+            if not val.strip():
                 return val
+            try:
+                val = datetime.datetime.fromisoformat(val[:-1] + '+00:00' if val.endswith(('Z', 'z')) else val)
+            except (ValueError, TypeError):
+                _shown = ("a value" if self._datetime_is_protected(table, field_name) else f'"{val}"')
+                raise MohioRuntimeError(
+                    f"`{field_name}` on db.{table} is a datetime, and {_shown} is not a moment, so nothing was "
+                    f"saved. A row holding it would be skipped by every comparison on `{field_name}`, with "
+                    f"nothing said.\n"
+                    f"    To fix it, give a date and time, for example `2026-06-30T09:00:00Z`, or `now()`.")
         if val.tzinfo is not None:
             utc_val = val.astimezone(datetime.timezone.utc)
         else:
@@ -12608,8 +13939,19 @@ class MohioInterpreter:
         # offset-aware datetimes") -- confirmed by running the existing datetime-bounds battery
         # with an offset-qualified string here, which broke 7 of its 11 cases immediately. The
         # offset is still real: it was fully applied above, UTC IS what naive now means, by the
-        # convention "datetimes as real timestamps stored in UTC" being unconditional.
-        return utc_val.replace(tzinfo=None).isoformat()
+        # convention "datetimes as real timestamps stored in UTC" being unconditional. The canonical
+        # form's `Z` says the same; every reader moves it to that naive UTC moment again.
+        if self._datetime_is_protected(table, field_name):
+            return utc_val.replace(tzinfo=None).isoformat()
+        return _canonical_datetime_text(utc_val)
+
+    def _datetime_is_protected(self, table, field_name):
+        """A datetime field whose stored text is sealed (a protected class or `encrypted`). An interpreter that has
+        loaded no program has classified nothing, so no field of it is protected."""
+        cls = getattr(self, 'classification', None)
+        if cls is None:
+            return False
+        return any(cls.has(str(field_name), k, table) for k in ('phi', 'pci', 'pii', 'encrypted'))
 
     def _index_sagas(self, program):
         """Both saga facts, computed once per run, from ONE place.
@@ -12699,6 +14041,7 @@ class MohioInterpreter:
     def _run_inner(self, program, request=None, session_ctx=None):
         self._ai_call_count = 0   # reset per request
         self._data_ops_done = 0   # the 504's "after N database operations" is this request's, not the process's
+        self._writes_saved_outside_txn = 0   # this request's writes saved outside a transaction (_saved_before_note)
         self._saga_failed = False  # reset saga-failure flag per request
         self.shown = []           # reset show output per request
         import time as _time
@@ -13104,6 +14447,58 @@ class MohioInterpreter:
                       f"gives. A deployed app does not do this itself: there it is "
                       f"`mio migrate typed-storage`.")
 
+    def _reconcile_datetime_text(self, db):
+        """EVERY STORED DATETIME IN THE ONE FORM (0z4 R2, RULED by Ron 2026-11-20 and 2026-11-24). A declared datetime is
+        stored `YYYY-MM-DDTHH:MM:SS.ffffffZ` so the database can order it as text; a value stored before that form, or
+        by raw `sql` or another tool, would order wrong as text with nothing said. Asked once the declarations have
+        loaded, for each declared datetime column of a table that is here:
+          * a stored value that is not a moment at all: refused, naming it, dev or deploy, nothing changed;
+          * development: every other value is rewritten to the one form, in one transaction, and the program says so;
+          * a deploy (`deploy_marker`): refused, naming `mio migrate typed-storage`, which rewrites them.
+        Not asked: an audit relation (append-only, never rewritten), and a PROTECTED field, whose text is sealed and
+        keeps its form (_store_datetime_value). `mio migrate typed-storage` holds this while it runs."""
+        if db is None or getattr(self, '_migrating_types', False):
+            return
+        from mohio_audit_grades import audit_append_only_refusal
+        col_types = getattr(db, '_shaped_col_types', None) or {}
+        for table in sorted(col_types):
+            cols = sorted(c for c, t in (col_types[table] or {}).items()
+                          if str(t or '').lower() == 'datetime' and not self._datetime_is_protected(table, c))
+            if not cols or audit_append_only_refusal(table, 'the datetime review'):
+                continue
+            # An engine with fixed columns says whether this one exists yet; one without (MongoDB) has none to
+            # report, and its search for stored values finds nothing in a field no document holds.
+            have = ({str(c).lower() for c in (db.table_columns(table) or [])}
+                    if getattr(db, 'has_column_types', False) else None)
+            for col in cols:
+                if have is not None and str(col).lower() not in have:
+                    continue                # no table or column yet: it is written in the one form
+                rewrites, refused = db.datetime_rewrites(table, col)
+                if refused:
+                    rows = sum(r[1] for r in refused)
+                    raise MohioRuntimeError(
+                        f"db.{table}.{col} is a datetime, and {rows} stored value(s) are not a moment (first: "
+                        f"{refused[0][0]!r}), so every comparison on `{col}` would skip them with nothing said. Nothing "
+                        f"was changed.\n"
+                        f"    Correct or clear them, then start the program again. "
+                        f"`mio migrate typed-storage <your program>.mho --dry-run` lists every one.")
+                if not rewrites:
+                    continue
+                rows = sum(r[2] for r in rewrites)
+                marker = getattr(self, 'deploy_marker', None)
+                if marker:
+                    raise MohioRuntimeError(
+                        f"db.{table}.{col} is a datetime, and {rows} stored value(s) are not in the one datetime form "
+                        f"(first: {rewrites[0][0]!r}, which is {rewrites[0][1]}), so a comparison the database runs on "
+                        f"`{col}` would order them wrong. {marker} is set, so this is a deployed app, and a deployed "
+                        f"app does not rewrite stored values on its own.\n"
+                        f"    Review and rewrite them once, then start the app again:\n"
+                        f"        mio migrate typed-storage <your program>.mho")
+                db.rewrite_datetimes(table, col, rewrites)
+                print(f"  [schema] db.{table}.{col}: stored {rows} datetime value(s) in the one datetime form "
+                      f"({rewrites[0][0]} as {rewrites[0][1]}), so the database can compare them. A deployed app does "
+                      f"not do this itself: there it is `mio migrate typed-storage`.")
+
     def _unique_registry(self, base):
         """`base` (table -> unique columns) as the connection must see it: see _UniqueKeyRegistry."""
         return _UniqueKeyRegistry(base, lambda t, c: any(self.classification.has(str(c), k, t)
@@ -13255,6 +14650,7 @@ class MohioInterpreter:
         # A bare decimal stored before it had one text is reviewed once the register has judged every
         # declared type, so a column the register types differently is refused there, never rewritten.
         self._reconcile_bare_decimal_text(getattr(self, '_db', None))
+        self._reconcile_datetime_text(getattr(self, '_db', None))
         # A DECLARED SECTOR (or a .cm marker) KEEPS EVERY SQLITE COMMIT DURABLE: the default is
         # synchronous=NORMAL, which can roll back the last commits on a power loss (the runtime's
         # _new_connection says why); a regulated record must not. Both the sector and the connection
@@ -13265,6 +14661,20 @@ class MohioInterpreter:
         # Now that every table this program writes is known: an existing shapeless one gets the
         # columns its writes name (HC-122 option a), before any statement or request runs.
         self._widen_shapeless_tables(ctx, None)
+        # THE LEGAL PLAN SET FOR EVERY WRITE (PlanGuard, write-planner Phase 5). COMPUTED, NEVER
+        # READ BY EXECUTION: nothing in this interpreter consults it, every write keeps its
+        # existing path, and the record exists so the slice that selects among plans starts from a
+        # set the compiler already proved legal. Computed here because this is where the program,
+        # the bound connection, the classification (field register included) and the sector are
+        # all known, and no statement has run. No database call is made. The planner is off unless
+        # MOHIO_WRITE_PLANNER=on (opt-in, 2026-12-01); off, it is skipped and the record says so; an
+        # unknown value refuses here, at load.
+        from mohio_planguard import plan_program as _plan_program
+        self._write_plans = _plan_program(
+            program, runtime=self._db,
+            runtime_classification=getattr(self, 'classification', None),
+            governed=bool(getattr(self, '_regulated_sector', None)
+                          or getattr(self, '_compliance_active', False)))
         return self
 
     @staticmethod
@@ -14856,6 +16266,7 @@ class MohioInterpreter:
             _dv = ctx.get_env(_src.key) if isinstance(_src, EnvRef) else self._eval(_src, ctx)
             _declared_url = (_dv.to_python() if isinstance(_dv, MohioValue) else _dv)
         _declared_url = (str(_declared_url).strip() if _declared_url else '')
+        _address_from = _declared_label     # where the address came from, for a refusal that names it
         # `default "app.db"` (RULED by Ron, 2026-10-06): the address the PROGRAM wrote for when its
         # variable is not set. Used only then, said out loud every time it is used, and refused
         # where a fallback would be unsafe: on a temporary disk the file is lost on restart, and
@@ -14868,6 +16279,42 @@ class MohioInterpreter:
         # when the line named another variable; and `--db` reached only that one form, so
         # `connect db from env.DATABASE_URL` refused with `--db` on the command line.
         _supplied = getattr(self, 'supplied_address', None)
+        # `--memory` (or a `--db` file) IS A SQLITE ADDRESS (T1-SERVE-MEMORY-ON-SERVER-ENGINE). On a connect
+        # declared as a server engine it reached that engine's driver as its address, and the run refused
+        # with the driver's own text (`invalid dsn: missing "=" after ":memory:"`). Named here instead.
+        _server_engine = _raw_driver.lower() in ('postgres', 'postgresql', 'mysql', 'mariadb', 'oracle',
+                                                 'mongo', 'mongodb')
+        _sqlite_supplied = bool(_supplied) and '://' not in str(_supplied)   # `:memory:` or a file path
+        _flag = getattr(self, 'supplied_flag', None)
+        if (not _declared_url and _declared_label is not None and _supplied and _server_engine
+                and _sqlite_supplied):
+            _given = f"`{_flag}`" if _flag else f"the address supplied for this run ({_supplied})"
+            raise _Raise(
+                error_name='connection_error',
+                message=(f"connect {node.name}: {_given} is a SQLite database, and this line connects "
+                         f"`{node.name}` as {_raw_driver}, so there is no {_raw_driver} address to open "
+                         f"({_declared_label} is not set)."),
+                line=getattr(node, 'line', None),
+                hint=(f"To fix it, set {_declared_var} to a {_raw_driver} address"
+                      + (f" and leave out `{_flag}`" if _flag else "")
+                      + f", or connect as sqlite for a throwaway run:\n"
+                        f"        connect {node.name} as sqlite from {_declared_label}"))
+        # A FLAG THE RUN WOULD NOT USE REFUSES (RULED by Ron 2026-11-23, 0z15: fail closed). With the variable
+        # set the variable wins (the connect flip), so `--memory` asked for a throwaway database and the run
+        # wrote to the declared one, real data, with only a notice. Nothing has been written when this refuses.
+        # Only when the two name DIFFERENT databases: `--memory` with the variable already `:memory:` (the test
+        # runner's own default) asks for exactly what the run would use, so nothing is overridden.
+        if _declared_url and _declared_label is not None and _flag and str(_declared_url) != str(_supplied):
+            raise _Raise(
+                error_name='connection_error',
+                message=(f"connect {node.name}: `{_flag}` was given, and {_declared_label} is set, so "
+                         f"`{node.name}` would use {_declared_label}, not the address `{_flag}` gives. "
+                         f"Nothing was run, because a run that asked for "
+                         f"{'a throwaway database' if _flag == '--memory' else 'that file'} would have "
+                         f"written to the real one."),
+                line=getattr(node, 'line', None),
+                hint=(f"To use `{_flag}`, unset {_declared_var} for this run. To use the database "
+                      f"{_declared_label} names, leave out `{_flag}`."))
         if not _declared_url and _declared_label is not None and _supplied:
             _by = getattr(self, '_supplied_address_by', None)
             if _by is not None and _by != node.name:
@@ -14888,6 +16335,7 @@ class MohioInterpreter:
                 print(f"  [connect] {_declared_label} is not set, so `{node.name}` is using the "
                       f"address given for this run: {_supplied}", file=_sys.stderr)
             _declared_url = str(_supplied).strip()
+            _address_from = f"`{_flag}`" if _flag else "the address given for this run"
         # A database the embedding code already set up (setup_test_db / seed_db, which leave no
         # _db_target) is a supplied database too; the reuse check below honours it.
         _external_db = self._db is not None and getattr(self, '_db_target', None) is None
@@ -14930,11 +16378,19 @@ class MohioInterpreter:
                 print(f"  [connect] WARNING: {_declared_label} is not set, so `{node.name}` is using "
                       f"the default written on its connect line: {_fallback}", file=_sys.stderr)
             _declared_url = str(_fallback).strip()
+            _address_from = "the `default` on this connect line"
         # ENGINE FROM THE ADDRESS. With no `as`, read the engine from the resolved address's scheme
         # (postgres:// / mysql:// / oracle:// / mongodb://, else a file path -> sqlite). With an
         # explicit `as`, a recognized scheme that DISAGREES with it is refused loud rather than
         # connecting to the wrong kind of database.
-        _sniffed = _sniff_driver(_declared_url) if _declared_url else None
+        # A SCHEME MOHIO DOES NOT OPEN REFUSES HERE, with or without an `as` (M069): `as postgres` with a
+        # `db2://` address, and `as sqlite` with one, both used to read it as SQLite.
+        try:
+            _sniffed = _sniff_driver(_declared_url, _address_from) if _declared_url else None
+        except RuntimeError as _bad_scheme:
+            _what, _, _fix = str(_bad_scheme).partition("\n    To proceed: ")
+            raise _Raise(error_name='connection_error', message=f"connect {node.name}: {_what}",
+                         line=getattr(node, 'line', None), hint=f"To proceed: {_fix}")
         _ENGINE_FAMILY = {'postgres': 'postgres', 'postgresql': 'postgres', 'mysql': 'mysql',
                           'mariadb': 'mysql', 'mongodb': 'mongo', 'mongo': 'mongo',
                           'oracle': 'oracle', 'sqlite': 'sqlite', 'sqlite3': 'sqlite'}
@@ -15008,8 +16464,13 @@ class MohioInterpreter:
                 # connect flip above now refuses every unset declared variable first, naming it, so
                 # that branch could no longer be reached and is gone.)
                 else:
-                    self._db = _make_db_runtime(driver, db_path,
-                                                url=(_declared_url or None))
+                    # The declared name is part of the shared driver pool's key (_shared_driver_pool).
+                    _POOL_ROLE.name = node.name
+                    try:
+                        self._db = _make_db_runtime(driver, db_path,
+                                                    url=(_declared_url or None))
+                    finally:
+                        _POOL_ROLE.name = None
                     self._db_connect = (driver, db_path, _declared_url or None)
                 # Hand the shape registries to the new connection so its table-create can build
                 # the declared unique indexes. The SAME dict objects, so a shape declared before
@@ -15049,7 +16510,11 @@ class MohioInterpreter:
                 _tail = ("" if str(driver or '').lower() in ('sqlite', 'sqlite3', '') else
                          "\nMohio does not fall back to SQLite when a database is declared. "
                          "Fix the connection, or declare `as sqlite` if that is what you want.")
-                raise MohioRuntimeError(f"{_reason}{_tail}")
+                _err = MohioRuntimeError(f"{_reason}{_tail}")
+                # What a host branches on (mohio_abi): a database that cannot be reached at start. A
+                # driver that is not installed is told apart by the ImportError it was raised from.
+                _err.failure_kind = 'db_failure'
+                raise _err
         self._db_target = target
         # Hand the runtime the program's declared unique keys so ensure_table can CREATE the
         # constraint the source already declares (3a: schema derived from the write sites).
@@ -15433,16 +16898,23 @@ class MohioInterpreter:
             return table in db._mongo_db.list_collection_names()
         return bool(db.table_columns(table))
 
-    def _update_sealed_rows(self, db, table, updates, conditions, empty=()):
+    def _update_sealed_rows(self, db, table, updates, conditions, empty=(), guard=None, adjust=None):
         """An update whose protected values have no row key yet (a match on anything but `id`):
         read the matched rows' keys, then write each row by its key with the values sealed for it
         (T1-ENCRYPTION-AAD), inside the update's own transaction. With no protected value it is
         the one multi-row update it always was. Returns the count of rows written. `empty` is the
         update's `where <field> is empty` tests, (field, text?), kept in every write's own WHERE."""
         self._refuse_audit_write(table, 'update')      # every write site asks the one guard itself
+        # A PROTECTED FIELD'S SEARCH COLUMN, WIDENED INSIDE THE WRITE (RULED by Ron 2026-11-28). The verbs ensure it
+        # first and pass over a failure there, so on MySQL a widening that gave up waiting for another request's
+        # transaction was never asked again, and every retry of the first write met the missing column. Asked
+        # here it is part of the write: a failure raises, and the write's retry widens again.
+        _search = [c for c in updates if str(c).endswith(_BIDX_SUFFIX)]
+        if _search and hasattr(db, 'ensure_table'):
+            db.ensure_table(table, _search)
         plain = getattr(updates, 'reseal', None)
         if not plain:
-            return db.update_multi(table, updates, conditions, empty=empty)
+            return db.update_multi(table, updates, conditions, empty=empty, guard=guard, adjust=adjust)
         rows = (db.find_many(table, where=conditions) or []) if self._table_present(db, table) else []
         rows = [r for r in rows if all(r.get(f) in (None, '') for f, _t in empty)]
         n = 0
@@ -15458,7 +16930,8 @@ class MohioInterpreter:
             # each answering 1 changed (measured on SQLite, Postgres, MySQL and Oracle with two servers on
             # one database: two 200s in one round, one payment lost). Keyed by id AND the conditions, the
             # write is the compare-and-swap again, and the count is the rows it really changed.
-            n += db.update_multi(table, per_row, dict(conditions, id=rid), empty=empty) or 0
+            n += db.update_multi(table, per_row, dict(conditions, id=rid), empty=empty,
+                                 guard=guard, adjust=adjust) or 0
         updates.reseal = None      # every matched row now holds values sealed for itself
         return n
 
@@ -15702,7 +17175,20 @@ class MohioInterpreter:
                                          whole_database=writing)
             if writing:
                 import time as _time
-                stored = db.key_check_record(expected, _time.time())
+                # A FIRST WRITE ON A NEW DATABASE MEETING ANOTHER ONE (RULED by Ron 2026-11-28): recorded again
+                # once the other has finished, from a transaction started again, when nothing in this one has
+                # been written yet; otherwise the caller is told in plain words to send it again (_db_write_raise).
+                for _attempt in range(4):
+                    try:
+                        stored = db.key_check_record(expected, _time.time())
+                        break
+                    except Exception as _e:
+                        if _attempt < 3 and self._first_write_may_retry(db, _e):
+                            self._restart_for_first_write(db, _attempt)
+                            continue
+                        if _is_write_race(_e):
+                            raise self._db_write_raise(_e, node) from _e
+                        raise
                 if stored != expected:       # another process recorded a different key first
                     self._refuse_key_mismatch(field, table, expected, stored, node)
         db._mohio_key_checked = (expected, stored == expected)
@@ -15817,7 +17303,26 @@ class MohioInterpreter:
                 seen.add((table, base))   # not created yet: this program's write creates it protected
                 return
             missing_index = self._bidx_col(base).lower() not in lower
+            if missing_index:
+                # ASKED OF THE CATALOG AGAIN before it counts as missing. The column list is cached
+                # per connection, and another server on the same database may have just created the
+                # index with the first protected write: the stale list refused every later write on
+                # this server as unprotected (measured with two `mio serve` processes, 2026-11-18).
+                getattr(db, '_column_cache', {}).pop(table, None)
+                try:
+                    lower = {str(c).lower() for c in (db.table_columns(table) or [])}
+                except Exception:  # SILENT-OK: the list read a moment ago stands; the count below decides
+                    pass
+                missing_index = self._bidx_col(base).lower() not in lower
             plain = db.unsealed_count(table, base)
+            # A COLUMN THAT HOLDS NOTHING IS NOT STORED UNPROTECTED. A declared table is created with
+            # every declared column, so an optional protected field the first save left out exists
+            # with no index and no value, and the first write that names it (an `update`) was refused
+            # as unprotected data. Nothing is stored there to protect: it is the not-created-yet case
+            # above, and this write creates the index. MongoDB's branch already asks only of
+            # documents holding a value. Not remembered, so the next touch asks again.
+            if missing_index and not plain and not db.stored_value_count(table, base):
+                return
         if not missing_index and not plain:
             seen.add((table, base))
             return
@@ -17974,7 +19479,7 @@ class MohioInterpreter:
         shape = ctx.get_shape(str(name).split('.')[-1]) if name else None
         if shape is None:
             return None
-        fld = next((f for f in (getattr(shape, 'fields', None) or [])
+        fld = next((f for f in _shape_all_fields(shape)
                     if str(getattr(f, 'name', '')) == str(parts[1])), None)
         if fld is None:
             return None
@@ -17994,7 +19499,7 @@ class MohioInterpreter:
         rootv = ctx.get(str(parts[0])) if ctx.exists(str(parts[0])) else None
         name = getattr(rootv, 'shape_name', None)
         shape = ctx.get_shape(str(name).split('.')[-1]) if name else None
-        fld = next((f for f in (getattr(shape, 'fields', None) or [])
+        fld = next((f for f in _shape_all_fields(shape)
                     if str(getattr(f, 'name', '')) == str(parts[1])), None) if shape else None
         if fld is None:
             return None
@@ -18420,11 +19925,13 @@ class MohioInterpreter:
                 return st
         return None
 
-    def _verify_webhook_signature(self, node, ctx):
+    def _verify_webhook_signature(self, node, ctx, undeclared=()):
         """Run a handler's `verify signature` clause. Returns None to proceed (verified, or no
         clause), or a rejection dict {status, body} whose return means the handler body never runs
         and nothing is written. Audits every rejection to security_audit_log with the reason and the
-        handler, and NOTHING of the payload, signature or secret."""
+        handler, and NOTHING of the payload, signature or secret. An accepted delivery's record names
+        `undeclared`, the fields the sender added that the shape does not declare (0z33): their
+        NAMES, never their values, which stay in `request` for the handler."""
         import hmac as _hmac, hashlib as _hashlib, os as _os, time as _time
         decl = self._find_verify_signature_decl(node)
         if decl is None:
@@ -18513,9 +20020,10 @@ class MohioInterpreter:
             }, ctx)
             self._audit_logs.setdefault('security_audit_log', []).append(_evt)
             return {'status': 200, 'body': 'Already processed.', 'content_type': 'text/plain'}
-        _evt = self._audit_event('security_audit_log', {
-            'event': 'webhook_event_accepted', 'event_id': event_id, 'path': where,
-        }, ctx)
+        _accepted = {'event': 'webhook_event_accepted', 'event_id': event_id, 'path': where}
+        if undeclared:
+            _accepted['undeclared_fields'] = list(undeclared)
+        _evt = self._audit_event('security_audit_log', _accepted, ctx)
         self._audit_logs.setdefault('security_audit_log', []).append(_evt)
         return None
 
@@ -19496,6 +21004,13 @@ class MohioInterpreter:
         # each schedule is its own job, and the caller learns which failed from this list.
         self.schedule_failures = []
         for name in list(self._schedules.keys()):
+            # EACH FIRING IS ITS OWN JOB, on a connection with nothing open, the same boundary a served
+            # request has (run()). The pooled lease was never returned here, so `mio schedule watch` on
+            # MySQL (REPEATABLE READ) read every tick through the first tick's snapshot, which the boot
+            # had opened: rows another process wrote between ticks were never seen, and a count read
+            # 1 on every tick while a fresh process read 4 (measured 2026-11-19, FU-5,
+            # T2-SCHEDULE-WATCH-LEASE-ACROSS-TICKS). Released after every firing, so the ticker holds
+            # no connection (and no snapshot) while it sleeps.
             try:
                 self._fire_schedule(name, ctx)
                 fired.append(name)
@@ -19503,6 +21018,8 @@ class MohioInterpreter:
                 import sys as _sys
                 self.schedule_failures.append((name, str(e)))
                 print(f"  [mioschedule] '{name}' FAILED: {e}", file=_sys.stderr)
+            finally:
+                self.release_db_connections()
         return fired
     def _exec_MioconnectDecl(self, node, ctx):
         """Register an external connector. mioconnect compiles to miohttp at call
@@ -20057,10 +21574,33 @@ class MohioInterpreter:
                 self._exec_block(h.body, ctx)
                 break
 
+        self._bind_returned_kinds(op, result, ctx)
         mv = MohioValue(result, "shape")
         if node.result:
             ctx.set(node.result, mv)
         return mv
+
+    def _bind_returned_kinds(self, op, result, ctx):
+        """`returns sh.X` binds the answer's fields to X's declared kinds (banking R71 chunk C, 2026-11-28): an
+        amount the shape declares `as USD` reads back as USD money, as the same field of a request bound to that
+        shape does, rather than a plain number a comparison with a stored USD amount refused (`kind_mismatch`).
+        Only a successful answer, only a field the shape declares and the answer holds; a field that cannot
+        become its kind is left as the service sent it, which `_outbound_body_recognized` already judged."""
+        declared = (op or {}).get('returns') if isinstance(op, dict) else None
+        body = result.get('json') if isinstance(result, dict) else None
+        if not declared or not result.get('ok') or not isinstance(body, dict) or ctx is None:
+            return
+        shape = ctx.get_shape(str(declared).split('.', 1)[-1])
+        if shape is None:
+            return
+        for f in _shape_all_fields(shape):
+            p = self._shape_field_props(f)
+            name = p.get('name')
+            if not name or name not in body or body[name] is None or p.get('is_upload'):
+                continue
+            typed, err = self._typed_request_value(f, p, body[name], from_caller=False)
+            if not err:
+                body[name] = typed
     def _exec_MiotestDecl(self, node, ctx):
         """`miotest "suite"` / `miotest.unit` / `miotest.unit.ai` -- grammar and transformer
         are wired (mohio.lark:1253-1258, mohio_transformer_ast.py:miotest_block), so this
@@ -20095,7 +21635,7 @@ class MohioInterpreter:
     # the language's own "the value of this", so a path says it the same way a string does, and
     # the spacing inside is stripped here exactly as `_interpolate` strips it, which is what makes
     # `{{id}}` and `{{ id }}` the same route rather than one route and one lexer error.
-    _PATH_PARAM_SEG = re.compile(r'^\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}$')
+    from mohio_runtime_vocab import PATH_PARAM_SEG as _PATH_PARAM_SEG   # one definition, the folder router's too
 
     def _path_template_names(self, template):
         """The parameter names a route declares, in order. Empty for a plain path."""
@@ -20117,22 +21657,10 @@ class MohioInterpreter:
         AN EMPTY SEGMENT IS NOT A MATCH. `/t//review` would otherwise bind `id` to nothing and
         the handler would run with a parameter that looks present and is empty.
         """
-        if not template or not actual:
-            return None
-        t_segs = str(template).split('/')
-        a_segs = str(actual).split('/')
-        if len(t_segs) != len(a_segs):
-            return None
-        params = {}
-        for t, a in zip(t_segs, a_segs):
-            m = self._PATH_PARAM_SEG.match(t.strip())
-            if m:
-                if not a:
-                    return None
-                params[m.group(1)] = a
-            elif t != a:
-                return None
-        return params
+        # THE ONE MATCHER (T0-FOLDER-ROUTE-PARAM-MATCH): a served directory's folder-level selection
+        # matches through the same function, so the two can never disagree about a route.
+        from mohio_runtime_vocab import match_path_template
+        return match_path_template(template, actual)
 
     def _exec_ListenBlock(self, node, ctx):
         # A ListenBlock still appears for a `listen for sh.X` (one handler) and for handlers WRITTEN
@@ -20217,12 +21745,13 @@ class MohioInterpreter:
                     if isinstance(_resp, dict):
                         _resp = dict(_resp)
                         _resp['status'] = 422
+                        _resp['body'] = self._with_loose_errors(_resp.get('body'), errs, shp, ctx)
                         return _resp
                     return _resp
                 ec = ctx.child()
                 ec.set(_shape_binding_name(shp), MohioValue(req, 'shape'))
                 return {'status': 422, 'content_type': 'text/html',
-                        'body': self._render_invalid_form(shp, ec)}
+                        'body': self._with_loose_errors(self._render_invalid_form(shp, ec), errs, shp, ctx)}
             finally:
                 self._form_errors = {}
 
@@ -20300,6 +21829,9 @@ class MohioInterpreter:
                 if shape_name and _l.shape and _l.shape != shape_name:
                     continue
                 req.update(_params)
+                # The route's own parameters, named so a body check never takes one for a field the
+                # caller sent (0z30); plumbing, so no program sees this key.
+                req['_route_params'] = tuple(_params)
                 return _dispatch(_l)
 
         # 2. SHAPE dispatch — only when path is NOT the routing key here: either the
@@ -20404,7 +21936,7 @@ class MohioInterpreter:
         _rq = exec_ctx.get('request') if exec_ctx.exists('request') else None
         _rqd = _rq.to_python() if isinstance(_rq, MohioValue) else _rq
         _converted = False
-        for _f in (getattr(shape, 'fields', None) or []):
+        for _f in _shape_all_fields(shape):
             _p = self._shape_field_props(_f)
             _fn = _p['name']
             if _fn in errors or _fn not in _data or _p.get('is_upload'):
@@ -20428,10 +21960,11 @@ class MohioInterpreter:
     _BOOL_WORDS = {'true': True, 'false': False, 'yes': True, 'no': False, 'on': True,
                    'off': False, '1': True, '0': False}
 
-    def _typed_request_value(self, field, p, raw):
+    def _typed_request_value(self, field, p, raw, from_caller=True):
         """One request value as its declared type: (value, None), or (None, message) when it cannot
         be that type. Called after the shape's own rules passed, for every binding point that goes
-        through _validate_and_coerce_shape.
+        through _validate_and_coerce_shape. `from_caller` is False only when the value is a service's
+        ANSWER being read (`returns sh.X`), never a write: there a text field still takes a number's digits.
 
         Money and decimals are exact Decimals, never floats. A currency keeps its own places: more
         precision than it holds rounds half away from zero WITH a warning naming the method and the
@@ -20463,11 +21996,14 @@ class MohioInterpreter:
             sub = dict(p, type=elem)
             out = []
             for n, item in enumerate(items, start=1):
-                v, e = self._typed_request_value(field, sub, item)
+                v, e = self._typed_request_value(field, sub, item, from_caller)
                 if e:
                     return None, f"{disp}, item {n}: {e}"
                 out.append(v.to_python() if isinstance(v, MohioValue) else v)
             return MohioValue(out, 'list'), None
+        root = tl.split('.')[0]
+        if from_caller and root in ('text', 'string') and not isinstance(val, str):
+            return None, self._text_kind_refusal(p, val)
         if isinstance(val, (dict, list)) and tl != 'json':
             return None, f"{disp} must be a single {tl} value, not a list or a group of fields."
         if t.upper() in self._CURRENCIES:
@@ -20505,7 +22041,6 @@ class MohioInterpreter:
             if not isinstance(val, str) or not is_valid_timezone_name(val.strip()):
                 return None, f"{disp}: {timezone_refusal_message(str(val))}"
             return MohioValue(val.strip(), 'text'), None
-        root = tl.split('.')[0]
         if root in ('int', 'integer'):
             if isinstance(val, bool):
                 return None, f"{disp} must be a whole number."
@@ -20591,6 +22126,140 @@ class MohioInterpreter:
             return (val if isinstance(val, str) else str(val)), None
         return raw, None        # a shape reference, `any`, a timezone name: kept as sent
 
+    @staticmethod
+    def _with_loose_errors(body, errs, shape_name, ctx):
+        """A form re-render shows each error beside its field; an error with no field to stand beside
+        (an undeclared field the form sent, 0z30) is shown at the top of the page instead, so a refusal
+        the browser received is never one the person cannot read."""
+        import html as _html
+        shape = ctx.get_shape(shape_name) if ctx is not None else None
+        fields = {str(getattr(f, 'name', '')) for f in (_shape_all_fields(shape) if shape is not None else [])}
+        loose = [str(v) for k, v in (errs or {}).items() if k not in fields]
+        if not loose or not isinstance(body, str):
+            return body
+        block = ('<div class="mohio-form-errors" role="alert">'
+                 + ''.join('<p>%s</p>' % _html.escape(m) for m in loose) + '</div>')
+        at = body.lower().find('<body')
+        if at != -1:
+            end = body.find('>', at)
+            if end != -1:
+                return body[:end + 1] + block + body[end + 1:]
+        return block + body
+
+    def _webhook_fields_passed(self, node, req, shape, declared):
+        """The body fields a signed webhook route accepts without its shape declaring them (0z33):
+        on a route that verifies a signature, every field the shape does not declare, except a near
+        miss of a declared one (refused with its did-you-mean). Plumbing and the route's own
+        parameters are not the sender's fields. Empty on a route with no signature (0z30 refuses the
+        field there), and for a shape with no fields (it declares no contract and binds what it is
+        sent)."""
+        if not isinstance(req, dict) or not declared or self._find_verify_signature_decl(node) is None:
+            return frozenset()
+        near = self._undeclared_body_fields(req, declared, node.shape, near_only=True)
+        route = set(req.get('_route_params') or ())
+        return frozenset(k for k in req if not str(k).startswith('_') and k not in declared
+                         and k not in route and k not in near)
+
+    def _query_params_passed_unread(self, req, shape):
+        """The query parameters a GET handler leaves unbound (0z36): every one its shape does not
+        declare, when the shape declares fields. Plumbing (an underscore name) and the route's own
+        parameters are not query parameters. Empty for a shape with no fields, and while a refused
+        form is re-rendered (its values are the POST's, not a query)."""
+        if not isinstance(req, dict) or shape is None or getattr(self, '_form_errors', None):
+            return frozenset()
+        _fields = _shape_all_fields(shape)
+        if not _fields:
+            return frozenset()
+        declared = {str(getattr(f, 'name', '')) for f in _fields}
+        route = set(req.get('_route_params') or ())
+        return frozenset(k for k in req if not str(k).startswith('_') and k not in declared
+                         and k not in route)
+
+    @staticmethod
+    def _unbind_request_fields(ctx, names):
+        """Take back the bare bindings the session made for `names` on this request (the session binds
+        every payload key before the handler is known). A request binding is removed, and a program
+        variable it covered for this request is put back, as the per-request clear does."""
+        c = ctx
+        while c is not None:
+            _before = getattr(c, '_program_vars_before', None) or {}
+            for k in names:
+                b = c._vars.get(k)
+                if b is not None and _is_request_binding(k, b):
+                    if k in _before:
+                        c._vars[k] = _before[k]
+                    else:
+                        del c._vars[k]
+            c = getattr(c, '_parent', None)
+
+    @staticmethod
+    def _undeclared_body_fields(req, declared, shape_name, near_only=False):
+        """{field: message} for every field a request body carries that its shape does not declare.
+        Framework plumbing (an underscore name: the guard token, the trap, the envelope) and the route's
+        own parameters are not the caller's fields. A near miss of a declared name gets a did-you-mean,
+        which is what catches a misspelled optional field.
+
+        `near_only` is the GET query (0z31, RULED by Ron 2026-12-01): a parameter the shape does not
+        declare passes (a link carries `utm_source` and the like), and only a NEAR MISS of a declared
+        name is refused, with the same did-you-mean, since it is most likely that field misspelled and
+        its value would otherwise be lost without a word."""
+        import difflib
+        if not isinstance(req, dict) or declared is None:
+            return {}
+        declared = set(declared)
+        route = set(req.get('_route_params') or ())
+        name = str(shape_name).split('.')[-1]
+        takes = ', '.join(sorted(declared)) if declared else 'no fields'
+        out = {}
+        for key in req:
+            k = str(key)
+            if k.startswith(MohioInterpreter._PLUMBING_PREFIX) or k in declared or k in route:
+                continue
+            near = difflib.get_close_matches(key, sorted(declared), n=1, cutoff=0.7)
+            if near_only:
+                if near:
+                    out[k] = (f"{k} is not a field of {name}. Did you mean `{near[0]}`? A query parameter "
+                              f"{name} does not declare is passed by, but one this close to a declared field "
+                              f"is refused, since its value would be lost without a word. Send `{near[0]}`, "
+                              f"or declare `{k} as <type>` in shape {name} if it belongs there.")
+                continue
+            msg = (f"{k} is not a field of {name}, so the request is refused rather than the value "
+                   f"dropped. {name} takes: {takes}.")
+            if near:
+                msg += f" Did you mean `{near[0]}`?"
+            msg += (f" Send only the fields {name} declares, or declare `{k} as <type>` in shape "
+                    f"{name} if it belongs there.")
+            out[k] = msg
+        return out
+
+    @staticmethod
+    def _text_kind_refusal(p, val):
+        """M072 (RULED by Ron 2026-12-01): a field declared text takes text, the same kind guard a number
+        field already has. A JSON number, true or false, a list or a group of fields is refused, never
+        turned into its digits, so an API can tell `"100"` from `100`. Language-level, no sector needed;
+        `as.text` is the one visible way to make a number into text, and a sector may only tighten."""
+        name = p['name']
+        if isinstance(val, bool):
+            kind, sample = 'true or false', ('"true"' if val else '"false"')
+        elif isinstance(val, (int, float, Decimal)):
+            kind, sample = 'a number', '"%s"' % val
+        elif isinstance(val, list):
+            kind, sample = 'a list', None
+        elif isinstance(val, dict):
+            kind, sample = 'a group of fields', None
+        else:
+            kind, sample = 'a %s value' % type(val).__name__, None
+        if sample is None:
+            return (f"{name} is declared as text, but the request sent {kind}. Send one text value, "
+                    f"in quotes, or declare {name} as a list or as json if it carries more than one.")
+        # Reached only for true or false and a number (the other kinds returned above).
+        shown = str(val).lower() if isinstance(val, bool) else str(val)
+        decl = ('boolean' if isinstance(val, bool)
+                else 'int' if Decimal(str(val)) == Decimal(str(val)).to_integral_value() else 'dec')
+        return (f"{name} is declared as text, but the request sent {kind} ({shown}). Send it as text, "
+                f"in quotes: {sample}. To accept {kind} here, declare {name} as {decl} and write "
+                f"`{name} as.text` where you need its text.")
+
     def _note_client_values(self, req):
         """Remember the request's own text values for this request (the grant-role backstop). Kept by
         IDENTITY, not by value: a role passed along from the request stays the very same string through
@@ -20650,8 +22319,21 @@ class MohioInterpreter:
         # the handler would validate, bind or write ever happens. On a pass the flag lets the body's
         # own `verify signature` statement no-op; without a pass reaching the body it fails loud
         # (_exec_VerifySignatureDecl).
+        # A SENDER'S UNDECLARED FIELD ON A SIGNED ROUTE IS ACCEPTED (0z33, RULED by Ron 2026-12-02). A
+        # route that verifies a signature knows who sent the payload, and a provider sends more than a
+        # handler reads and adds fields over time; refusing them (0z30) broke every real delivery. Such a
+        # field is not bound as a bare name (the handler reads only what its shape declares, 0z36); it
+        # stays in `request`, the raw inbound data, and the audit of the accepted delivery names it. A
+        # near miss of a declared field is still refused, and a route with no signature keeps 0z30.
+        # Declared-fields-only on a signed route is a sector's choice (T1-SECTOR-WEBHOOK-STRICT-FIELDS).
+        _decl = exec_ctx.get_shape(node.shape)
+        _allowed = frozenset(str(getattr(f, 'name', '')) for f in (
+            _decl.every_field() if hasattr(_decl, 'every_field')
+            else (getattr(_decl, 'fields', None) or []))) if _decl is not None else None
+        _signed = self._find_verify_signature_decl(node) is not None
+        _passed = self._webhook_fields_passed(node, req, _decl, _allowed)
         self._webhook_verified = False
-        _verify_reject = self._verify_webhook_signature(node, exec_ctx)
+        _verify_reject = self._verify_webhook_signature(node, exec_ctx, undeclared=sorted(_passed))
         if _verify_reject is not None:
             return _verify_reject
         self._webhook_verified = True
@@ -20670,10 +22352,6 @@ class MohioInterpreter:
         # validator walks the fields the shape DECLARES and checks each one, and an EXTRA field
         # is not a failed check, it is a check nobody ran. Two different questions, and only one
         # was being asked.
-        _decl = exec_ctx.get_shape(node.shape)
-        _allowed = frozenset(str(getattr(f, 'name', '')) for f in (
-            _decl.every_field() if hasattr(_decl, 'every_field')
-            else (getattr(_decl, 'fields', None) or []))) if _decl is not None else None
 
         def _bind_shape_value(data):
             v = MohioValue(data, 'shape')
@@ -20681,9 +22359,11 @@ class MohioInterpreter:
             v.shape_fields = _allowed
             exec_ctx.set(shape_var, v)
 
-        _bind_shape_value(self._strip_plumbing(req))
+        if _passed:
+            self._unbind_request_fields(exec_ctx, _passed)
+        _bind_shape_value({k: v for k, v in self._strip_plumbing(req).items() if k not in _passed})
         for k, v in req.items():
-            if not k.startswith('_'):
+            if not k.startswith('_') and k not in _passed:
                 exec_ctx.set(k, _mark_request_field(MohioValue(v), k, shape_var))
 
         # Shape-gate validation: enforce the shape's own rules (required, email,
@@ -20704,8 +22384,14 @@ class MohioInterpreter:
                         'content_type': 'text/plain'}
 
         shape = exec_ctx.get_shape(node.shape)
-        if shape is not None and getattr(shape, 'fields', None):
+        if shape is not None and _shape_all_fields(shape):
             errors, _data = self._validate_and_coerce_shape(shape, shape_var, exec_ctx)
+            # THE SHAPE IS THE ALLOWLIST (0z30, RULED by Ron 2026-12-01). A body field the shape does
+            # not declare was dropped with a 200, so a misspelled optional field lost its value in
+            # silence. It is the shape's 422 now, JSON body and form body alike.
+            _unknown = self._undeclared_body_fields(req, _allowed, node.shape, near_only=_signed)
+            if _unknown:
+                errors = dict(errors, **_unknown)
             if not errors:
                 _bind_shape_value(_data)
             if errors:
@@ -20741,14 +22427,7 @@ class MohioInterpreter:
             # so any declared field still missing is optional. Each used to answer a 500 ("not a field
             # on 'request' -- known fields: (none)", "unknown variable 'amount'"). The record itself is
             # left without the key, so a `save all ... from` downstream writes nothing for it.
-            _rqo = exec_ctx.get('request') if exec_ctx.exists('request') else None
-            if isinstance(_rqo, MohioValue):
-                _rqo.shape_fields = _allowed
-                # `request.reason` carries what this handler's shape declares (T1-VALUE-BOUND-TAGS).
-                _rqo.shape_name = node.shape
-            for _ofn in (_allowed or ()):
-                if _ofn not in _data:
-                    exec_ctx.set(_ofn, _mark_request_field(MohioValue(None, 'null'), _ofn, shape_var))
+            self._bind_omitted_optionals(exec_ctx, node.shape, shape_var, _allowed, _data)
 
         # AN IDEMPOTENT ROUTE (T1-ROUTE-IDEMPOTENCY): a repeated key is answered here from the record
         # (or refused), with nothing run. A new key always runs in the request transaction, even
@@ -20804,6 +22483,11 @@ class MohioInterpreter:
         _prev_wfe = getattr(self, '_transaction_write_failure', None)
         self._transaction_write_failed = False
         self._transaction_write_failure = None
+        # THE HANDLER'S ONLY WRITE FAILED UNDER ITS OWN on.failure (0v). With one write and no idempotency
+        # key, the rollback undoes nothing else, so the handler's own answer stands, as it did before 0v
+        # wrapped one write: a caught failure answered `give back [200] "handled"` is the author's choice,
+        # not a receipt for writes that were undone. With two or more writes it still answers as not kept.
+        _only_write = _idem is None and self._handler_write_profile(node, exec_ctx)[0] == 1
         self._txn_begin(_atomic_db)
         # AN IDEMPOTENT ROUTE CLAIMS ITS KEY INSIDE THIS TRANSACTION, before the body runs, so the
         # key and the work commit or roll back together (T1-ROUTE-IDEMPOTENCY). A slot already taken
@@ -20836,6 +22520,11 @@ class MohioInterpreter:
                     # removes THAT object with its row (audited as a cleanup), and any still-
                     # buffered upload is discarded unwritten.
                     self._txn_rollback(_atomic_db)
+                    if (200 <= _st < 400) and _only_write:
+                        # Its one write failed and was caught; nothing else was written (see _only_write).
+                        self._flush_pending_uploads(exec_ctx)
+                        self._remove_unrowed_uploads("the write that would have saved it failed")
+                        return self._format_response(gb)
                     self._discard_pending_uploads()
                     if (200 <= _st < 400):
                         # The handler said success; the writes were not kept. Say so (HC-005).
@@ -20849,6 +22538,10 @@ class MohioInterpreter:
                 # screen_one` then `jump to "/"`, recorded no decision). Commit, then redirect.
                 if self._transaction_write_failed:
                     self._txn_rollback(_atomic_db)
+                    if _only_write:
+                        self._flush_pending_uploads(exec_ctx)
+                        self._remove_unrowed_uploads("the write that would have saved it failed")
+                        raise
                     self._discard_pending_uploads()
                     return self._rolled_back_response()
                 if _idem is not None:
@@ -20858,6 +22551,10 @@ class MohioInterpreter:
                 raise
             if self._transaction_write_failed:
                 self._txn_rollback(_atomic_db)
+                if _only_write:
+                    self._flush_pending_uploads(exec_ctx)
+                    self._remove_unrowed_uploads("the write that would have saved it failed")
+                    return self._format_page_result(result, exec_ctx)
                 self._discard_pending_uploads()
                 return self._rolled_back_response()
             self._flush_pending_uploads(exec_ctx)
@@ -20931,6 +22628,21 @@ class MohioInterpreter:
                 f"{write.line} -- GET must be safe/idempotent, a write must never execute "
                 f"on it. Move the write into a `listen for sh.X` (POST) handler instead.")
 
+    def _bind_omitted_optionals(self, ctx, shape_name, shape_var, allowed, data):
+        """AN OPTIONAL FIELD THE CALLER DID NOT SEND READS AS EMPTY (OR-5 sibling), in all three spellings:
+        `Pay.amount`, `request.amount` and bare `amount`, on a POST body and a GET query alike. Called once
+        the shape check has passed, so every declared field still missing is optional. Each used to answer
+        a 500 ("not a field on 'request' -- known fields: (none)", "unknown variable 'amount'"). The record
+        itself is left without the key, so a `save all ... from` downstream writes nothing for it."""
+        _rqo = ctx.get('request') if ctx.exists('request') else None
+        if isinstance(_rqo, MohioValue):
+            _rqo.shape_fields = allowed
+            # `request.reason` carries what this handler's shape declares (T1-VALUE-BOUND-TAGS).
+            _rqo.shape_name = shape_name
+        for _ofn in (allowed or ()):
+            if _ofn not in data:
+                ctx.set(_ofn, _mark_request_field(MohioValue(None, 'null'), _ofn, shape_var))
+
     def _exec_request_listener(self, node, ctx, req):
         # Webhook signature verification runs FIRST here too, the same guarantee
         # `_exec_new_listener` already gives `new sh.X` -- before shape validation, before any
@@ -20960,9 +22672,18 @@ class MohioInterpreter:
         if _rid:
             child.set('request_id', MohioValue(_rid, 'text'))
         shape_var = _shape_binding_name(node.shape)
-        child.set(shape_var, MohioValue(req, 'shape'))
+        # A QUERY PARAMETER THE SHAPE DOES NOT DECLARE IS PASSED BY UNREAD (0z36, RULED by Ron
+        # 2026-12-02). 0z31 lets it through so a tracked link still works; it is not bound, so a handler
+        # reads only what its shape declares, GET and POST alike, and check refuses a read of anything
+        # else (scan_handler_reads_undeclared_request_field). A shape with no fields declares no contract
+        # and binds what it is sent, as before; so does the re-render of a refused form, whose values
+        # are the POST's. `request.<name>` stays the raw inbound data (ruled 2026-10-09).
+        _unread = self._query_params_passed_unread(req, child.get_shape(node.shape))
+        if _unread:
+            self._unbind_request_fields(ctx, _unread)
+        child.set(shape_var, MohioValue({k: v for k, v in req.items() if k not in _unread}, 'shape'))
         for k, v in req.items():
-            if not k.startswith('_'):
+            if not k.startswith('_') and k not in _unread:
                 child.set(k, _mark_request_field(MohioValue(v), k, shape_var))
         # A GET query value is validated against the shape's rules exactly as a POST body value is --
         # the SAME `_validate_and_coerce_shape`. Before this it was not partial enforcement, it was
@@ -20985,8 +22706,14 @@ class MohioInterpreter:
                       and not getattr(self, '_form_errors', None))
         if _has_query:
             _get_shape = child.get_shape(node.shape)
-            if _get_shape is not None and getattr(_get_shape, 'fields', None):
+            if _get_shape is not None and _shape_all_fields(_get_shape):
                 _errs, _gdata = self._validate_and_coerce_shape(_get_shape, shape_var, child)
+                # A NEAR MISS OF A DECLARED NAME IS REFUSED, an unknown parameter passes (0z31).
+                _near = self._undeclared_body_fields(
+                    req, [str(getattr(f, 'name', '')) for f in _shape_all_fields(_get_shape)], node.shape,
+                    near_only=True)
+                if _near:
+                    _errs = dict(_errs, **_near)
                 if _errs:
                     return {'status': 422, 'content_type': 'application/json',
                             'body': {'errors': _errs}}
@@ -20995,7 +22722,17 @@ class MohioInterpreter:
                 # pre-default value on a GET query even after request.theme/bare theme were
                 # fixed to read it correctly (both of those are synced inside
                 # _validate_and_coerce_shape itself, which runs for GET too).
-                child.set(shape_var, MohioValue(_gdata, 'shape'))
+                # THE REBOUND VALUE KEEPS WHAT ITS SHAPE DECLARES, as the POST's does. It was rebound as a
+                # bare MohioValue, so a declared optional field the query left out read as a field the
+                # shape never had: `/probe/row?probeRow=x` answered 500 "'positional' is not a field on
+                # 'ClientProbeQuery'" while the bare GET and the POST both read it as empty (banking D,
+                # 2026-12-01). The GET query and the POST now bind through the same steps.
+                _gallowed = frozenset(str(getattr(f, 'name', '')) for f in _shape_all_fields(_get_shape))
+                _gv = MohioValue(_gdata, 'shape')
+                _gv.shape_name = node.shape
+                _gv.shape_fields = _gallowed
+                child.set(shape_var, _gv)
+                self._bind_omitted_optionals(child, node.shape, shape_var, _gallowed, _gdata)
         else:
             # ALSO DURING A FAILED-FORM RE-RENDER (SUMMIT-R48-BIND-001). The re-render runs this view
             # with the POST's fields, and a view whose own shape requires a field the POST left out read
@@ -21010,7 +22747,7 @@ class MohioInterpreter:
             # and carried on the binding: reading a missing required field answers the same 422 the
             # POST gives, and reading a missing optional field reads as empty.
             _get_shape = child.get_shape(node.shape)
-            if _get_shape is not None and getattr(_get_shape, 'fields', None):
+            if _get_shape is not None and _shape_all_fields(_get_shape):
                 _probe = child.child()
                 _probe.set(shape_var, MohioValue(dict(req), 'shape'))
                 if child.exists('request'):
@@ -21018,13 +22755,14 @@ class MohioInterpreter:
                     _rqd = _rq.to_python() if isinstance(_rq, MohioValue) else _rq
                     _probe.set('request', MohioValue(dict(_rqd) if isinstance(_rqd, dict) else {}, 'shape'))
                 _perrs, _ = self._validate_and_coerce_shape(_get_shape, shape_var, _probe)
-                _mark = {'declared': {str(getattr(f, 'name', '')) for f in _get_shape.fields},
+                _mark = {'declared': {str(getattr(f, 'name', '')) for f in _shape_all_fields(_get_shape)},
                          'missing': set(_perrs.keys()) if isinstance(_perrs, dict) else
                                     {e.get('field') for e in (_perrs or []) if isinstance(e, dict)},
                          'errors': _perrs}
                 _bound = child.get(shape_var)
                 if isinstance(_bound, MohioValue):
                     _bound._get_unvalidated = _mark
+                child._get_unvalidated = _mark      # the bare spelling, read in _eval (scoped_attr)
                 if child.exists('request'):
                     _rqv = child.get('request')
                     if isinstance(_rqv, MohioValue):
@@ -21278,6 +23016,30 @@ class MohioInterpreter:
                 line=line,
                 hint=(f"Write {_w} without quotes." if _w in ('true', 'false')
                       else "Compare a true-or-false with true or false."))
+        self._refuse_kind_clash_rest(a, b, a_node, b_node, line)
+
+    def _refuse_moment_against_day(self, a, b, a_node=None, b_node=None, line=None):
+        """A WHOLE DAY AGAINST A MOMENT, FOR EQUALITY (found 2026-11-17 with the datetime `when` sweep): `when
+        due is "2026-11-17"` compared the moment's text with the date's and answered no on that very day. A
+        moment is never EQUAL to a day, so `is` / `is not` have no single answer; an ordering comparison
+        (`(e.at > "2000-01-01")`) does, and is left alone. Called only where equality is decided."""
+        _av = a.to_python() if isinstance(a, MohioValue) else a
+        _bv = b.to_python() if isinstance(b, MohioValue) else b
+        for _day_node, _day_v, _mom_node, _mom_v in ((b_node, _bv, a_node, _av), (a_node, _av, b_node, _bv)):
+            if _written_as_day(_day_node) and _carries_time(_mom_v):
+                _lp = f"Line {line}: " if line else ""
+                _who = _subject_name(_mom_node) or 'the value'  # SILENT-SHAPE-OK: the name shown in the message, not a value the program reads
+                raise _Raise(
+                    error_name='kind_mismatch',
+                    message=(f"{_lp}`{_who}` is a moment ({_mom_v}) and {_day_v} is a whole day, so the "
+                             f"comparison has no single answer: a moment is never equal to a day, and Mohio "
+                             f"refuses rather than answer no."),
+                    line=line,
+                    hint=(f"To ask whether it falls on that day, write `when {_who} is between {_day_v} and "
+                          f"{_day_v}`, or `when {_who} is.in today` for today."))
+
+    def _refuse_kind_clash_rest(self, a, b, a_node=None, b_node=None, line=None):
+        """The amount and cross-kind half of `_refuse_kind_clash`, after its true-or-false rule."""
         ac = getattr(a, '_currency', None) if isinstance(a, MohioValue) else None
         bc = getattr(b, '_currency', None) if isinstance(b, MohioValue) else None
         if not ac and not bc:
@@ -21790,6 +23552,38 @@ class MohioInterpreter:
                     "(`grant role <role> for person <who>`), or first check `when session.person is "
                     "empty` and handle the no-person case explicitly.")
 
+        # THE MOMENT FORMS: `is after` / `is before` / `is not after` / `is not before` / `is older
+        # than` / `is newer than` / `is.in <period>` / `is between DATE and DATE`. They parsed and
+        # checked clean in a `when`, then refused here at run, so a deadline check answered 500
+        # (found 2026-11-17 by the Meridian lane on 6.0.4.3). They answer exactly as a `where` does,
+        # through the one row comparison the query path uses, so a date-only bound stands for the
+        # whole day the same way in both.
+        if data in _WHEN_MOMENT_FORMS or (data == 'wc_between' and _when_between_is_dated(non_tok, left)):
+            return self._when_moment_compare(data, non_tok, left, ctx)
+        # `when x >= 5` and `when (x = 5)`: the symbolic comparison, answered by the comparison
+        # `while x >= 5` and `(x >= 5)` already use, kind rule and empty rule included. And `when status
+        # active, pending` (one of these) / `is not` that list. Both checked clean and refused here at run.
+        if data == 'wc_cmp':
+            from mohio_ast import Condition as _Cond
+            _op = next((str(t) for t in toks if t.type in ('CMP_OP', 'MATH_CMP_OP')), '==')
+            return bool(self._eval_condition(
+                _Cond(left=non_tok[0], op='==' if _op == '=' else _op, right=non_tok[1],
+                      line=getattr(non_tok[0], 'line', None)), ctx))
+        if data in ('wc_in_list', 'wc_not_in_list'):
+            _items = getattr(non_tok[1], 'items', None) if len(non_tok) > 1 else None
+            if _items is None:
+                raise MohioRuntimeError(f"`{_subject_name(non_tok[0]) or 'the value'}` is tested against a list "
+                                        f"that has no items, so nothing was compared. Write the values it may be, "
+                                        f"for example `when status \"open\", \"held\"`.")
+            _lraw = _left_raw if _left_raw is not None else left
+            _hit = False
+            for _it in _items:
+                _iv = self._eval(_it, ctx)
+                self._refuse_kind_clash(_lraw, _iv, non_tok[0], _it, getattr(non_tok[0], 'line', None))
+                if self._loose_eq(left, _iv.to_python() if isinstance(_iv, MohioValue) else _iv):
+                    _hit = True
+                    break
+            return _hit if data == 'wc_in_list' else not _hit
         if data in ('wc_is', 'wc_not_is', 'wc_above', 'wc_below', 'wc_not_above', 'wc_not_below',
                     'wc_between'):
             # Values of different kinds never compare silently (RULED by Ron, 2026-10-13).
@@ -21802,6 +23596,10 @@ class MohioInterpreter:
             if data == 'wc_between' and len(non_tok) > 2:
                 self._refuse_kind_clash(_lraw, self._eval(non_tok[2], ctx),
                                         non_tok[0], non_tok[2], _line)
+            if data in ('wc_is', 'wc_not_is'):
+                self._refuse_moment_against_day(_lraw, _rhs_raw_holder.get('v', _rv0),
+                                                non_tok[0] if non_tok else None,
+                                                non_tok[1] if len(non_tok) > 1 else None, _line)
         if data == 'wc_is':       return self._loose_eq(left, _rhs())
         if data == 'wc_not_is':   return not self._loose_eq(left, _rhs())
         # `wc_is_name` (the two-bareword `where X Y` shorthand) was deleted from the grammar
@@ -21852,6 +23650,38 @@ class MohioInterpreter:
         raise MohioRuntimeError(
             f"check/when does not yet support the '{data}' comparison form "
             f"(it would otherwise match silently). Tracked for a future release.")
+
+    def _when_moment_compare(self, data, non_tok, left, ctx):
+        """A moment form in a `when`, answered by `_row_matches`, the comparison a `where` uses. An empty
+        subject is the empty-comparison rule (OR-5); a subject that is not a moment refuses, where a row
+        filter would only leave that row out."""
+        subj = _subject_name(non_tok[0] if non_tok else None) or 'the value'  # SILENT-SHAPE-OK: the name shown in the message, not a value the program reads
+        line = getattr(non_tok[0], 'line', None) if non_tok else None
+        words = _WHEN_MOMENT_WORDS.get(data, 'is between')
+        if left in (None, ''):
+            return self._empty_comparison(subj, line, ctx)
+        _ln = f"Line {line}: " if line else ""
+        if self._parse_datetime(left) is None:
+            raise MohioRuntimeError(
+                f"{_ln}`{words}` compares moments, and `{subj}` is {_value_text(left)}, which is not a date "
+                f"or a time, so nothing was compared. Use a moment: a `datetime` field, a date such as "
+                f"\"2026-11-20\", or now(), and check it with `when {subj} is empty` first if it can be missing.")
+        if data == 'wc_time_in':
+            _s, _e = self._timeperiod_range(non_tok[1])
+            return self._row_matches({'v': left}, 'v', 'time_in_range', _s.isoformat(), _e.isoformat())
+        bounds = [self._eval_filter_value(n, ctx) for n in non_tok[1:3]]
+        for b in bounds:
+            if self._parse_datetime(b) is None:
+                raise MohioRuntimeError(
+                    f"{_ln}`{words}` compares moments, and {_value_text(b)} is not a date or a time, so "
+                    f"`{subj}` was not compared with it. Use a moment there: a date such as 2026-11-20, now(), "
+                    f"or now - 2 days.")
+        if data == 'wc_between':
+            if len(bounds) < 2:
+                raise MohioRuntimeError(f"{_ln}`is between` needs two moments. Write both, for example "
+                                        f"`when {subj} is between 2026-01-01 and 2026-12-31`.")
+            return self._row_matches({'v': left}, 'v', 'between', bounds[0], bounds[1])
+        return self._row_matches({'v': left}, 'v', _WHEN_MOMENT_FORMS[data], bounds[0])
 
     def _exec_IfGuard(self, node, ctx):
         # `<statement> if <condition>` -- run the statement IF the condition is true.
@@ -22151,19 +23981,160 @@ class MohioInterpreter:
         if _take is not None:
             items = list(items)[:max(0, int(_take))]
         result = None
-        for item in items:
-            self._check_deadline(node)
-            # Bind the loop variable in the enclosing scope and run the body
-            # there, so assignments inside the loop (e.g. an accumulator)
-            # persist across iterations and out of the loop.
-            ctx.set(node.item, item if isinstance(item, MohioValue) else MohioValue(item))
-            try:
-                result = self._exec_block(node.body, ctx)
-            except _Stop as _s:
-                if getattr(_s, 'target', None) is None: break
-                raise
-            except _Skip: continue
+        # PLANGUARD AT RUN TIME: with the row count known, a save the planner proved may be batched
+        # selects its plan here, and its rows are written when the loop ends, however it ends.
+        _batches = self._select_loop_plans(node, ctx, len(items))
+        try:
+            for item in items:
+                self._check_deadline(node)
+                # Bind the loop variable in the enclosing scope and run the body
+                # there, so assignments inside the loop (e.g. an accumulator)
+                # persist across iterations and out of the loop.
+                ctx.set(node.item, item if isinstance(item, MohioValue) else MohioValue(item))
+                try:
+                    result = self._exec_block(node.body, ctx)
+                except _Stop as _s:
+                    if getattr(_s, 'target', None) is None: break
+                    raise
+                except _Skip: continue
+        finally:
+            if _batches:
+                self._flush_loop_plans(_batches, ctx)
         return result
+
+    def _loop_buffers(self):
+        """This thread's buffered loop writes, by save node: a served app runs requests on threads, and
+        one request's batch is never another's."""
+        import threading as _th
+        tl = self.__dict__.get('_planguard_tl')
+        if tl is None:
+            tl = self.__dict__.setdefault('_planguard_tl', _th.local())
+        if not hasattr(tl, 'buffers'):
+            tl.buffers = {}
+        return tl.buffers
+
+    @staticmethod
+    def _saves_in_loop_body(stmts):
+        """The `save` statements a loop body runs on each pass: inside a check or a try too, never
+        inside a nested loop (that loop selects its own) or a task (it runs where it is called)."""
+        out = []
+        stack = list(stmts or [])
+        while stack:
+            s = stack.pop(0)
+            if isinstance(s, SaveBlock):
+                out.append(s)
+                continue
+            if isinstance(s, (EachBlock, RepeatBlock, LoopBlock, WhileBlock, TaskDecl)) or not isinstance(s, Node):
+                continue
+            for attr in getattr(s, '__dataclass_fields__', {}):
+                v = getattr(s, attr, None)
+                if isinstance(v, list):
+                    stack.extend(x for x in v if isinstance(x, Node))
+                elif isinstance(v, Node):
+                    stack.append(v)
+        return out
+
+    def _select_loop_plans(self, node, ctx, n):
+        """{id(save node): buffer} for every save in this loop that selected a batching plan.
+
+        Only a plan in the site's deploy-legal set is ever chosen (mohio_planguard.select_plan). Then
+        this build NARROWS, naming why, for what its one batching executor cannot keep: a save that
+        names its row (a batch hands back no row per save), a save with its own handlers, `save ...
+        unless exists` (it reads before it writes), a connection with no multi-row executor, no open
+        transaction at run time, and a table that does not exist yet (its first row would create it,
+        and the rows after it are checked against what it created). Each choice is recorded, and
+        printed with --verbose."""
+        plans = getattr(self, '_write_plans', None)
+        if plans is None or getattr(plans, 'mode', 'off') != 'on' or not getattr(plans, 'sites', None):
+            return {}
+        from mohio_planguard import select_plan as _select
+        chosen = {}
+        for save in self._saves_in_loop_body(node.body):
+            site = plans.site_at(getattr(save, 'line', None))
+            if site is None:
+                continue
+            plan, why = _select(site, n)
+            if plan == 'MultiInsertPlan':
+                db = ctx.get_connection('db') if hasattr(ctx, 'get_connection') else None
+                _keep = None
+                if getattr(save, 'alias', None):
+                    _keep = 'the save names its row (as ...), and a batch hands back no row per save'
+                elif getattr(save, 'handlers', None):
+                    _keep = 'the save has its own on.success / on.failure, which answer per row'
+                elif getattr(save, 'dedupe_fields', None):
+                    _keep = 'save ... unless exists reads the table before each row'
+                elif db is None or not callable(getattr(db, 'save_rows', None)):
+                    _keep = 'this connection has no multi-row executor'
+                elif not getattr(db, '_in_transaction', False):
+                    _keep = 'no transaction is open at run time'
+                else:
+                    try:
+                        _table = self._resolve_write_target(save.target, ctx, 'save')
+                        _cols = db.table_columns(_table) if hasattr(db, 'table_columns') else None
+                    except Exception:
+                        _table, _cols = None, None
+                    if not _cols:
+                        _keep = 'the table does not exist yet, so its first row creates it'
+                if _keep:
+                    plan, why = 'ScalarPlan', 'narrowed at run time: ' + _keep
+                else:
+                    chosen[id(save)] = {'node': save, 'db': db, 'table': _table, 'rows': [],
+                                        'site': site, 'why': why}
+            self._record_plan_selection(save, plan, n, why)
+        if chosen:
+            self._loop_buffers().update(chosen)
+        return chosen
+
+    def _record_plan_selection(self, save, plan, rows, why, written=None):
+        """Step 9 of the planner sequence: what was chosen and why, kept (the last 200) and printed
+        with --verbose. A batch's record is written again with its outcome once its rows are written."""
+        import collections as _co
+        log = self.__dict__.get('_plan_selections')
+        if log is None:
+            log = self.__dict__.setdefault('_plan_selections', _co.deque(maxlen=200))
+        line = getattr(save, 'line', None)
+        log.append({'line': int(line) if line is not None else 0, 'plan': plan, 'rows': rows,
+                    'why': why, 'written': written})
+        if self.verbose:
+            done = '' if written is None else ' -- %d row(s) written' % written
+            # A batch and a narrowing read as their own reason; the existing path chosen outright
+            # names itself, so the line says which path ran.
+            _says_plan = plan != 'ScalarPlan' or why.startswith('narrowed')
+            print(f"  [planner] line {line}: {why}{done}" if _says_plan
+                  else f"  [planner] line {line}: ScalarPlan ({why})")
+
+    def _flush_loop_plans(self, batches, ctx):
+        """Write every batch this loop buffered, in the order its save ran first. One INSERT per batch
+        where the rows share their columns; one row at a time, in order, where they do not. A failure is
+        the save's own failure, raised as the existing path raises it, so the enclosing transaction
+        takes every row with it. Recorded only once the rows are written (a receipt from the outcome)."""
+        bufs = self._loop_buffers()
+        try:
+            for key, b in batches.items():
+                rows = b['rows']
+                if not rows:
+                    continue
+                db, table, save = b['db'], b['table'], b['node']
+                names = sorted({k for r in rows for k in r.keys()}) or None
+
+                def _write(db=db, table=table, rows=rows):
+                    # NO RE-SEAL HERE, ON PURPOSE. A governed write is never in a batch (PlanGuard's
+                    # AUDIT_ATOMICITY_REQUIRED), so no batched row holds a sealed value to bind. Were one
+                    # ever to arrive, the regulated write below refuses the unbound seal, loud.
+                    ids = db.save_rows(table, rows)
+                    if ids is None or len(ids) != len(rows):
+                        ids = [db.save(table, r) for r in rows]
+                    return list(ids)
+                try:
+                    self._regulated_write(db, ctx, 'save', table, _write,
+                                          lambda _ids, rows=rows, names=names: dict(rows=rows, fields=names),
+                                          fields=names, many=True)
+                except Exception as e:
+                    raise self._db_write_raise(e, save)
+                self._record_plan_selection(save, 'MultiInsertPlan', len(rows), b['why'], written=len(rows))
+        finally:
+            for key in batches:
+                bufs.pop(key, None)
 
     def _exec_RepeatBlock(self, node, ctx):
         # T1-SILENT-SWEEP-BATCH7 (2026-08-15): `int(... or 0)` silently turned an UNDEFINED
@@ -22222,14 +24193,21 @@ class MohioInterpreter:
                 line=getattr(node, 'line', None),
                 hint="Reduce the count, or raise MOHIO_MAX_LOOP_ITERATIONS.")
         result = None
-        for _ in range(n):
-            self._check_deadline(node)
-            try:
-                result = self._exec_block(node.body, ctx)
-            except _Stop as _s:
-                if getattr(_s, 'target', None) is None: break
-                raise
-            except _Skip: continue
+        # PLANGUARD AT RUN TIME, as `repeat each` does: the count is known before the first pass. A
+        # `while` or an open `loop` knows no count, so its saves stay on the existing path.
+        _batches = self._select_loop_plans(node, ctx, n)
+        try:
+            for _ in range(n):
+                self._check_deadline(node)
+                try:
+                    result = self._exec_block(node.body, ctx)
+                except _Stop as _s:
+                    if getattr(_s, 'target', None) is None: break
+                    raise
+                except _Skip: continue
+        finally:
+            if _batches:
+                self._flush_loop_plans(_batches, ctx)
         return result
 
     def _exec_LoopBlock(self, node, ctx):
@@ -22705,9 +24683,12 @@ class MohioInterpreter:
         # projection no longer leaks. Still NOT decided (a narrower part of Ronnie's fork): whether a
         # bulk export of tagged fields should additionally be AUDITED or require an explicit opt-in.
         data = self._egress('export', rows=rows, table=table)
+        # EVERY VALUE IN ITS PLAIN FORM (HC-092): a datetime as its one UTC form, money and a decimal as their
+        # exact digits, a boolean as true or false. Written through str() and json's default=str, a wrapped
+        # value was exported as the wrapper's own text, `MohioValue('2026-11-28T06:45:31', 'datetime')`.
         if fmt == 'json':
             with open(target, 'w', encoding='utf-8') as f:
-                _json.dump(data, f, indent=2, default=str)
+                f.write(_json_dumps_exact(data, indent=2))
         elif fmt == 'csv':
             if flatten:
                 data = self._flatten_joined_rows(data, flatten)
@@ -22718,7 +24699,7 @@ class MohioInterpreter:
                 w = _csv.DictWriter(f, fieldnames=keys, restval="")
                 w.writeheader()
                 for r in data:
-                    w.writerow(r)
+                    w.writerow({k: _csv_cell(v) for k, v in r.items()} if isinstance(r, dict) else r)
         else:
             # DEFER-CHECK-MIRRORED: scan_executor_branch_deferrals refuses export as.pdf/xlsx at check.
             raise MohioRuntimeError(
@@ -23035,7 +25016,8 @@ class MohioInterpreter:
                                OrderClause as _OC)
         # `contains` and `is not` joined these (Ron's overnight .1 order, 2026-10-22), built through
         # the one condition builder (_join_lit_cond / _join_col_cond) every joined WHERE uses.
-        _SYM_OPS = {'is', 'is_not', 'contains', 'above', 'below', 'not_above', 'not_below'}
+        # One list with the check (T1-JOIN-WHERE-FORMS-NOT-BUILT), so a form the check passes is one this runs.
+        from mohio_reachability import JOIN_WHERE_FORMS as _SYM_OPS, join_where_refusal as _join_where_refusal
 
         def _cond_kind(field, clause_cond, value_node, bound_names):
             """A WHERE/AND clause's value is either a literal (evaluate now) or a DottedName
@@ -23043,11 +25025,7 @@ class MohioInterpreter:
             bound name enclosing this one) -- a cross-level column reference, never evaluated,
             carried as a (level_index, field) pair for join_select_chain to resolve in SQL."""
             if clause_cond not in _SYM_OPS:
-                _defer(f"a joined find's WHERE supports `is` / `is not` / `contains` / `is above` / "
-                       f"`is below` / `is not above` / `is not below` so far (got `{clause_cond}` on "
-                       f"`{field}`).",
-                       "Use one of those forms; between, starts.with and is.in on a joined find are "
-                       "not built yet.")
+                _defer(*_join_where_refusal(field, clause_cond))
             if isinstance(value_node, _DN) and len(getattr(value_node, 'parts', []) or []) >= 2 \
                     and str(value_node.parts[0]) in bound_names:
                 anc_idx = bound_names[str(value_node.parts[0])]
@@ -23304,6 +25282,9 @@ class MohioInterpreter:
                     print(f"  [join] consistent read: {_snap_note}")
             else:
                 flat, page_meta = _run_reads()
+        except _QueryRefused as _refused:
+            self._refusal_at(_refused, node)
+            raise
         except Exception as e:
             return ('fail', self._handle_failure(node.handlers, ctx, str(e),
                                                   operational_failure=True))
@@ -24437,8 +26418,12 @@ class MohioInterpreter:
             # loud. Reuses the SAME post-fetch machinery the db path uses below (or_groups/
             # not_groups/skip/limit/random_n/calculate/summarize/return-clause all operate on
             # `rows` alone, never on `db`/`table`, so they run unchanged for both paths).
-            rows, _warning = self._filter_held_list(held_list, where, post_filters, 'find', _held_name,
-                                                     self._held_list_declared(ctx, _held_name))
+            try:
+                rows, _warning = self._filter_held_list(held_list, where, post_filters, 'find', _held_name,
+                                                         self._held_list_declared(ctx, _held_name))
+            except _Raise as _refused:
+                self._refusal_at(_refused, node)
+                raise
             # A LIST OF PLAIN VALUES is held as `value` records from here to the binding point, so
             # `order.up by value`, `return value.max as top` and the rest read it the way they read
             # a table. Neither ran before: the order was ignored and an aggregate gave empty.
@@ -24513,16 +26498,8 @@ class MohioInterpreter:
                       # must NOT scale the literal -- doing so would be the same bug in the other
                       # direction. The capability flag is what tells the two cases apart; a BARE
                       # decimal (no declared scale) is unaffected either way, scale is None for it.
-                      _scaled_q = getattr(db, '_decimal_scaled_for', None)
-                      _scale = (_decimal_scale_for_type(_ctypes.get(_field))
-                                if (_scaled_q(_ctypes.get(_field)) if _scaled_q else
-                                    getattr(db, '_decimal_storage_is_scaled_integer', False))
-                                else None)
-                      if _scale is not None:
-                          if _v is not None:
-                              _v = int(round(_v * (10 ** _scale)))
-                          if _v2 is not None:
-                              _v2 = int(round(_v2 * (10 ** _scale)))
+                      _v = self._scale_pushed_bound(db, _ctypes.get(_field), _v)
+                      _v2 = self._scale_pushed_bound(db, _ctypes.get(_field), _v2)
                       if _v is not None and (_op != 'between' or _v2 is not None):
                           _push.append(_flt)
                           _range_filters.append((_field, _op, _v, _v2, _kind))
@@ -24543,6 +26520,16 @@ class MohioInterpreter:
                       _range_filters.append((_field, _op, self._pushdown_text(_flt[2]), None,
                                              _tkind))
                       continue
+                  # 0z4 SLICE 3: a moment word on a declared datetime that is not sealed. Its bound is placed in
+                  # the one stored form with its grain applied; a bound that is not a moment stays in the app, which
+                  # refuses it by name.
+                  if (_pushdown_moment_kind(_ctypes.get(_field)) and _field not in _enc
+                          and _op in _SQL_MOMENT_PUSHABLE and getattr(db, 'PUSHES_MOMENTS', False)):
+                      _mb = self._pushdown_moment_bounds(_op, _flt[2], _flt[3] if len(_flt) > 3 else None)
+                      if _mb is not None:
+                          _push.append(_flt)
+                          _range_filters.append((_field, _mb[0], _mb[1], _mb[2], 'moment'))
+                          continue
                   _residual.append(_flt)
               post_filters = _residual
               if self.verbose and _range_filters:
@@ -24847,9 +26834,13 @@ class MohioInterpreter:
 
         # ── apply non-equality where conditions (above/below/between/contains/...) ──
         if post_filters and rows:
-            rows = [r for r in rows
-                    if all(self._row_matches(r, f, c, v, v2)
-                           for (f, c, v, v2) in post_filters)]
+            try:
+                rows = [r for r in rows
+                        if all(self._row_matches(r, f, c, v, v2)
+                               for (f, c, v, v2) in post_filters)]
+            except _Raise as _refused:
+                self._refusal_at(_refused, node)
+                raise
 
         # ── apply match-any (OR) and no.match (NOT) block filters in memory ──
         # Each match-any block is an OR-group; multiple blocks are ANDed together.
@@ -25222,6 +27213,31 @@ class MohioInterpreter:
         except ValueError:
             return None, False
 
+    def _pushdown_moment_bounds(self, op, value, value2=None):
+        """(comparison, bound, second bound) for a pushed moment word, each bound in the one stored form of a
+        declared datetime (`_canonical_datetime_text`), or None when a bound is not a moment (it then stays in the
+        app, which refuses it by name). The grain is the app-side words' own (`_row_matches`): a date-only bound
+        stands for its whole day, its start for since / from / is not before / is before, its end for is after /
+        is newer than / is not after, and `between` runs from the first day's start to the second day's end."""
+        anchor, date_only = self._parse_dt_grain(value)
+        if anchor is None:
+            return None
+        if op in ('since', 'from', 'not_before'):
+            return '>=', _canonical_datetime_text(anchor), None
+        if op in ('before', 'older'):
+            return '<', _canonical_datetime_text(anchor), None
+        if op in ('after', 'newer'):
+            return '>', _canonical_datetime_text(self._dt_upper(anchor, date_only)), None
+        if op == 'not_after':
+            return '<=', _canonical_datetime_text(self._dt_upper(anchor, date_only)), None
+        if op == 'between':
+            high, high_date_only = self._parse_dt_grain(value2)
+            if high is None:
+                return None
+            return ('between', _canonical_datetime_text(anchor),
+                    _canonical_datetime_text(self._dt_upper(high, high_date_only)))
+        return None
+
     @staticmethod
     def _dt_upper(anchor_dt, is_date_only):
         """The END of a bound's day for a date-only bound (23:59:59.999999), else the instant itself.
@@ -25248,6 +27264,84 @@ class MohioInterpreter:
         or_groups = [[(f, one(f, v)) for f, v in grp] for grp in (or_groups or [])]
         not_groups = [[(f, one(f, v)) for f, v in grp] for grp in (not_groups or [])]
         return post_filters, or_groups, not_groups
+
+    def _refusal_at(self, exc, node):
+        """A refusal raised below a statement that knows no line (a row filter) names the statement's line,
+        the `Line N:` the house messages open with."""
+        line = getattr(node, 'line', None)
+        if line and exc.line is None:
+            exc.line = line
+            if not str(exc.message or '').startswith('Line '):
+                exc.message = f"Line {line}: {exc.message}"
+
+    def _ordering_kind(self, v):
+        """'number', 'moment' or 'text': what a value is to an ordering word (an empty value never reaches here)."""
+        v = v.to_python() if isinstance(v, MohioValue) else v
+        try:
+            float(v)
+            return 'number'
+        except (TypeError, ValueError):
+            # Not a number; the answer is the next line's, a moment or text.
+            return 'moment' if self._parse_datetime(v) is not None else 'text'
+
+    def _refuse_unorderable(self, words, field, raw, bounds):
+        """An ordering word whose values have no order between them REFUSES, naming the field and the value
+        (T1-TEXT-ORDERING-RETURNS-NOTHING, RULED by Ron 2026-11-20: refuse, ship first). It used to answer
+        no match with nothing said. Text has no order in Mohio yet; a moment is ordered by the moment words;
+        a number and a moment do not compare. It never returns: a caller reaches it only for values it could
+        not order."""
+        vals = [raw] + list(bounds)
+        kinds = [self._ordering_kind(v) for v in vals]
+        shown = lambda v: f'"{v}"' if isinstance(v, str) else _value_text(v)
+        if 'text' in kinds:
+            t = vals[kinds.index('text')]
+            whose = f"the row's `{field}`" if kinds[0] == 'text' else "the bound"
+            # T1-TEXT-ALPHABETICAL-ORDER: text is not ordered yet; this is the deferral the refusal names.
+            raise _Raise(
+                error_name='text_ordering_not_built',
+                message=(f"`{field} {words}` orders text: {whose} is {shown(t)}. Mohio does not put text in "
+                         f"order yet, so it refuses rather than "
+                         f"{'order it by character code' if words in ('>', '<', '>=', '<=') else 'match nothing'}. "
+                         f"Alphabetical order is planned, with one order on every database."),
+                hint=(f"To match text, use `where {field} is \"...\"`, `contains` or `starts with`. To order, "
+                      f"compare a number or a date field."))
+        if kinds.count('moment') == len(kinds) and words != 'is between':
+            raise _Raise(
+                error_name='moment_ordered_as_number',
+                message=(f"`{field} {words}` compares numbers, and {shown(vals[kinds.index('moment')])} is a "
+                         f"moment, so nothing was compared."),
+                hint=(f"Order moments with the moment words: `where {field} is after 2000-01-01` or "
+                      f"`where {field} is before 2000-01-01`."))
+        if 'moment' in kinds and 'number' in kinds:
+            m, n = vals[kinds.index('moment')], vals[kinds.index('number')]
+            raise _Raise(
+                error_name='kind_mismatch',
+                message=(f"`{field} {words}` compares the moment {shown(m)} with the number {shown(n)}, so "
+                         f"there is no answer, and Mohio refuses rather than answer no."),
+                hint=f"Compare a date field with dates (`is after 2000-01-01`), a number field with numbers.")
+        # Only a caller that found the values unorderable reaches here, so no case may return silently.
+        raise _Raise(
+            error_name='kind_mismatch',
+            message=(f"`{field} {words}` cannot put {', '.join(shown(v) for v in vals)} in order, so nothing was "
+                     f"compared."),
+            hint="Compare numbers with numbers and dates with dates.")
+
+    _MOMENT_SPOKEN = {'before': 'is before', 'after': 'is after', 'older': 'is older than',
+                      'newer': 'is newer than', 'since': 'since', 'from': 'from',
+                      'not_after': 'is not after', 'not_before': 'is not before'}
+
+    def _refuse_moment_bound(self, cond, field, value):
+        """A moment word whose bound is not a moment matched no row and said nothing (`born is after cutoff`,
+        cutoff "bob"); it refuses, naming the value (folded into T1-TEXT-ORDERING-RETURNS-NOTHING)."""
+        v = value.to_python() if isinstance(value, MohioValue) else value
+        shown = f'"{v}"' if isinstance(v, str) else _value_text(v)
+        words = self._MOMENT_SPOKEN.get(cond, cond)
+        raise _Raise(
+            error_name='moment_bound_not_a_moment',
+            message=(f"`{field} {words}` compares moments, and its bound {shown} is not a date or a time, so no "
+                     f"row was compared with it."),
+            hint=(f"Give it a moment: a date such as 2026-11-20, a quoted moment such as \"2026-11-20T09:00:00\", "
+                  f"now(), or now - 2 days."))
 
     def _row_matches(self, row, field, cond, value, value2=None):
         """Apply a non-equality where condition to a single row. An UNKNOWN condition FAILS LOUD
@@ -25295,6 +27389,12 @@ class MohioInterpreter:
                 # answers for NULL when the filter is pushed down. It used to refuse here as "not
                 # comparable", so the same query refused or answered depending on where it ran.
                 return False
+            # A SYMBOL ON TEXT OR A MOMENT REFUSES, as the ordering words do (0z10, RULED by Ron 2026-11-21).
+            # It compared the two texts by code point, a second collation nobody declared ("Bob" < "a",
+            # capitals first), and a date held as text answered only by luck of its format. Numbers compare
+            # as before; a moment is pointed at `is after` / `is before`.
+            if not (isinstance(a, (int, float)) and isinstance(b, (int, float))):
+                self._refuse_unorderable(cond, field, raw, [value])
             try:
                 if cond == '>=': return a >= b
                 if cond == '<=': return a <= b
@@ -25316,8 +27416,13 @@ class MohioInterpreter:
         except (TypeError, ValueError):
             # The datetime word family compares DATETIMES, not numbers -- fall through to the
             # datetime path below rather than failing here. `between` falls through too, so a date
-            # range (`is between DATE and DATE`) is handled there. (Every other numeric cond
-            # legitimately returns False on bad nums.)
+            # range (`is between DATE and DATE`) is handled there.
+            if cond in ('above', 'below', 'not_above', 'not_below'):
+                if raw in (None, '') or value in (None, ''):
+                    return False      # an empty value matches no comparison (OR-5)
+                # A value that is not a number answered no match with nothing said: text (`name is above
+                # "a"`), or a moment asked with a number word (T1-TEXT-ORDERING-RETURNS-NOTHING).
+                self._refuse_unorderable(self._GUARD_SPOKEN[cond], field, raw, [value])
             if cond not in ('before', 'after', 'older', 'newer', 'since', 'from', 'between'):
                 return False
         # ── datetime word family ──────────────────────────────────────────────────────────
@@ -25342,6 +27447,10 @@ class MohioInterpreter:
                 return False
             anchor_dt, _date_only = self._parse_dt_grain(value)
             row_dt = self._parse_datetime(raw)
+            if anchor_dt is None and value not in (None, ''):
+                # A bound that is not a moment (`born is after cutoff`, cutoff "bob") matched no row and
+                # said nothing. A ROW that cannot be placed is still left out, as before.
+                self._refuse_moment_bound(cond, field, value)
             if anchor_dt is None or row_dt is None:
                 return False
             if cond in _DT_LOWER_INCL:
@@ -25358,6 +27467,12 @@ class MohioInterpreter:
             lo_dt, _ = self._parse_dt_grain(value)
             hi_dt, hi_date_only = self._parse_dt_grain(value2)
             row_dt = self._parse_datetime(raw)
+            if (lo_dt is None or hi_dt is None) and raw != '' and value not in (None, '') \
+                    and value2 not in (None, ''):
+                # Neither a number range nor a moment range: a bound is text, or the bounds are numbers
+                # and this row holds text. It matched nothing, silently (T1-TEXT-ORDERING-RETURNS-NOTHING).
+                # Moment bounds and a row that cannot be placed leave that row out, as the moment words do.
+                self._refuse_unorderable('is between', field, raw, [value, value2])
             if lo_dt is None or hi_dt is None or row_dt is None:
                 return False
             return lo_dt <= row_dt <= self._dt_upper(hi_dt, hi_date_only)
@@ -25920,13 +28035,15 @@ class MohioInterpreter:
         what a hash chain alone cannot: a trail row removed from the END of a log (the chain is
         still intact, but an acknowledgement names a record that is gone), a whole log removed,
         an envelope deleted under its acknowledgement. Returns {'present', 'envelopes', 'acked',
-        'owed', 'problems'}; an envelope with no acknowledgement is OWED (not yet delivered), not
-        tampering, and is counted rather than accused."""
+        'owed', 'problems', 'evidence', 'owed_in_trail'}; an envelope with no delivery record (a receipt, or an
+        acknowledgement from before that relation was frozen) is OWED, not tampering, and is counted rather than
+        accused. `evidence[i]` fingerprints `problems[i]` and the stored rows it is about (`--known`)."""
         env_t, ack_t = self.AUDIT_ENVELOPE_TABLE, self.AUDIT_ENVELOPE_ACK_TABLE
         _own = getattr(sink, 'list_tables', None)
         tables = {str(t).lower() for t in (_own() if callable(_own) else [])}
-        out = {'present': False, 'envelopes': 0, 'acked': 0, 'owed': 0, 'problems': []}
-        if env_t not in tables and ack_t not in tables:
+        out = {'present': False, 'envelopes': 0, 'acked': 0, 'owed': 0, 'problems': [], 'evidence': [],
+               'owed_in_trail': 0}
+        if env_t not in tables and ack_t not in tables and self.AUDIT_ENVELOPE_RECEIPT_TABLE not in tables:
             return out
         out['present'] = True
 
@@ -25945,37 +28062,92 @@ class MohioInterpreter:
                     got.append(tuple(r))
             return got
 
+        rec_t = self.AUDIT_ENVELOPE_RECEIPT_TABLE
+        import hashlib as _hl
+        import json as _json
+        out['evidence'] = []
+
+        def problem(text, *evidence_rows):
+            # EACH FINDING CARRIES THE FINGERPRINT OF THE STORED ROWS IT IS ABOUT, so a reviewed exception
+            # (`mio audit verify --known`) names this finding on these rows exactly, and stops matching the moment
+            # either the finding or one of its rows changes.
+            out['problems'].append(text)
+            canon = _json.dumps([[str(v) for v in r] if isinstance(r, (list, tuple)) else
+                                 sorted((str(k), str(v)) for k, v in dict(r).items()) for r in evidence_rows],
+                                sort_keys=True)
+            out['evidence'].append('sha256:' + _hl.sha256((text + '\n' + canon).encode('utf-8')).hexdigest())
+
+        _ack_cols = tuple(self._AUDIT_ENVELOPE_ACK_COLUMNS)
+        _rec_cols = tuple(self._AUDIT_ENVELOPE_RECEIPT_COLUMNS)
         envs = rows(env_t, ('envelope_id', 'log_name')) if env_t in tables else []
-        acks = rows(ack_t, ('envelope_id', 'audit_id')) if ack_t in tables else []
+        # THE DELIVERY RECORDS: every receipt, and every acknowledgement written before the old relation was
+        # frozen (RULED by Ron 2026-11-28; kept as history, never written again on a trail that has receipts).
+        acks = rows(ack_t, _ack_cols) if ack_t in tables else []
+        recs = rows(rec_t, _rec_cols) if rec_t in tables else []
         out['envelopes'] = len(envs)
         by_id = {}
         for eid, log in envs:
             if eid in by_id:
-                out['problems'].append(f"envelope {eid} appears more than once in {env_t}")
+                problem(f"envelope {eid} appears more than once in {env_t}", *[e for e in envs if e[0] == eid])
             by_id[eid] = log
-        if acks and env_t not in tables:
-            out['problems'].append(f"{env_t} is gone while {len(acks)} acknowledgement(s) remain "
-                                   f"in {ack_t}: the envelopes were removed")
+        if (acks or recs) and env_t not in tables:
+            problem(f"{env_t} is gone while {len(acks) + len(recs)} delivery record(s) remain "
+                    f"in {ack_t} and {rec_t}: the envelopes were removed", *(acks + recs))
         acked = set()
         trail_ids = {}
-        for eid, aid in acks:
+        deliveries = ([(ack_t, r, r[1], r[2]) for r in acks] + [(rec_t, r, r[0], r[1]) for r in recs])
+        for rel, row, eid, aid in deliveries:
             if eid not in by_id:
                 if env_t in tables:
-                    out['problems'].append(f"acknowledgement for envelope {eid} names no envelope: "
-                                           f"the envelope was removed from {env_t}")
+                    if rel == ack_t:
+                        problem(f"acknowledgement for envelope {eid} names no envelope: "
+                                f"the envelope was removed from {env_t}", row)
+                    else:
+                        problem(f"receipt for envelope {eid} names no envelope: the envelope was "
+                                f"removed from {env_t}", row)
                 continue
             acked.add(eid)
             log = str(by_id[eid] or '')
             if log.lower() not in tables:
-                out['problems'].append(f"envelope {eid} was delivered into {log}, and {log} is "
-                                       f"gone: the whole log was removed")
+                problem(f"envelope {eid} was delivered into {log}, and {log} is "
+                        f"gone: the whole log was removed", (eid, log), row)
                 continue
             if log not in trail_ids:
                 trail_ids[log] = {str(a) for (a,) in rows(log, ('audit_id',))}
             if str(aid) not in trail_ids[log]:
-                out['problems'].append(f"envelope {eid} was acknowledged as record {aid} in {log}, "
-                                       f"and that record is not in {log}: a delivered record was "
-                                       f"removed (the chain alone cannot show a removal at its end)")
+                _how = "acknowledged" if rel == ack_t else "delivered (its receipt)"
+                problem(f"envelope {eid} was {_how} as record {aid} in {log}, "
+                        f"and that record is not in {log}: a delivered record was "
+                        f"removed (the chain alone cannot show a removal at its end)", (eid, log), row)
+        # A COMMITTED RECORD NAMING NO ENVELOPE (banking R71 chunk C, 2026-11-28). A record of a protected write
+        # names the envelope written beside the data in the same transaction, so a record saying `committed` whose
+        # envelope the database does not hold describes a write the database did not keep. Only the
+        # acknowledgement side was asked, so with no acknowledgement written the gap read as consistent. A
+        # record of a write that rolled back names an envelope that went with it, and says so.
+        # AN OWED ENVELOPE WHOSE RECORD IS ALREADY IN THE TRAIL is counted, not accused: the record lands before its
+        # receipt commits, so a verify in between sees exactly this, and so does a receipt that was removed. The
+        # relay finds the record there and writes the receipt.
+        out['owed_in_trail'] = 0
+        if env_t in tables:
+            for log in sorted({str(l) for l in by_id.values() if l} | ({'data_audit_log'} & tables)):
+                if log.lower() not in tables:
+                    continue
+                try:
+                    trail = self._audit_rows(sink, log)
+                except Exception:  # SILENT-OK: a log this verify cannot read is reported by its own chain walk
+                    continue
+                for r in trail:
+                    try:
+                        d = _json.loads(r.get('detail') or '{}')  # SILENT-OK: no detail names no envelope
+                    except (TypeError, ValueError):
+                        continue    # SILENT-OK: a record with no readable detail names no envelope to check
+                    eid = d.get('envelope_id') if isinstance(d, dict) else None
+                    if eid and eid not in by_id and str(d.get('outcome') or 'committed') == 'committed':
+                        problem(f"record {r.get('audit_id')} in {log} says its write committed and names envelope "
+                                f"{eid}, which is not in {env_t}: the database did not keep the write this record "
+                                f"describes, or the envelope was removed", r)
+                    elif eid and eid in by_id and eid not in acked:
+                        out['owed_in_trail'] += 1
         out['acked'] = len(acked)
         out['owed'] = len([e for e in by_id if e not in acked])
         return out
@@ -26023,6 +28195,15 @@ class MohioInterpreter:
                 return {'ok': False, 'checked': checked, 'broken_at': row['audit_id'],
                         'reason': ("content tampering: this record's contents no longer hash to "
                                    "its stored entry_hash")}
+            # THE TYPED COLUMNS SAY WHAT THE RECORD SAYS (T1-AUDIT-DECISION-COLUMNS-EMPTY, RULED by Ron
+            # 2026-11-21). A reader querying `result` must read the record's own result.
+            from mohio_audit_grades import audit_typed_disagreement as _typed_off
+            _off = _typed_off(row)
+            if _off:
+                return {'ok': False, 'checked': checked, 'broken_at': row['audit_id'],
+                        'reason': (f"the column `{_off[0]}` reads {_off[1]!r}, but the record's detail says "
+                                   f"{_off[2]!r}: a reader querying the column would read a value the record "
+                                   f"does not hold")}
             checked += 1
             cursor = row['entry_hash']
 
@@ -26111,6 +28292,14 @@ class MohioInterpreter:
         acks = self._audit_table_rows(
             sink, self.AUDIT_ENVELOPE_ACK_TABLE, ('envelope_id', 'audit_id'))
         envelope_available = envelopes is not None and acks is not None
+        # THE RECEIPTS ARE THE DELIVERY RECORDS (the acknowledgement relation frozen, RULED by Ron 2026-11-28): a
+        # delivery is a receipt, or an acknowledgement written before the freeze. One per envelope is counted.
+        _recs = self._audit_table_rows(
+            sink, self.AUDIT_ENVELOPE_RECEIPT_TABLE, ('envelope_id', 'audit_id'))
+        if acks is not None and _recs:
+            _by_env = {a['envelope_id']: a for a in acks}
+            _by_env.update({r['envelope_id']: r for r in _recs})
+            acks = list(_by_env.values())
 
         result = {
             'state': None,
@@ -26744,10 +28933,214 @@ class MohioInterpreter:
         """
         self._audit_preseal_check(log_name, row)
         try:
+            if self._audit_group_commit_ok(sink):
+                return self._audit_group_save(sink, log_name, row)
             with MohioInterpreter._AUDIT_CHAIN_LOCK:
                 return self._audit_chained_save_locked(sink, log_name, row)
         finally:
             MohioInterpreter._audit_give_back_twin(sink)
+
+    # GROUP COMMIT (M1, 2026-11-23): the most records one leader writes in one batch.
+    _AUDIT_GROUP_MAX = 64
+
+    @staticmethod
+    def _audit_group_commit_ok(sink):
+        """May this record join a batch other requests' records are written in?
+
+        Only where a record commits on its own: the pooled audit twin of a server engine, outside any
+        transaction. An in-memory database's twin is the app's own connection, inside the app's
+        transaction, and a record written there by another request's thread would commit or roll back
+        with that request. A thread already holding the chain lock writes directly: waiting as a follower
+        on a leader that needs the same lock would never end."""
+        if not getattr(sink, '_is_audit_twin', False) or not isinstance(sink, _ThreadLeasedPool):
+            return False
+        if getattr(sink, '_in_transaction', False):
+            return False
+        owned = getattr(MohioInterpreter._AUDIT_CHAIN_LOCK, '_is_owned', None)
+        return callable(owned) and not owned()
+
+    @staticmethod
+    def _audit_group_for(sink, log_name):
+        """The batch queue for one log on one sink, kept ON the sink for the reason the heads are."""
+        with MohioInterpreter._AUDIT_GROUPS_LOCK:
+            groups = getattr(sink, '_mohio_audit_groups', None)
+            if groups is None:
+                groups = sink._mohio_audit_groups = {}
+            g = groups.get(log_name)
+            if g is None:
+                g = groups[log_name] = {'cv': __import__('threading').Condition(), 'pending': [],
+                                        'leading': False}
+            return g
+
+    _AUDIT_GROUPS_LOCK = __import__('threading').Lock()
+
+    def _audit_group_save(self, sink, log_name, row):
+        """Write `row` to the chain together with the records other requests are writing at this moment.
+
+        WHAT DOES NOT CHANGE. Every record still gets exactly the prev_hash it would have had written
+        alone, in the order the records reached the queue, so the chain verifies byte for byte as before
+        and the one-successor rule on prev_hash still holds. A record is acknowledged to its request only
+        after the statement that holds it has COMMITTED: a request that returns has a durable record.
+
+        WHAT CHANGES. The first request to arrive leads: it takes the chain lock once and writes every
+        record queued at that moment in one transaction (one statement on Postgres), then hands back each
+        record's result to the request that is waiting for it. Requests that arrive while it writes queue
+        for the next batch, which the first of them leads. The lock is held once per batch, not per record,
+        and a batch pays one existence query and one commit, not one of each per record."""
+        g = self._audit_group_for(sink, log_name)
+        item = {'row': row, 'done': False, 'error': None}
+        cv = g['cv']
+        with cv:
+            g['pending'].append(item)
+            # Wait while another request leads; lead when no one does and this record is still unwritten.
+            while not item['done'] and g['leading']:
+                cv.wait()
+            if item['done']:
+                if item['error'] is not None:
+                    raise item['error']
+                return item['row']
+            g['leading'] = True
+        try:
+            # A leader writes batches until its own record is in one: past _AUDIT_GROUP_MAX queued records
+            # its own may not be in the first.
+            while not item['done']:
+                with cv:
+                    batch = g['pending'][:MohioInterpreter._AUDIT_GROUP_MAX]
+                    del g['pending'][:len(batch)]
+                try:
+                    with MohioInterpreter._AUDIT_CHAIN_LOCK:
+                        self._audit_write_batch_locked(sink, log_name, batch)
+                except BaseException as e:   # every record in the batch is told; none is left waiting
+                    for it in batch:
+                        if it['error'] is None:
+                            it['error'] = e
+                finally:
+                    with cv:
+                        for it in batch:
+                            it['done'] = True
+                        cv.notify_all()
+        finally:
+            with cv:
+                g['leading'] = False
+                cv.notify_all()
+        if item['error'] is not None:
+            raise item['error']
+        return item['row']
+
+    def _audit_write_batch_locked(self, sink, log_name, batch):
+        """Write a batch of queued records in one transaction. Only ever called holding _AUDIT_CHAIN_LOCK.
+
+        A record already in the trail (another deliverer landed it, the one-record-per-audit-id rule) is
+        marked so and not written. If another PROCESS advanced the chain, the transaction is refused on
+        prev_hash, rolled back, and the batch is chained again on the head that won. Any other failure
+        rolls back and writes the batch one record at a time on the single-record path, so one bad record
+        fails its own request only."""
+        import random as _rand, time as _time
+        if len(batch) == 1:
+            # No other request's record was waiting: the single-record path, which costs no transaction
+            # begin and no batch query (measured: the batch path for one record was about 8% slower).
+            batch[0]['row'] = self._audit_chained_save_locked(sink, log_name, batch[0]['row'])
+            return
+        chain = self._chain_heads_for(sink)
+        if log_name not in chain:
+            chain[log_name] = self._seed_chain_head(sink, log_name)
+        self._ensure_chain_uniqueness(sink, log_name)
+        _attempts = int(os.environ.get('MOHIO_AUDIT_CHAIN_ATTEMPTS', '400'))
+        todo = list(batch)
+        for _attempt in range(max(_attempts, 1)):
+            if _attempt:
+                _time.sleep(min(0.05, 0.002 * _attempt) * (0.5 + _rand.random()))
+            ids = [it['row'].get('audit_id') for it in todo if it['row'].get('audit_id')]
+            landed = self._audit_records_existing(sink, log_name, ids)
+            for it in todo:
+                if it['row'].get('audit_id') in landed:
+                    it['row']['_already_in_trail'] = True
+            todo = [it for it in todo if not it['row'].get('_already_in_trail')]
+            if not todo:
+                return
+            head = chain[log_name]
+            for it in todo:
+                it['row']['prev_hash'] = head
+                it['row']['entry_hash'] = self._audit_chain_hash(head, self._chain_payload(it['row']))
+                head = it['row']['entry_hash']
+            try:
+                self._audit_write_rows_one_commit(sink, log_name, [it['row'] for it in todo])
+                break
+            except Exception as _e:
+                self._audit_rollback(sink)
+                if 'unique' not in str(_e).lower() and 'duplicate' not in str(_e).lower():
+                    # Not a chain race: each record goes on its own, so one bad record fails only its own
+                    # request, and the rest are written as they would have been without the batch.
+                    for it in todo:
+                        try:
+                            self._audit_chained_save_locked(sink, log_name, it['row'])
+                        except Exception as _one:
+                            it['error'] = _one
+                    return
+                fresh = self._seed_chain_head(sink, log_name)
+                if fresh is not None and fresh != chain[log_name]:
+                    chain[log_name] = fresh
+                    continue
+                # The same head refusing again can only be a record of this batch already in the trail
+                # (another deliverer landed it). If none is, nothing will change on a retry: say so, as
+                # the single-record path does, rather than spin through every attempt.
+                if not self._audit_records_existing(
+                        sink, log_name, [it['row'].get('audit_id') for it in todo]):
+                    raise
+        else:
+            raise MohioRuntimeError(
+                f"audit write to '{log_name}' could not obtain a chain position after repeated "
+                f"contention. Another writer is advancing the chain faster than this one can "
+                f"link to it.")
+        chain[log_name] = todo[-1]['row']['entry_hash']
+        self._assert_audit_text_roundtrip(sink, log_name, todo[-1]['row'], todo[-1]['row'])
+
+    @staticmethod
+    def _audit_write_rows_one_commit(sink, log_name, rows):
+        """Insert chained audit rows and commit ONCE: one statement where the engine has a bulk form."""
+        from mohio_audit_grades import chained_write as _chained
+        sink.begin_transaction()
+        try:
+            with _chained():
+                written = None
+                _many = getattr(sink, 'save_many', None)
+                if callable(_many) and len(rows) > 1:
+                    written = _many(log_name, rows)
+                if written is None:
+                    for row in rows:
+                        _sink_call(sink.save, log_name, row, allow_new_columns=True)
+            sink.commit_transaction()
+        except BaseException:
+            try:
+                sink.rollback_transaction()
+            finally:
+                sink._in_transaction = False
+            raise
+
+    @staticmethod
+    def _audit_records_existing(sink, log_name, audit_ids):
+        """Which of these audit ids are already in the trail: one query for the whole batch."""
+        audit_ids = [a for a in dict.fromkeys(audit_ids) if a]
+        if not audit_ids:
+            return set()
+        try:
+            # `?` per id, then the engine's own marks: Oracle's are numbered (:1, :2, ...), and its
+            # sql_placeholder alone is only the first of them.
+            cur = MohioInterpreter._audit_query(
+                sink, sink._token_binds('SELECT {c} FROM {t} WHERE {c} IN ({ps})'.format(
+                    c=MohioInterpreter._audit_ident(sink, 'audit_id'),
+                    t=MohioInterpreter._audit_ident(sink, log_name),
+                    ps=', '.join(['?'] * len(audit_ids)))),
+                tuple(audit_ids))
+            rows = cur.fetchall()
+            MohioInterpreter._audit_rollback(sink)   # a read leaves no transaction open
+        except Exception:
+            # As _audit_record_exists: a trail that cannot be read cannot say a record is there, and
+            # answering "yes" would DROP the delivery. The write below fails loudly instead.
+            MohioInterpreter._audit_rollback(sink)
+            return set()
+        # One column asked for, so the row's only value is the id, whatever case the engine names it in.
+        return {(next(iter(r.values())) if hasattr(r, 'values') else r[0]) for r in rows}
 
     @staticmethod
     def _audit_give_back_twin(sink):
@@ -27042,13 +29435,34 @@ class MohioInterpreter:
             cur.close()
             MohioInterpreter._audit_rollback(sink)   # a read leaves no transaction open
 
+    def _chain_heads_for(self, sink):
+        """The chain heads this process holds for `sink`, {log name: head}, kept ON THE SINK (M1, 2026-11-23).
+
+        They were kept on each interpreter, and every page of a served directory has its own interpreter
+        while all of them write through the one audit connection of their database. So after one page
+        appended, every other page's head was stale: its next append collided on prev_hash, rolled back,
+        read the head again and slept before retrying. Measured on Postgres through `mio serve`, every one
+        of 346 appends in a mixed run collided once, which held mixed traffic near 15 requests a second
+        with no contention at all. Kept on the sink, every page writing through it shares one head, under
+        the one class-level lock. Not in a class-level dict keyed by id(sink): an id is reused once a sink
+        is gone, and a head from another database would then not collide, it would link a record to a
+        predecessor that database never had. A sink that takes no attribute keeps the interpreter's own
+        dict, the earlier behaviour, which is correct and only slower (a stale head collides and is
+        read again)."""
+        heads = getattr(sink, '_mohio_chain_heads', None)
+        if heads is None:
+            try:
+                heads = sink._mohio_chain_heads = {}
+            except (AttributeError, TypeError):   # SILENT-OK: the per-interpreter heads, correct and slower
+                heads = self.__dict__.setdefault('_audit_chain_head', {}).setdefault(id(sink), {})
+        return heads
+
     def _audit_chained_save_locked(self, sink, log_name, row):
         """The chain advance itself. Only ever called holding _AUDIT_CHAIN_LOCK."""
-        if not hasattr(self, '_audit_chain_head'):
-            self._audit_chain_head = {}
-        head_key = (id(sink), log_name)
-        if head_key not in self._audit_chain_head:
-            self._audit_chain_head[head_key] = self._seed_chain_head(sink, log_name)
+        chain = self._chain_heads_for(sink)
+        head_key = log_name
+        if head_key not in chain:
+            chain[head_key] = self._seed_chain_head(sink, log_name)
         self._ensure_chain_uniqueness(sink, log_name)
         # Retry against the head that actually won. The database refuses a second record claiming
         # the same predecessor, so a loser here has not failed -- it has been told the chain moved
@@ -27082,7 +29496,7 @@ class MohioInterpreter:
             if _aid and self._audit_record_exists(sink, log_name, _aid):
                 row['_already_in_trail'] = True
                 return row
-            prev_hash = self._audit_chain_head[head_key]
+            prev_hash = chain[head_key]
             entry_hash = self._audit_chain_hash(prev_hash, self._chain_payload(row))
             row['prev_hash'] = prev_hash
             row['entry_hash'] = entry_hash
@@ -27105,13 +29519,13 @@ class MohioInterpreter:
                 fresh = self._seed_chain_head(sink, log_name)
                 if fresh is None or fresh == prev_hash:
                     raise
-                self._audit_chain_head[head_key] = fresh
+                chain[head_key] = fresh
         else:
             raise MohioRuntimeError(
                 f"audit write to '{log_name}' could not obtain a chain position after repeated "
                 f"contention. Another writer is advancing the chain faster than this one can "
                 f"link to it.")
-        self._audit_chain_head[head_key] = entry_hash
+        chain[head_key] = entry_hash
         self._assert_audit_text_roundtrip(sink, log_name, row, row)
         return row
 
@@ -27150,13 +29564,12 @@ class MohioInterpreter:
     def _audit_chained_save_many_locked(self, sink, log_name, rows):
         """The batch chain advance itself (_audit_chained_save_many), under the chain lock."""
         with MohioInterpreter._AUDIT_CHAIN_LOCK:
-            if not hasattr(self, '_audit_chain_head'):
-                self._audit_chain_head = {}
-            head_key = (id(sink), log_name)
-            if head_key not in self._audit_chain_head:
-                self._audit_chain_head[head_key] = self._seed_chain_head(sink, log_name)
+            chain = self._chain_heads_for(sink)
+            head_key = log_name
+            if head_key not in chain:
+                chain[head_key] = self._seed_chain_head(sink, log_name)
             self._ensure_chain_uniqueness(sink, log_name)
-            head = self._audit_chain_head[head_key]
+            head = chain[head_key]
             for row in rows:
                 row['prev_hash'] = head
                 row['entry_hash'] = self._audit_chain_hash(head, self._chain_payload(row))
@@ -27172,7 +29585,7 @@ class MohioInterpreter:
                     # same chain, one statement each.
                     for row in rows:
                         _sink_call(sink.save, log_name, row, allow_new_columns=True)
-            self._audit_chain_head[head_key] = head
+            chain[head_key] = head
         self._assert_audit_text_roundtrip(sink, log_name, rows[-1], rows[-1])
         return rows
 
@@ -27473,6 +29886,10 @@ class MohioInterpreter:
             entry.setdefault('person', p)
         elif ctx is not None and scoped_attr(ctx, '_system_actor'):
             entry.setdefault('actor', str(scoped_attr(ctx, '_system_actor')))   # HC-056/057
+        elif getattr(self, '_local_owner_actor', None):
+            # A PACKAGED APP'S OWNER (mohio_local_auth): under `mio serve --packaged` the door refuses every
+            # request that is not the owner's host, so the actor is the owner when nobody else is named.
+            entry.setdefault('actor', self._local_owner_actor)
         # THE SESSION AND WHO ACTED IN IT, ON EVERY RECORD (RULED by Ron 2026-10-08). A data record
         # named them because its writer asked; a role grant, a refusal or a compliance action did
         # not, so the record of a privilege change could not say which session it happened in.
@@ -27594,25 +30011,78 @@ class MohioInterpreter:
             return
         # The write captures resolve with the records, to the same outcome (T1-TXN-CAPTURE-OUTCOME).
         self._resolve_pending_captures(outcome)
+        self._settle_required_inside(outcome)
         pending = getattr(self, '_pending_audit', None)
         if not pending:
+            self._ack_held_envelopes(outcome, {})
             return
         self._pending_audit = []
+        landed = {}
         for log_name, entry, ctx in pending:
             try:
                 entry['outcome'] = outcome
-                self._audit_event_persist(log_name, entry, ctx)
+                rec = self._audit_event_persist(log_name, entry, ctx)
+                landed[id(entry)] = rec
+                # THE IN-RUN COPY BECOMES WHAT WAS WRITTEN. A held record was handed back unwritten and kept in
+                # the run's own logs; the persist stamps and chains a copy. Left as it was, the run's copy had no
+                # audit_id and no hashes, so a program reporting its own governance saw a record the trail does not
+                # hold (measured: a purpose violation in a one-write handler, held since 0v).
+                if isinstance(rec, dict):
+                    entry.update(rec)
             except Exception as _e:
                 import sys as _sys
                 print(f"  [audit] WARNING: the held record for {log_name} could not be written "
                       f"after the transaction {outcome} ({_e}). The action it describes is NOT "
                       f"in the trail.", file=_sys.stderr)
+        self._ack_held_envelopes(outcome, landed)
+
+    def _ack_held_envelopes(self, outcome, landed):
+        """Acknowledge the envelope of each held record that landed, now that the transaction it was written in
+        has resolved. A receipt from the outcome, never the attempt: an envelope is acknowledged only when its
+        record is in the trail. Rolled back, the envelope went with the data, so there is nothing to acknowledge
+        and nothing owed. `unknown` (a commit that itself threw) may have kept it, so it is counted owed and the
+        relay settles it."""
+        import sys as _sys
+        acks = getattr(self, '_pending_envelope_acks', None) or []
+        self._pending_envelope_acks = []
+        if not acks or outcome == 'rolled_back':
+            return
+        if outcome != 'committed':
+            self._owed_add(len(acks))
+            return
+        by_db, owed = {}, 0
+        for entry, db, envelope_id in acks:
+            rec = landed.get(id(entry))
+            if isinstance(rec, dict) and rec.get('audit_id') and not rec.get('_audit_owed'):
+                by_db.setdefault(id(db), (db, []))[1].append((envelope_id, rec['audit_id']))
+            else:
+                owed += 1          # not in the trail: it stays owed and the relay delivers it
+        self._owed_add(owed)
+        for db, pairs in by_db.values():
+            try:
+                self._ack_envelopes(db, pairs)
+            except Exception as e:
+                print(f"  [audit] note: the audit record was delivered but its envelope could not be "
+                      f"acknowledged ({e}). The relay will see it is already delivered.", file=_sys.stderr)
 
     # SQLite's, and Oracle's ORA-00054 (resource busy): several machines booting on one fresh Oracle schema
     # each create the audit log's indexes, and the losers met the winner's lock (MEASURED 2026-10-27, four
     # at once: the security record was NOT RECORDED).
     _LOCK_CONTENTION_WORDS = ('database is locked', 'database table is locked', 'database is busy',
                               'ora-00054')
+
+    @classmethod
+    def _lock_contention_hint(cls, reason):
+        """The fix for a statement the database refused because another writer held it, or None when the
+        refusal was something else (T1-SQLITE-LOCKED-WRITE-TEACHES). The general db_error hint sent a
+        developer to their table and field names for a lock, which the names have nothing to do with
+        (MEASURED 2026-11-19: 32 processes writing one SQLite file, every refused write said so)."""
+        if not any(w in str(reason).lower() for w in cls._LOCK_CONTENTION_WORDS):
+            return None
+        return ("Another writer was holding the database, and this statement gave up waiting for it, so it "
+                "did not run. Send it again. On SQLite, MOHIO_SQLITE_BUSY_TIMEOUT_MS sets how long a statement "
+                "waits (5000 by default); for many processes writing at once, use a server database "
+                "(connect db as postgres).")
 
     def _audit_lock_retry(self, write):
         """AN AUDIT RECORD THE DATABASE REFUSED FOR LOCK CONTENTION IS WRITTEN AGAIN, for a bounded time
@@ -27816,12 +30286,14 @@ class MohioInterpreter:
 
         def _write_one(sink):
             self._ensure_audit_table(sink, log_name)
+            from mohio_audit_grades import audit_typed_columns as _typed
             rows = [{
                 'audit_id': e['audit_id'],
                 'ts':       e['ts'],
                 'event':    str(e.get('event', '')),
                 'agent':    str(e.get('agent', '')),
                 'detail':   _json.dumps(e, default=str),
+                **_typed(e),          # the typed columns, from the same record (T1-AUDIT-DECISION-COLUMNS-EMPTY)
             } for e in prepared]
             saved = self._audit_chained_save_many(sink, log_name, rows)
             for e, row in zip(prepared, saved):
@@ -27896,12 +30368,16 @@ class MohioInterpreter:
             # Link this record to its predecessor. The head is held per (sink, log) and seeded
             # from what is already durable, so a restart continues the existing chain rather
             # than silently starting a second one from genesis.
+            from mohio_audit_grades import audit_typed_columns as _typed
             _saved = self._audit_chained_save(sink, log_name, {
                 'audit_id': entry['audit_id'],
                 'ts':       ts,
                 'event':    str(entry.get('event', '')),
                 'agent':    str(entry.get('agent', '')),
                 'detail':   _json.dumps(entry, default=str),
+                # THE TYPED COLUMNS, from the same record (T1-AUDIT-DECISION-COLUMNS-EMPTY, RULED by Ron
+                # 2026-11-21): they were created on every audit table and left NULL.
+                **_typed(entry),
             })
             if _saved.get('_already_in_trail'):
                 # THIS VERY RECORD IS ALREADY IN THE TRAIL: another machine delivered it (the one record
@@ -28764,6 +31240,14 @@ class MohioInterpreter:
     # both relations are append-only and a role holding INSERT and SELECT and nothing else can
     # run the whole path.
     _AUDIT_ENVELOPE_ACK_COLUMNS = ('ack_id', 'envelope_id', 'audit_id', 'delivered_ts')
+    # THE RECEIPT, ONE PER DELIVERED ENVELOPE (0z1 option b, RULED by Ron; built 2026-11-28). The acknowledgement
+    # relation of a trail written before acknowledgements were one per envelope already holds repeats, the trail is
+    # never rewritten, so that relation can never carry a unique rule, and checking first is not atomic between two
+    # deliverers. This relation is new on every trail, so it always carries the rule: a delivery writes its receipt,
+    # and only the delivery whose receipt the database took writes the acknowledgement, in the same commit. Filled
+    # once from the acknowledgements already there (one per envelope); nothing is deleted from either.
+    AUDIT_ENVELOPE_RECEIPT_TABLE = 'mohio_audit_envelope_receipt'
+    _AUDIT_ENVELOPE_RECEIPT_COLUMNS = ('envelope_id', 'audit_id', 'delivered_ts')
 
     def _audit_is_regulated(self, table, fields, ctx):
         """Will a write of these fields to this table leave an audit record?
@@ -28796,9 +31280,9 @@ class MohioInterpreter:
         runtimes because one connection commits both writes, FALSE for Mongo -- but Mongo excludes
         itself by SHAPE, not by capability, since a Mongo replica set can commit a multi-document
         transaction. `mohio_capability.envelope_capability` asks the real question and answers it
-        per runtime; the reason it returns names which blocker applies (deployment topology, or the
-        unbuilt Mongo envelope path) so the NOTE below no longer tells a replica set the false
-        "Mongo cannot do this."
+        per runtime; on MongoDB the deployment's topology decides it (a replica set commits both in
+        one session transaction, WP-A6), and the reason names that topology, so the NOTE below tells
+        a standalone operator the one change that fixes it.
         """
         from mohio_capability import envelope_capability as _env_cap
         capable, reason = _env_cap(db)
@@ -28830,10 +31314,139 @@ class MohioInterpreter:
             return
         db.ensure_table(self.AUDIT_ENVELOPE_TABLE, list(self._AUDIT_ENVELOPE_COLUMNS),
                         allow_new_columns=True)
-        db.ensure_table(self.AUDIT_ENVELOPE_ACK_TABLE, list(self._AUDIT_ENVELOPE_ACK_COLUMNS),
-                        allow_new_columns=True)
+        adding = self._own_ack_rule(db)
+        try:
+            db.ensure_table(self.AUDIT_ENVELOPE_ACK_TABLE, list(self._AUDIT_ENVELOPE_ACK_COLUMNS),
+                            allow_new_columns=True)
+        except _UniqueBuildRefused as refused:
+            if not adding:
+                raise
+            # Added to a trail that already existed, outside any transaction (nothing pending to lose):
+            # the database refused it, which a second process booting at the same moment causes. Each
+            # acknowledgement is still checked first, and the next first use asks again.
+            db._mohio_owned_unique = {}
+            print(f"[mohio.audit] NOTE: the one-per-envelope rule on {self.AUDIT_ENVELOPE_ACK_TABLE} was "
+                  f"not added this time ({str(refused).splitlines()[0]}). Each acknowledgement is checked "
+                  f"first meanwhile, and the next process to start asks again.", file=sys.stderr)
+            db.ensure_table(self.AUDIT_ENVELOPE_ACK_TABLE, list(self._AUDIT_ENVELOPE_ACK_COLUMNS),
+                            allow_new_columns=True)
+        self._ensure_receipts(db)
         db._mohio_envelope_ready = True
         self._drain_on_first_use(db, ctx)
+
+    def _ensure_receipts(self, db):
+        """Build the receipt relation with its one-per-envelope rule, and fill it once from the acknowledgements
+        already there. The fill commits, so it waits for a first use outside a transaction."""
+        t = self.AUDIT_ENVELOPE_RECEIPT_TABLE
+        db._mohio_owned_unique = dict(getattr(db, '_mohio_owned_unique', None) or {}, **{t: ['envelope_id']})
+        # Several processes starting on one trail build it at the same moment, and on Oracle the losers' unique
+        # index meets the winner's lock (ORA-00054): offered again for the audit's bounded lock budget.
+        try:
+            self._audit_lock_retry(lambda: db.ensure_table(t, list(self._AUDIT_ENVELOPE_RECEIPT_COLUMNS),
+                                                           allow_new_columns=True))
+        except _AuditSettingInvalid:
+            raise
+        except Exception as e:  # SILENT-SHAPE-OK: said loudly below; acknowledgements fall back to checked-first
+            # A ROLE THAT CANNOT BUILD IT (an administrator built the audit relations and the app's role may not
+            # create or index one) must not stop every protected write on upgrade. Each acknowledgement is then
+            # checked first, as before receipts existed, and this says so, once per process and trail.
+            db._mohio_receipt_ready = 'absent'
+            _key = (type(db).__name__, t, 'absent')
+            if _key not in _ACK_REPEAT_SAID:
+                _ACK_REPEAT_SAID.add(_key)
+                print(f"[mohio.audit] WARNING: {t} could not be created ({str(e).splitlines()[0][:200]}), so one "
+                      f"acknowledgement per envelope rests on each delivery checking first, which two deliverers "
+                      f"at the same moment can both pass. To fix it, have the role that owns the audit relations "
+                      f"create {t} (envelope_id, audit_id, delivered_ts) with a unique index on envelope_id, and "
+                      f"grant this role INSERT and SELECT on it.", file=sys.stderr)
+            return
+        db._mohio_receipt_ready = True
+        if not getattr(db, '_mohio_receipts_filled', False) and not getattr(db, '_in_transaction', False):
+            self._fill_receipts(db)
+
+    def _fill_receipts(self, db):
+        """One receipt for each envelope acknowledged before receipts existed: the earliest acknowledgement's
+        record and time. Repeated acknowledgements stay where they are; only the receipt is one per envelope. Run
+        again it adds nothing. Refused (another process filling at the same moment meets the unique rule), it is
+        said and asked again at the next first use, and every new delivery writes its own receipt meanwhile.
+
+        ONLY AN ENVELOPE THAT IS STILL THERE GETS A RECEIPT (R71 chunk C, 6.0.5.1). An acknowledgement whose
+        envelope was removed is a finding `mio audit verify` names, and it stays where it is as evidence. Copying it
+        made a new receipt for an envelope that does not exist, a second finding written by the migration itself
+        with the old acknowledgement's time on it, so a reviewed trail failed again on the next first use."""
+        r, a, v = self.AUDIT_ENVELOPE_RECEIPT_TABLE, self.AUDIT_ENVELOPE_ACK_TABLE, self.AUDIT_ENVELOPE_TABLE
+        try:
+            if type(db).__name__ == 'MongoRuntime':
+                seen = {}
+                for d in db._mongo_db[a].find({}, {'envelope_id': 1, 'audit_id': 1, 'delivered_ts': 1}):
+                    eid = d.get('envelope_id')
+                    if eid and (eid not in seen or str(d.get('delivered_ts')) < str(seen[eid][1])):
+                        seen[eid] = (d.get('audit_id'), d.get('delivered_ts'))
+                present = {d.get('envelope_id') for d in
+                           db._mongo_db[v].find({'envelope_id': {'$in': list(seen)}}, {'envelope_id': 1})} if seen else set()
+                for eid, (aid, ts) in seen.items():
+                    if eid in present:
+                        db.insert_once(r, list(self._AUDIT_ENVELOPE_RECEIPT_COLUMNS), [eid, aid, ts], 'envelope_id')
+            else:
+                q = db.quote_ident
+                eid, aid, ts = q('envelope_id'), q('audit_id'), q('delivered_ts')
+                cur = db.raw_cursor()
+                try:
+                    cur.execute(f'INSERT INTO {q(r)} ({eid}, {aid}, {ts}) '
+                                f'SELECT a.{eid}, MIN(a.{aid}), MIN(a.{ts}) FROM {q(a)} a '
+                                f'WHERE NOT EXISTS (SELECT 1 FROM {q(r)} x WHERE x.{eid} = a.{eid}) '
+                                f'AND EXISTS (SELECT 1 FROM {q(v)} e WHERE e.{eid} = a.{eid}) '
+                                f'GROUP BY a.{eid}')
+                finally:
+                    cur.close()
+                if callable(getattr(getattr(db, 'conn', None), 'commit', None)):
+                    db.conn.commit()
+            db._mohio_receipts_filled = True
+        except Exception as e:  # SILENT-SHAPE-OK: said below, retried at the next first use, nothing lost
+            _rb = getattr(db, '_rollback_after_failure', None)
+            if callable(_rb):
+                _rb()
+            elif callable(getattr(getattr(db, 'conn', None), 'rollback', None)):
+                db.conn.rollback()
+            print(f"[mohio.audit] NOTE: {r} was not filled from {a} this time ({str(e).splitlines()[0][:200]}). "
+                  f"Every delivery from now on writes its own receipt, and the next process to start fills the "
+                  f"rest.", file=sys.stderr)
+
+    def _own_ack_rule(self, db):
+        """Decide whether the acknowledgement relation gets its one-per-envelope rule before it is built
+        (T1-AUDIT-ACK-ONCE-PER-ENVELOPE, RULED by Ron 2026-11-19). Returns True when the rule is being
+        added to a trail that already existed, the one case whose refusal the caller passes over.
+
+        A new relation is built with it. An existing one already holding an envelope acknowledged twice
+        is never rewritten (Ron's ruling for audit_id, 2026-10-12): it is said once and left without the
+        rule, and every acknowledgement is checked first instead. An existing one with no repeat gets
+        the rule, but only outside a transaction, where building it commits nothing of the request."""
+        t = self.AUDIT_ENVELOPE_ACK_TABLE
+        ask = getattr(db, 'unique_index_sets', None)
+        if not callable(ask):
+            return False           # a runtime that cannot say: every acknowledgement is checked first
+        sets = ask(t)
+        if sets is None:
+            db._mohio_owned_unique = {t: ['envelope_id']}
+            return False
+        if frozenset({'envelope_id'}) in sets:
+            return False
+        _shown, repeated = db.repeated_keys(t, ['envelope_id'])
+        if repeated:
+            db._mohio_owned_unique = {}
+            _key = (type(db).__name__, t)
+            if _key not in _ACK_REPEAT_SAID:
+                _ACK_REPEAT_SAID.add(_key)
+                print(f"[mohio.audit] NOTE: {t} already holds {repeated} envelope(s) acknowledged more than "
+                      f"once, written before an acknowledgement was one per envelope. The trail is never "
+                      f"rewritten, so those rows stay and the one-per-envelope rule is left off this relation. "
+                      f"Each new acknowledgement is checked first, so no envelope gains another, and every "
+                      f"count of what is owed counts envelopes, not rows.", file=sys.stderr)
+            return False
+        if getattr(db, '_in_transaction', False):
+            return False           # the next first use outside a transaction adds it; checked first meanwhile
+        db._mohio_owned_unique = {t: ['envelope_id']}
+        return True
 
     def _claim_relay(self, db):
         """Is this process the one draining right now? One at a time, across processes.
@@ -28849,48 +31462,22 @@ class MohioInterpreter:
         drain cannot leave the claim stuck -- which a claim ROW would, and a stuck claim would
         stop every later drain silently.
 
-        SQLite has no session lock to borrow, and the engine serialising each write does not
-        serialise a drain's read-then-ack; its runtime holds one claim per file in this process
-        (claim_relay_lock, T1-RUNTIME-DB-LOCK). Any runtime that offers a per-drain claim is asked
-        for it, whatever its engine.
+        EVERY ENGINE TAKES IT PER DRAIN AND HANDS IT BACK (0z1, RULED by Ron 2026-11-27). Each runtime answers
+        for itself (`claim_relay_lock`): Postgres and MySQL a session lock on a dedicated connection
+        (_SessionLockRelayClaim), Oracle a row lock FOR UPDATE NOWAIT on one, SQLite a lock on a file beside
+        the database, which another process cannot take while this one holds it. Postgres and MySQL used to
+        take theirs on whatever lease the drain held and never release it, so the first process to drain kept
+        it for its life. A runtime with no claim (MongoDB, which refuses tagged data at start) drains freely.
 
         A PROCESS THAT DOES NOT GET IT LOSES NOTHING. The drain is an optimisation over `mio
         audit relay`; anything not drained now stays owed, and the next write or the next run
         delivers it.
         """
-        kind = type(db).__name__
-        if kind == 'PostgresRuntime':
-            sql, read = 'SELECT pg_try_advisory_lock(3720401) AS got', 'got'
-        elif kind == 'MySQLRuntime':
-            sql, read = "SELECT GET_LOCK('mohio_audit_relay', 0) AS got", 'got'
-        elif callable(getattr(db, 'claim_relay_lock', None)):
-            # A PER-DRAIN CLAIM THE RUNTIME OFFERS, asked as a capability. Oracle is multi-writer
-            # with no session-lifetime advisory lock to borrow (holding one across the process life
-            # is unsafe on a bank's idle-session limits), so it takes a row lock FOR UPDATE NOWAIT
-            # per drain; SQLite holds one claim per file in this process. Each is released at the
-            # end of the drain (see _release_relay).
-            return db.claim_relay_lock()
-        else:
-            return True             # no claim to take: MongoDB refuses tagged data at start
-        cur = db.raw_cursor()
-        try:
-            cur.execute(sql)
-            row = cur.fetchone()
-        finally:
-            cur.close()
-        if row is None:
-            return False
-        value = row[read] if hasattr(row, 'keys') else row[0]
-        return bool(value)
+        claim = getattr(db, 'claim_relay_lock', None)
+        return claim() if callable(claim) else True
 
     def _release_relay(self, db):
-        """Release a per-drain relay claim at the end of the drain.
-
-        Oracle and SQLite take a claim per drain (see claim_relay_lock) and so must hand it back
-        here. Postgres and MySQL hold a session lock for the connection's life and let it go when
-        the connection closes, so this is a no-op for them -- the method asks the sink whether it
-        HAS a per-drain lock to release rather than branching on its type.
-        """
+        """Release the per-drain relay claim at the end of the drain, on every engine that took one."""
         rel = getattr(db, 'release_relay_lock', None)
         if callable(rel):
             rel()
@@ -28930,8 +31517,7 @@ class MohioInterpreter:
             # An owed envelope is one the ack collection does not yet name. Same set the SQL LEFT
             # JOIN finds, read from the two collections.
             try:
-                _acked = {a.get('envelope_id') for a in
-                          db._mongo_db[self.AUDIT_ENVELOPE_ACK_TABLE].find({}, {'envelope_id': 1})}
+                _acked = self._mongo_delivered_ids(db)
                 _envs = list(db._mongo_db[self.AUDIT_ENVELOPE_TABLE].find(
                     {}, {'envelope_id': 1, 'ts': 1, 'log_name': 1, 'app_id': 1}))
             except Exception:
@@ -28950,11 +31536,11 @@ class MohioInterpreter:
             _out.sort(key=lambda t: t[1], reverse=True)
             return _out
         q = db.quote_ident
+        _join, _undelivered = self._undelivered_join(db)
         sql = ('SELECT e.{eid} AS envelope_id, e.{ts} AS ts, e.{ln} AS log_name, '
-               'e.{app} AS app_id FROM {env} e '
-               'LEFT JOIN {ack} a ON a.{eid} = e.{eid} WHERE a.{eid} IS NULL').format(
-            env=q(self.AUDIT_ENVELOPE_TABLE), ack=q(self.AUDIT_ENVELOPE_ACK_TABLE),
-            eid=q('envelope_id'), ts=q('ts'), ln=q('log_name'), app=q('app_id'))
+               'e.{app} AS app_id FROM {env} e').format(
+            env=q(self.AUDIT_ENVELOPE_TABLE), eid=q('envelope_id'), ts=q('ts'), ln=q('log_name'),
+            app=q('app_id')) + _join + ' WHERE ' + _undelivered
         try:
             cur = db.raw_cursor()
             cur.execute(sql)
@@ -29026,7 +31612,7 @@ class MohioInterpreter:
         only at a drain: the refusal text at or past the cap, a warning from 80% of it, else None.
         Either trigger refuses on its own. The count is this process's: every drain sets it to the
         backlog the database holds, and each owed write adds its records (_deliver_envelopes)."""
-        owed = self.__dict__.get('_owed_count', 0)
+        owed = self._owed_count      # the database's, shared by every page on it (_owed_state)
         if not owed:
             return None
         refuse_count = _audit_count('MOHIO_AUDIT_OWED_REFUSE_COUNT', self._OWED_REFUSE_COUNT,
@@ -29219,6 +31805,40 @@ class MohioInterpreter:
             print(f"  [audit] the audit sink refused drain {_bo['failures']} in a row; the next "
                   f"automatic drain waits {_wait:.0f}s.")
 
+    # THE OWED BACKLOG BELONGS TO THE DATABASE, NOT TO A PAGE (T1-SERVE-DIRECTORY-ONE-RELAY-PER-DATABASE,
+    # 2026-11-18). The refusal and the count were kept per interpreter, so in a served folder each page
+    # counted only its own drains: a page that had not drained wrote past the cap while another refused, and
+    # a page whose refusal was set kept it until a drain of its own, which a merged relay never runs. Kept
+    # per sink (_audit_outage_key), as an audit outage already is; one interpreter on a database is unchanged.
+    def _owed_state(self):
+        key = self._audit_outage_key()
+        with _AUDIT_OWED_STATE_GUARD:
+            return _AUDIT_OWED_STATE.setdefault(key, {'refusing': None, 'count': 0})
+
+    @property
+    def _audit_owed_refusing(self):
+        return self._owed_state()['refusing']
+
+    @_audit_owed_refusing.setter
+    def _audit_owed_refusing(self, value):
+        self._owed_state()['refusing'] = value
+
+    @property
+    def _owed_count(self):
+        return self._owed_state()['count']
+
+    @_owed_count.setter
+    def _owed_count(self, value):
+        self._owed_state()['count'] = value
+
+    def _owed_add(self, n):
+        """Add to the shared owed count in one step. `self._owed_count += n` read under the guard and
+        wrote under it again, so another page, or the relay thread resetting it, could land between and
+        be lost (tests/process_state_table.txt)."""
+        state = self._owed_state()
+        with _AUDIT_OWED_STATE_GUARD:
+            state['count'] = state.get('count', 0) + n
+
     def _audit_outage_key(self):
         """Which sink an outage belongs to: the database's own claim key when it has one (every
         runtime on one SQLite file shares it), else this interpreter."""
@@ -29388,6 +32008,54 @@ class MohioInterpreter:
         finally:
             cur.close()
 
+    def _envelopes_present(self, db, envelope_ids):
+        """The envelope ids of `envelope_ids` that `db` holds, read on its own connection, so inside an open
+        transaction its own uncommitted envelopes count. A set."""
+        ids = [str(e) for e in dict.fromkeys(envelope_ids) if e]
+        if not ids:
+            return set()
+        if type(db).__name__ == 'MongoRuntime':
+            docs = db._mongo_db[self.AUDIT_ENVELOPE_TABLE].find(
+                {'envelope_id': {'$in': ids}}, {'envelope_id': 1},
+                session=getattr(db, '_mongo_session', None))
+            return {str(d.get('envelope_id')) for d in docs}
+        q, ph = db.quote_ident, db.sql_placeholder
+        found = set()
+        cur = db.raw_cursor()
+        try:
+            for i in range(0, len(ids), 200):
+                part = ids[i:i + 200]
+                marks = ([f':{n + 1}' for n in range(len(part))] if getattr(db, 'sql_binds_numbered', False)
+                         else [ph] * len(part))
+                cur.execute(f'SELECT {q("envelope_id")} FROM {q(self.AUDIT_ENVELOPE_TABLE)} '
+                            f'WHERE {q("envelope_id")} IN ({", ".join(marks)})', part)
+                for r in cur.fetchall():
+                    found.add(str(list(r.values())[0] if isinstance(r, dict) else r[0]))
+        finally:
+            cur.close()
+        return found
+
+    def _undelivered_join(self, db):
+        """The joins and the condition that keep only envelopes no delivery record names: no receipt, and no
+        acknowledgement from before the old relation was frozen (RULED by Ron 2026-11-28, its rows kept as
+        history). A trail whose receipt relation could not be created is read by its acknowledgements alone."""
+        q = db.quote_ident
+        eid = q('envelope_id')
+        join = f' LEFT JOIN {q(self.AUDIT_ENVELOPE_ACK_TABLE)} a ON a.{eid} = e.{eid}'
+        cond = f'a.{eid} IS NULL'
+        if getattr(db, '_mohio_receipt_ready', False) is True:
+            join += f' LEFT JOIN {q(self.AUDIT_ENVELOPE_RECEIPT_TABLE)} r ON r.{eid} = e.{eid}'
+            cond += f' AND r.{eid} IS NULL'
+        return join, cond
+
+    def _mongo_delivered_ids(self, db):
+        """Every envelope a delivery record names on MongoDB: a receipt, or an acknowledgement from before the
+        old relation was frozen (_undelivered_join)."""
+        ids = set()
+        for t in (self.AUDIT_ENVELOPE_RECEIPT_TABLE, self.AUDIT_ENVELOPE_ACK_TABLE):
+            ids |= {a.get('envelope_id') for a in db._mongo_db[t].find({}, {'envelope_id': 1})}
+        return ids
+
     def _ack_envelopes(self, db, pairs):
         """Record that the authoritative store now holds the record an envelope was owed.
 
@@ -29398,25 +32066,48 @@ class MohioInterpreter:
         import datetime as _dt, uuid as _uuid
         if not pairs:
             return
+        # AN ACKNOWLEDGEMENT NEEDS ITS ENVELOPE (banking R71 chunk C, 2026-11-28). It is the receipt that an
+        # owed record was delivered, so it is written only for an envelope this database holds. One written for
+        # an envelope its transaction did not keep is a receipt for evidence that does not exist, which is the
+        # inconsistency `mio audit verify` refuses. Asked first, on the connection that will write it.
+        _have = self._envelopes_present(db, [eid for eid, _aid in pairs])
+        _absent = [eid for eid, _aid in pairs if eid not in _have]
+        if _absent:
+            print(f"  [audit] ALERT: {len(_absent)} audit record(s) reached the trail, and the envelope each was "
+                  f"written beside is not in {self.AUDIT_ENVELOPE_TABLE} (first: {_absent[0]}), so the data write "
+                  f"it describes was not kept by the database. No acknowledgement was written for them. The "
+                  f"trail holds a record of a write the database does not: compare that record with its table.",
+                  file=sys.stderr, flush=True)
+            pairs = [(eid, aid) for eid, aid in pairs if eid in _have]
+            if not pairs:
+                return
+        # ONE PER ENVELOPE (T1-AUDIT-ACK-ONCE-PER-ENVELOPE, RULED by Ron 2026-11-19): a second deliverer of
+        # the same record (a drain that read it as owed, or a live write that found it already in the
+        # trail) writes nothing. It used to add a second row, so the ledger counted more receipts than
+        # envelopes (measured: 48487 for 48001).
         cols = list(self._AUDIT_ENVELOPE_ACK_COLUMNS)
-        if type(db).__name__ == 'MongoRuntime':
-            _now = _now_utc_naive().isoformat() + 'Z'
-            docs = [{'ack_id': _uuid.uuid4().hex, 'envelope_id': eid, 'audit_id': aid,
-                     'delivered_ts': _now} for eid, aid in pairs]
-            db._mongo_db[self.AUDIT_ENVELOPE_ACK_TABLE].insert_many(docs)
-            return
-        sql = 'INSERT INTO {} ({}) VALUES ({})'.format(
-            db.quote_ident(self.AUDIT_ENVELOPE_ACK_TABLE),
-            ', '.join(db.quote_ident(c) for c in cols),
-            ', '.join(db.sql_placeholder for _ in cols))
         now = _now_utc_naive().isoformat() + 'Z'
-        cur = db.raw_cursor()
-        try:
-            for envelope_id, audit_id in pairs:
-                cur.execute(sql, [_uuid.uuid4().hex, envelope_id, audit_id, now])
-        finally:
-            cur.close()
-        if not getattr(db, '_in_transaction', False):
+        # THE RECEIPT IS THE DELIVERY RECORD (0z1 option b, the old relation frozen 2026-11-28). Its unique rule holds
+        # on every trail, so of two deliverers of one envelope only one receipt is kept.
+        if not getattr(db, '_mohio_receipt_ready', False):
+            self._ensure_receipts(db)      # a drain can reach here on tables an earlier run built
+        rcols = list(self._AUDIT_ENVELOPE_RECEIPT_COLUMNS)
+        _receipts = getattr(db, '_mohio_receipt_ready', False) is True
+        rows = []
+        for envelope_id, audit_id in pairs:
+            # THE ACKNOWLEDGEMENT RELATION IS FROZEN (RULED by Ron 2026-11-28): the receipt is the one record of a
+            # delivery, and nothing new is written beside it. Its unique rule makes a second deliverer of the same
+            # envelope wait for the first one's commit and then write nothing. The old relation keeps its rows as
+            # history, and every reader counts an envelope delivered when it has a receipt or an old
+            # acknowledgement (_delivered_join). Only a trail whose receipt relation could not be created (the
+            # app's role may not create one) still writes an acknowledgement, checked first, as before receipts.
+            if _receipts:
+                db.insert_once(self.AUDIT_ENVELOPE_RECEIPT_TABLE, rcols, [envelope_id, audit_id, now], 'envelope_id')
+            else:
+                rows.append([_uuid.uuid4().hex, envelope_id, audit_id, now])
+        if rows:
+            db.insert_unless_present(self.AUDIT_ENVELOPE_ACK_TABLE, cols, rows, 'envelope_id')
+        if not getattr(db, '_in_transaction', False) and callable(getattr(getattr(db, 'conn', None), 'commit', None)):
             db.conn.commit()
 
     def _refuse_audit_write(self, table, operation, line=None):
@@ -29454,11 +32145,53 @@ class MohioInterpreter:
                     f"write finished, so nothing was kept. This is a Mohio fault in the write path, "
                     f"not in the program: report the verb that wrote db.{table}.")
             return out
-        result = self._regulated_write_core(db, ctx, operation, table, _sealed_where_written, audit,
-                                            fields=fields, many=many)
+        # THE FIRST WRITE OF A TRANSACTION THAT MET ANOTHER REQUEST IS TRIED AGAIN (RULED by Ron 2026-11-28). Since
+        # 0v a one-write handler runs in the request transaction, so a first write that widens the table (a
+        # protected field's search column, a declared unique rule) does it inside that transaction, and two
+        # requests arriving together met there: MEASURED through two `mio serve` processes on one database, the
+        # loser answered 500 naming a column the winner was still adding (Postgres, Oracle) or waited out its
+        # deadline and then met a deadlock (MySQL). With no earlier write in the transaction nothing is lost by
+        # starting it again, so the write runs again once the other request has finished. A later write, or a
+        # race that persists, answers the plain busy refusal (_db_write_raise), never the database's words.
+        for _attempt in range(4):
+            try:
+                result = self._regulated_write_core(db, ctx, operation, table, _sealed_where_written, audit,
+                                                    fields=fields, many=many)
+                break
+            except Exception as _e:
+                if _attempt == 3 or not self._first_write_may_retry(db, _e):
+                    raise
+                self._restart_for_first_write(db, _attempt)
+        if getattr(db, '_in_transaction', False):
+            self._txn_wrote = True
+        else:
+            # Saved when it ran, outside any transaction: a refusal later in this request says so rather than
+            # "nothing it wrote was kept" (_saved_before_note).
+            self._writes_saved_outside_txn = getattr(self, '_writes_saved_outside_txn', 0) + 1
         self._uploads_have_rows(db)
         self._maybe_drain_owed(db, ctx)
         return result
+
+    def _first_write_may_retry(self, db, exc):
+        """A write race (`_is_write_race`) on a write that is the first of its transaction, or that ran in no
+        program transaction (its own scope rolled it back). Anything an earlier write in the transaction made
+        would be lost by starting it again, so then it is not tried again."""
+        if not _is_write_race(exc):
+            return False
+        return not getattr(db, '_in_transaction', False) or not getattr(self, '_txn_wrote', False)
+
+    def _restart_for_first_write(self, db, attempt):
+        """Start the program's transaction again before a first write is tried again: the failed statement
+        ended it on the database (Postgres aborts it), and nothing in it was written. The table is read again,
+        since another request has just changed it, after a short wait that grows and is jittered."""
+        import time as _t, random as _r
+        if getattr(db, '_in_transaction', False):
+            db.rollback_transaction()
+            db.begin_transaction()
+        _forget = getattr(db, '_forget_schema', None)
+        if callable(_forget):
+            _forget()
+        _t.sleep(min(1.0, 0.1 * (attempt + 1)) * (0.5 + _r.random()))
 
     def _regulated_write_core(self, db, ctx, operation, table, write, audit,
                               fields=None, many=False):
@@ -29655,10 +32388,24 @@ class MohioInterpreter:
         """
         import sys as _sys
         delivered = []
+        held = 0
         try:
             for entry, env in zip(entries, envelopes):
+                _before = len(getattr(self, '_pending_audit', None) or [])
                 enriched = self._audit_event('data_audit_log', entry, ctx)
                 self._audit_logs.setdefault('data_audit_log', []).append(enriched)
+                # HELD, NOT OWED. Inside an open transaction (a `transaction` block, or the request transaction
+                # every writing handler runs in) `_audit_event` holds the record until the outcome is known and
+                # returns it unwritten. It is acknowledged when it lands, at the flush (_ack_held_envelopes).
+                # Counted as owed here, and never acknowledged, every record written in a transaction stayed
+                # owed in the ledger with nothing said, and enough of them made later protected writes refuse.
+                _pending = getattr(self, '_pending_audit', None) or []
+                if len(_pending) > _before and _pending[-1][1] is entry:
+                    if not hasattr(self, '_pending_envelope_acks'):
+                        self._pending_envelope_acks = []
+                    self._pending_envelope_acks.append((entry, db, env['envelope_id']))
+                    held += 1
+                    continue
                 # ACK ONLY WHAT LANDED, not what was minted. `_audit_event` stamps an audit_id
                 # BEFORE it offers the record to the sinks, and when every sink refuses it (a
                 # transient store outage -- on MariaDB a chain-write deadlock, but the same on any
@@ -29681,7 +32428,7 @@ class MohioInterpreter:
                 f"compliance-affecting event.", ctx)
         # The live owed count the cap is judged against (_owed_count_refusal); every drain resets it
         # to the backlog the database holds.
-        self._owed_count = getattr(self, '_owed_count', 0) + (len(envelopes) - len(delivered))
+        self._owed_add(len(envelopes) - len(delivered) - held)
         if delivered:
             try:
                 self._ack_envelopes(db, delivered)
@@ -29815,18 +32562,16 @@ class MohioInterpreter:
             # WP-A6: the owed set is every envelope document the ack collection does not name,
             # oldest first. Read it from the two collections, the document-store shape of the SQL
             # LEFT JOIN below.
-            _acked = {a.get('envelope_id') for a in
-                      db._mongo_db[self.AUDIT_ENVELOPE_ACK_TABLE].find({}, {'envelope_id': 1})}
+            _acked = self._mongo_delivered_ids(db)
             pending = [dict(e) for e in db._mongo_db[self.AUDIT_ENVELOPE_TABLE]
                        .find({}).sort('ts', 1) if e.get('envelope_id') not in _acked]
             if limit:
                 pending = pending[:int(limit)]
         else:
             q = db.quote_ident
-            sql = ('SELECT e.* FROM {env} e LEFT JOIN {ack} a '
-                   'ON a.{eid} = e.{eid} WHERE a.{eid} IS NULL ORDER BY e.{ts}').format(
-                env=q(self.AUDIT_ENVELOPE_TABLE), ack=q(self.AUDIT_ENVELOPE_ACK_TABLE),
-                eid=q('envelope_id'), ts=q('ts'))
+            _join, _undelivered = self._undelivered_join(db)
+            sql = ('SELECT e.* FROM {env} e'.format(env=q(self.AUDIT_ENVELOPE_TABLE)) + _join + ' WHERE '
+                   + _undelivered + ' ORDER BY e.{ts}'.format(ts=q('ts')))
             if limit:
                 sql += ' LIMIT %d' % int(limit)
             cur = db.raw_cursor()
@@ -30312,7 +33057,7 @@ class MohioInterpreter:
                     f"fields.")
 
         declared = []
-        for f in (getattr(shape, 'fields', None) or []):
+        for f in _shape_all_fields(shape):
             p = self._shape_field_props(f)
             if p.get('name'):
                 declared.append(p['name'])
@@ -31075,6 +33820,11 @@ class MohioInterpreter:
         if isinstance(exc, (_UniqueBuildRefused, _AuditSettingInvalid, _IdentifierRefused, _TableNotFound,
                             _ColumnTypeRefused)):
             return exc      # the refusal names the field and the duplicate count, the setting, or the table
+        if isinstance(exc, _Raise) and getattr(exc, 'error_name', None) not in (None, '', 'db_error'):
+            # A REFUSAL MOHIO ALREADY NAMED keeps its name, its status and its hint (found 2026-11-18): the
+            # owed-backlog refusal reached the client as a 500 `db_error` saying "Check the table and field
+            # names", for an audit sink that was down. Asked of what the failure is, not of its class.
+            return exc
         if isinstance(exc, _TableNewerThanRead):
             return _Raise(error_name='table_created_this_request', message=str(exc), line=line,
                           hint="Send the request again: the table exists now, so it succeeds.")
@@ -31106,7 +33856,37 @@ class MohioInterpreter:
                      "Oracle) if it genuinely needs to hold more than 4000 characters.")
         if _is_db_statement_timeout(exc):
             return self._statement_timeout_refusal(exc, line)
-        return _Raise(error_name='db_error', message=str(exc), line=line)
+        if _is_write_race(exc):
+            # TWO REQUESTS MET ON THE SAME ROWS OR THE SAME TABLE, AND THE DATABASE STOPPED ONE (RULED by Ron
+            # 2026-11-28): a deadlock, a lock wait it gave up on, or a column another request was adding at that
+            # moment. The caller is told in plain words to send it again; the database's own words, which name the
+            # engine's internals, go to the log under the reference, never into the answer.
+            # WHAT WAS KEPT IS SAID FROM THE OUTCOME (found 2026-11-28): "nothing it wrote was kept" was written
+            # whatever had happened, and a handler that saved a row and then raced inside its own `transaction`
+            # kept that row while the answer said nothing was kept and to send it again, which would save it twice.
+            _saved = self._saved_before_note()
+            _busy = "The database was busy with another request on the same data at the same moment, so this request "
+            return _Raise(error_name='db_busy', line=line,
+                          message=(_busy + "was not completed and nothing it wrote was kept. Send it again."
+                                   if not _saved else _busy + "was not completed. " + _saved),
+                          hint=f"The database said: {str(exc).strip().splitlines()[0][:300]}")
+        return _Raise(error_name='db_error', message=str(exc), line=line,
+                      hint=self._lock_contention_hint(exc) or "")
+
+    def _saved_before_note(self):
+        """'' when this request has saved nothing outside a transaction; otherwise what a refusal must say was
+        kept: the writes that ran on their own before it were saved, so sending it again would make them twice.
+        Counted from writes that returned (_regulated_write, a committed `sql` block), never from attempts."""
+        n = getattr(self, '_writes_saved_outside_txn', 0) or 0
+        if not n:
+            return ''
+        _in_txn = getattr(self, '_txn_depth', 0) > 0
+        _what = "Its writes inside the transaction were not kept" if _in_txn else "This write was not kept"
+        _before = "the transaction" if _in_txn else "this one"
+        _many = "write it made" if n == 1 else f"{n} writes it made"
+        _were, _ran = ("was", "it") if n == 1 else ("were", "they")
+        return (f"{_what}, but the {_many} before {_before} {_were} saved when {_ran} ran, so check what was saved "
+                f"before sending it again.")
 
     def _statement_timeout_refusal(self, reason, line=None):
         """A statement the database cancelled at its limit, on a read or a write. The message says what was
@@ -31114,6 +33894,8 @@ class MohioInterpreter:
         _kept = ("Its writes are rolled back with the request's transaction."
                  if getattr(self, '_txn_depth', 0) > 0 else
                  "A write that finished before this one was saved when it ran; this one was not.")
+        if getattr(self, '_txn_depth', 0) > 0 and self._saved_before_note():
+            _kept = self._saved_before_note()     # writes made before the transaction were saved (from the outcome)
         _head = "The database cancelled a statement for running too long."
         # A receipt from the outcome: a server that never answered may have done the write anyway, so saying
         # "this one was not" would be written from the attempt (T2-MONGO-STATEMENT-LIMIT).
@@ -31245,7 +34027,11 @@ class MohioInterpreter:
                 # T1-RUN3 Part B3 (2026-08-19): was on.success-only -- when/otherwise never
                 # dispatched on the "duplicate found, skipped" branch specifically (the
                 # insert-path below this one already used _handle_success correctly).
-                self._handle_success(node.handlers, ctx)
+                # THE ROW WAS ALREADY THERE, SO THIS SAVE CHANGED NOTHING (T1-SAVE-UNLESS-OUTCOME):
+                # `when nothing changed` answers it, so a strict create can answer 409 rather than
+                # a second 201 and skip its creation events. With no such arm the found row is the
+                # idempotent success it always was.
+                self._handle_success(node.handlers, ctx, changed=0)
                 return dup
             # No existing row: insert ATOMICALLY (INSERT ... WHERE NOT EXISTS) rather than a
             # bare insert, so a concurrent writer between the check above and the write here
@@ -31317,10 +34103,25 @@ class MohioInterpreter:
             if self.verbose:
                 print(f"  [save] to {table} id={row_id} (unless-exists)" if row_id else
                       f"  [save] skipped duplicate on {conditions!r} (created concurrently)")
-            self._handle_success(node.handlers, ctx)
+            # The database's guarded insert decides it, never the look above: a key a concurrent
+            # writer created between the look and the write answers no row (the UNIQUE index, or
+            # the engine's single guarded statement, is the arbiter), so the race-loser hears
+            # `when nothing changed` exactly as a request that found the row did.
+            self._handle_success(node.handlers, ctx, changed=1 if row_id else 0)
             return result
 
         fields = self._guard_write(table, fields, node, 'save', db=db, check_types=False)
+        _batch = self._loop_buffers().get(id(node)) if self.__dict__.get('_planguard_tl') else None
+        if _batch is not None and _batch['table'] == table and _batch['db'] is db:
+            # A ROW OF A SELECTED BATCH (PlanGuard): prepared and checked exactly as below, and written
+            # with the rest of the loop's rows when the loop ends. The planner proved nothing reads it
+            # back, names it or answers for it per row before then.
+            try:
+                self._refuse_column_type_mismatch(table, fields, node, 'save', db)
+            except Exception as e:
+                raise self._db_write_raise(e, node)
+            _batch['rows'].append(fields)
+            return MohioValue(self._decrypt_row(dict(fields), table), 'shape')
         try:
             self._refuse_column_type_mismatch(table, fields, node, 'save', db)
             row_id = self._regulated_write(
@@ -31522,6 +34323,64 @@ class MohioInterpreter:
         self._handle_success(node.handlers, ctx)
         return result
 
+    def _save_all_one_commit(self, db, run):
+        """Run a `save all` as ONE commit, all of its rows or none (ATOM-2, RULED by Ron 2026-11-30).
+
+        `save all` is one atomic write by contract, whatever the engine and whether or not the data is
+        regulated. Only a regulated batch on an envelope engine, or a batch inside a transaction, was one
+        commit before: anywhere else a backend with no one-statement insert wrote the rows one at a time,
+        each committing on its own, so a failure at row three of five kept rows one and two and said only
+        that the save failed (MEASURED 2026-11-30 under `mio run`: a batch of four whose third row repeated a
+        unique value kept two rows on SQLite; MySQL, Oracle and MongoDB declare no `save_many` and take the
+        same loop). Here the verb opens the program's own transaction around itself when
+        none is open, so the per-row loop, a protected value's re-seal, and a regulated write's envelope
+        all join it and commit or roll back together.
+
+        INSIDE A TRANSACTION ALREADY (a `transaction` block, the request transaction a served handler runs
+        in, or a regulated write's envelope), the batch joins it and that transaction decides. A runtime
+        with no program transaction answers inside the write instead (_save_all_scope)."""
+        if (not getattr(db, 'supports_transactions', True) or self._txn_depth > 0
+                or getattr(db, '_in_transaction', False)):
+            return run()
+        self._txn_begin(db)
+        try:
+            out = run()
+            self._txn_commit(db)
+        except BaseException:
+            if self._txn_depth > 0 or getattr(db, '_in_transaction', False):
+                self._txn_rollback(db)
+            raise
+        # Saved when it ran, outside any transaction of the program's: a refusal later in this request says
+        # so rather than "nothing it wrote was kept" (_saved_before_note).
+        self._writes_saved_outside_txn = getattr(self, '_writes_saved_outside_txn', 0) + 1
+        return out
+
+    def _save_all_scope(self, db, n_rows, node):
+        """The scope a `save all`'s rows are written in on a runtime with no program transaction (ATOM-2).
+
+        Asked of the runtime, never of which engine it is: `one_commit_scope` answers a scope in which
+        several writes on that connection commit as one (a MongoDB replica set's session transaction), or
+        None when the deployment cannot make one. A runtime that can run the program's transaction already
+        has the batch inside it (_save_all_one_commit), and a batch of one row is one write, atomic on its
+        own, so neither needs anything here."""
+        if getattr(db, 'supports_transactions', True) or n_rows < 2:
+            return _nullcontext()
+        _ask = getattr(db, 'one_commit_scope', None)
+        scope = _ask() if callable(_ask) else None
+        if scope is not None:
+            return scope
+        # DEFER-RUNTIME-ONLY: the deployment behind `connect` (standalone or replica set) is known only at run.
+        raise _Raise(
+            error_name='save_all_not_atomic',
+            message=(f"this `save all` writes {n_rows} rows, and a `save all` keeps all of them or none. "
+                     f"This {type(db).__name__.replace('Runtime', '')} deployment cannot commit several "
+                     f"writes as one (a standalone MongoDB server has no multi-document transaction), so a "
+                     f"failure part way would keep the rows before it. Nothing was saved."),
+            line=getattr(node, 'line', None),
+            hint=("Run MongoDB as a replica set (a single-node one is enough) and the batch commits as one. "
+                  "If each row really does stand on its own, save them one at a time: "
+                  "`repeat each row in rows` with a `save` inside."))
+
     def _exec_SaveAllBlock(self, node, ctx):
         # Persist every record in a collection. Was a silent _stub -- a persistence
         # verb that does not persist is a data-loss trap, so this now does the real
@@ -31632,20 +34491,21 @@ class MohioInterpreter:
                 # statement or the loop takes them one at a time, every row and every row's
                 # evidence commit together: a batch half-committed with evidence for the other
                 # half is the same defect this replaces, multiplied by the batch size.
-                _bulk = getattr(db, 'save_many', None)
-                _ids = _bulk(table, prepared) if callable(_bulk) else None
-                if _ids is None or len(_ids) != len(prepared):
-                    _ids = [db.save(table, _row) for _row in prepared]
-                # EACH ROW'S PROTECTED VALUES SEALED FOR ITS OWN KEY (T1-ENCRYPTION-AAD): the keys the
-                # insert assigned, in order, then one re-seal per row that holds any, in this write.
-                for _row, _rid in zip(prepared, _ids):
-                    self._reseal_written(db, table, _row, _rid)
-                return list(_ids)
+                with self._save_all_scope(db, len(prepared), node):
+                    _bulk = getattr(db, 'save_many', None)
+                    _ids = _bulk(table, prepared) if callable(_bulk) else None
+                    if _ids is None or len(_ids) != len(prepared):
+                        _ids = [db.save(table, _row) for _row in prepared]
+                    # EACH ROW'S PROTECTED VALUES SEALED FOR ITS OWN KEY (T1-ENCRYPTION-AAD): the keys the
+                    # insert assigned, in order, then one re-seal per row that holds any, in this write.
+                    for _row, _rid in zip(prepared, _ids):
+                        self._reseal_written(db, table, _row, _rid)
+                    return list(_ids)
             _batch_names = sorted({k for row in prepared for k in row.keys()}) or None
-            saved_ids = self._regulated_write(
+            saved_ids = self._save_all_one_commit(db, lambda: self._regulated_write(
                 db, ctx, 'save_all', table, _bulk_statements,
                 lambda _ids2: dict(rows=prepared, fields=_batch_names),
-                fields=_batch_names, many=True)
+                fields=_batch_names, many=True))
         except _Raise:
             raise
         except Exception as e:
@@ -31664,6 +34524,217 @@ class MohioInterpreter:
         # T1-RUN3 Part B3 (2026-08-19): was on.success-only, when/otherwise never dispatched.
         self._handle_success(node.handlers, ctx)
         return result
+
+    def _scale_pushed_bound(self, db, ctype, v):
+        """A numeric bound pushed into a query, placed the way the column stores it. On an engine that
+        stores a currency or declared-scale decimal (dec.N) as a SCALED INTEGER (SQLite, see
+        _encode_typed_value), `amt is more than 50` must compare against 5000, not 50; an engine whose
+        native column holds the real decimal must NOT scale it (that is the same bug the other way).
+        The capability flag tells the two apart; a bare decimal has no scale and is left alone. Shared
+        by a pushed `find` and an update's `only when` and `.decrease`, so all three agree."""
+        if v is None:
+            return v
+        _scaled_q = getattr(db, '_decimal_scaled_for', None)
+        _scale = (_decimal_scale_for_type(ctype)
+                  if (_scaled_q(ctype) if _scaled_q else
+                      getattr(db, '_decimal_storage_is_scaled_integer', False))
+                  else None)
+        return int(round(v * (10 ** _scale))) if _scale is not None else v
+
+    _GUARD_SPOKEN = {'above': 'is above', 'below': 'is below', 'not_above': 'is not above',
+                     'not_below': 'is not below', 'between': 'is between', '>': '>', '<': '<',
+                     '>=': '>=', '<=': '<='}
+    _GUARD_TEXT_WORDS = {'contains': 'contains', 'starts': 'starts with', 'starts_with': 'starts with',
+                         'ends': 'ends with', 'ends_with': 'ends with'}
+
+    _EMPTY_TEXT_TYPES = ('text', 'text.long', 'string')
+
+    def _column_is_text(self, db, table, field, declared):
+        """Does `field` of `table` hold text, for an `is empty` / `is not empty` test in an update
+        (T1-EMPTY-TEST-UNTYPED-NUMBER)? A text column is empty when it holds nothing or empty text; any
+        other column only when it holds nothing, because `col = ''` against a number is a cast, not a
+        test. MEASURED 2026-11-19: a column a loose save made from the value 0, asked `where qty is
+        empty` with no shape typing it, was taken as text; MySQL read `qty = ''` as true for the 0 and
+        the update overwrote it (changed 1, 0 became 999), Postgres refused the cast with a 500.
+
+        The shape's declared type answers first. With none, the column's real type, read from the
+        database's own catalog, answers: the text reading stays for a column that is text, and for a
+        column the catalog does not list (the database then refuses the statement itself, naming the
+        column). An engine with no fixed column types (MongoDB) tests a missing field, null or empty
+        text, which a stored number never equals, so the text reading is right there as it stands."""
+        t = declared.get(field)
+        if t:
+            return str(t).lower() in self._EMPTY_TEXT_TYPES
+        kinds = db.column_kinds(table) if getattr(db, 'has_column_types', False) else None
+        got = (kinds or {}).get(str(field).lower())
+        if got is None:
+            # SILENT-OK: no catalog entry to read (a typeless engine, or a column the table lacks, which
+            # the database itself refuses by name); the text reading tests nothing a number could equal.
+            return True
+        return got[0] == 'text'
+
+    def _compile_update_guards(self, db, table, node, ctx):
+        """An update's `only when` lines and `.decrease` lines, ready for the engine's own statement
+        (T1-CAS-INEQUALITY-GUARD). Answers (guard, empties, adjust): guard is (equality {field: value},
+        compared [(field, op, value, value2, kind)], not-empty [(field, text?)]); empties are the
+        `only when <field> is empty` tests, the same (field, text?) a `where <field> is empty` gives;
+        adjust is {field: amount to subtract}. A guard is only a guard if the database runs it in the
+        same statement as the write, so any guard it cannot run there REFUSES, naming the field: there
+        is no in-app fallback, which would test one moment and write the next."""
+        line = getattr(node, 'line', None)
+        _lp = f"Line {line}: " if line else ""
+        ctypes = (db._col_types(table) if hasattr(db, '_col_types') else {}) or {}
+        declared = (getattr(self, '_shaped_col_types', None) or {}).get(table) or {}
+        g_eq, g_cmp, g_not_empty, empties, adjust = {}, [], [], [], {}
+        gw = 'only when'   # the word the guard in hand was written with: `only when` or `where`
+
+        def is_text(f):
+            return self._column_is_text(db, table, f, declared)
+
+        def number(f, raw, words):
+            v = self._pushdown_number(raw)
+            if v is None:
+                shown = raw.to_python() if isinstance(raw, MohioValue) else raw
+                raise _Raise(error_name='update_guard_needs_number',
+                    message=(f"{_lp}`{f} {words}` compares a number, and {shown!r} is not one, so the "
+                             f"update did not run."),
+                    line=line, hint=f"Give it a number or a value that holds one: `{gw} {f} {words} amount`.")
+            return v
+
+        def numeric_kind(f, words):
+            t = ctypes.get(f) or declared.get(f)
+            kind = _guard_numeric_kind(t)
+            if kind:
+                return kind
+            if t:
+                dec = words in ('decrease', 'increase')
+                spelled = f"{f}.{words}" if dec else f"{gw} {f} {words}"
+                raise _Raise(error_name='update_guard_not_a_number',
+                    message=(f"{_lp}`{spelled}` works on a number, and `{f}` in db.{table} is declared "
+                             f"{t}, so the database cannot run it and the update did not run."),
+                    line=line, hint=(f"Write its new value instead: `{f} <value>`." if dec else
+                                     f"Compare `{f}` with `is` or `is not`: `{gw} {f} is <value>`."))
+            return 'decimal'
+
+        for g in (b for b in node.body if isinstance(b, UpdateGuard)):
+            c = g.clause
+            gw = g.word
+            f = str(c.field).split('.')[-1]
+            op = c.condition
+            if op == 'empty':
+                empties.append((f, is_text(f)))
+                continue
+            if op == 'not_empty':
+                g_not_empty.append((f, is_text(f)))
+                continue
+            sealed = self._field_sealed(db, table, f)
+            v = self._eval_filter_value(c.value, ctx)
+            # THE KIND CHECK SEES THE VALUE ITSELF, as a find's and a match's do, its currency kept.
+            # It was handed the unwrapped number, so every amount read as a plain number and
+            # `only when balance is not below amount` on a USD balance refused on every engine,
+            # whatever currency `amount` carried (found 2026-11-19). A text word compares
+            # characters, not kinds, as in a find; both bounds of a between are checked.
+            if op not in self._GUARD_TEXT_WORDS:
+                _kc = []
+                for vn in (c.value, getattr(c, 'value2', None) if op == 'between' else None):
+                    if vn is not None and type(vn).__name__ not in _NOT_A_COMPARED_VALUE:
+                        self._eval_filter_value(vn, ctx)        # an undefined bare name teaches first
+                        _kc.append((f, self._eval(vn, ctx)))
+                self._refuse_filter_kind_clash(table, _kc, line)
+            if op in ('is', '=='):
+                if sealed:
+                    bf, bv = self._bidx_pair(db, table, f, v, node)
+                    g_eq[bf] = bv
+                else:
+                    g_eq[f] = v.to_python() if isinstance(v, MohioValue) else v
+                continue
+            if sealed:
+                raise _Raise(error_name='update_guard_sealed_field',
+                    message=(f"{_lp}`{f}` in db.{table} is stored encrypted, so the database cannot "
+                             f"compare it inside the update and the update did not run."),
+                    line=line, hint=f"Guard an encrypted field with `is` (equality), for example "
+                                    f"`{gw} {f} is expected`, or guard a field that is not encrypted.")
+            if op in self._GUARD_TEXT_WORDS:
+                # contains / starts with / ends with: the same LIKE (or $regex) a pushed `where` builds,
+                # ignoring case, with % and _ the characters they are (T1-UPDATE-GUARD-MORE-FORMS).
+                words = self._GUARD_TEXT_WORDS[op]
+                if not is_text(f):
+                    # A table no shape declares has no declared type to name: say what the column holds.
+                    # (It read declared[f] and died on a KeyError, printed as the bare name, found 2026-11-23.)
+                    held = (f"declared {declared[f]}" if f in declared else "not stored as text")
+                    raise _Raise(error_name='update_guard_not_text',
+                        message=(f"{_lp}`{gw} {f} {words}` compares text, and `{f}` in db.{table} is "
+                                 f"{held}, so the database cannot run it and the update did not run."),
+                        line=line, hint=f"Compare `{f}` with `is` or `is not`: `{gw} {f} is <value>`.")
+                g_cmp.append((f, op, self._pushdown_text(v), None, 'text'))
+                continue
+            if op in ('is_not', '!='):
+                num = self._pushdown_number(v) if _guard_numeric_kind(ctypes.get(f) or declared.get(f)) \
+                    or not declared.get(f) else None
+                if num is not None:
+                    g_cmp.append((f, 'is_not', num, None, 'exact'))   # bound as stored by _filter_where_sql
+                else:
+                    g_cmp.append((f, 'is_not', self._pushdown_text(v), None, 'text'))
+                continue
+            # THE MOMENT WORDS ON A DECLARED DATETIME (0z4 slice 4): the same comparison a pushed find runs, the
+            # bound placed in the stored form with its whole-day grain, joined to the update's own statement.
+            _moment_field = _pushdown_moment_kind(ctypes.get(f) or declared.get(f))
+            if op in self._MOMENT_SPOKEN or (op == 'between' and _moment_field):
+                if not _moment_field:
+                    _held = f"declared {declared[f]}" if f in declared else "not declared as a datetime"
+                    raise _Raise(error_name='update_guard_not_a_moment',
+                        message=(f"{_lp}`{gw} {f} {self._MOMENT_SPOKEN[op]}` compares moments, and `{f}` in "
+                                 f"db.{table} is {_held}, so the database cannot run it and the update did not run."),
+                        line=line, hint=(f"Declare `{f} as datetime` where the table is described, or compare it "
+                                         f"with `is`: `{gw} {f} is <value>`."))
+                _v2 = self._eval_filter_value(c.value2, ctx) if op == 'between' else None
+                _mb = self._pushdown_moment_bounds(op, v, _v2)
+                if _mb is None:
+                    self._refuse_moment_bound(op, f, v if self._parse_dt_grain(v)[0] is None else _v2)
+                g_cmp.append((f, _mb[0], _mb[1], _mb[2], 'moment'))
+                continue
+            words = self._GUARD_SPOKEN[op]
+            kind = numeric_kind(f, words)
+            t = ctypes.get(f)
+            lo = self._scale_pushed_bound(db, t, number(f, v, words))
+            hi = None
+            if op == 'between':
+                hi = self._scale_pushed_bound(db, t, number(f, self._eval_filter_value(c.value2, ctx), words))
+            g_cmp.append((f, op, lo, hi, kind))
+
+        for d in (b for b in node.body if isinstance(b, UpdateDecrease)):
+            # `.decrease` and `.increase` (Q7, the mirror) are one mechanism: the amount is stored signed
+            # and every engine subtracts it, so an increase is a negative decrease, with the same rules.
+            f, verb = d.field, d.op
+            spelled = f"{f}.{verb}"
+            if self._field_sealed(db, table, f):
+                raise _Raise(error_name='update_decrease_sealed_field',
+                    message=(f"{_lp}`{f}` in db.{table} is stored encrypted, so the database cannot "
+                             f"{'add to' if verb == 'increase' else 'subtract from'} it and the update did not run."),
+                    line=line, hint=f"Change a field that is not encrypted, or write its new value: `{f} <value>`.")
+            dec_kind = numeric_kind(f, verb)
+            self._require_defined(d.value, ctx, f"`{spelled}`")
+            # An amount keeps its currency here as on any write (RULED by Ron, 2026-10-13).
+            self._refuse_currency_write(table, f, d.value, ctx, node)
+            raw = self._eval(d.value, ctx)
+            amount = self._pushdown_number(raw)
+            if amount is None:
+                shown = raw.to_python() if isinstance(raw, MohioValue) else raw
+                raise _Raise(error_name='update_decrease_needs_number',
+                    message=(f"{_lp}`{spelled}` {'adds' if verb == 'increase' else 'subtracts'} a number, and "
+                             f"{shown!r} is not one, so the update did not run."),
+                    line=line, hint=f"Give it a number or a value that holds one: `{spelled} amount`.")
+            if dec_kind == 'int' and Decimal(str(amount)) != Decimal(str(amount)).to_integral_value():
+                # An engine would round the result into the whole-number column, so a balance of 10
+                # decreased by 1.5 would store 8 or 9 with nothing said.
+                raise _Raise(error_name='update_decrease_needs_number',
+                    message=(f"{_lp}`{f}` in db.{table} holds whole numbers, and `{spelled}` was given "
+                             f"{amount}, so the result would be rounded and the update did not run."),
+                    line=line, hint=f"Change `{f}` by a whole number, or declare `{f}` as `dec` to hold fractions.")
+            t = ctypes.get(f) or declared.get(f)
+            amount = self._scale_pushed_bound(db, ctypes.get(f), _canon_compare_value(amount, t))
+            adjust[f] = -amount if d.op == 'increase' else amount
+        return (g_eq, g_cmp, g_not_empty), empties, adjust
 
     def _exec_UpdateBlock(self, node, ctx):
         # STOPGAP (2026-08-09): `update` over a held list silently did nothing when a db
@@ -31689,10 +34760,9 @@ class MohioInterpreter:
         # (field, text?) -- a text or undeclared column is empty when NULL or '', a typed one when NULL
         # -- and joins the update's own statement, so an expected-empty compare-and-set is one write.
         _declared = (getattr(self, '_shaped_col_types', None) or {}).get(table) or {}
-        # A column the table's shape does not type is asked as text (nothing, or empty text): that is
-        # the ruled reading for an undeclared column, not a fallback for a missing one.
-        empties = [(w.field, not _declared.get(w.field)
-                    or str(_declared[w.field]).lower() in ('text', 'text.long', 'string'))
+        # A column the table's shape does not type is asked by its real type in the database
+        # (_column_is_text): text is empty when nothing or empty text, a number only when nothing.
+        empties = [(w.field, self._column_is_text(db, table, w.field, _declared))
                    for w in node.body if isinstance(w, UpdateWhereEmpty)]
         updates = {}
         for b in node.body:
@@ -31722,13 +34792,17 @@ class MohioInterpreter:
         # success, because that operation did run and `remove` behaves the same way (it calls
         # _handle_success after a delete regardless of count). Success means "the operation
         # ran", not "rows changed", and update now matches remove on both halves of that.
+        guard, _guard_empties, adjust = self._compile_update_guards(db, table, node, ctx)
         if not matches and not empties:
+            # An `only when` guards the row a `match` picks; on its own it is not a row selector, and an
+            # update with only a guard would rewrite every row that passes it.
             raise _Raise(error_name='update_without_condition',
                 message="update needs a condition so it can't rewrite the whole table by accident.",
                 line=getattr(node, 'line', None),
                 hint="Add 'match <field> to <value>' (or 'where <field> is empty') naming the "
                      "row(s) to change.")
-        if not updates:
+        empties = empties + _guard_empties
+        if not updates and not adjust:
             raise _Raise(error_name='update_without_fields',
                 message="update names no field to change, so there is nothing to write.",
                 line=getattr(node, 'line', None),
@@ -31756,15 +34830,18 @@ class MohioInterpreter:
         # Creating it here is idempotent and keeps the index complete for every write verb.
         try: db.ensure_table(table, list(updates.keys()))
         except Exception: pass
+        _changed_fields = list(updates.keys()) + list(adjust)
         try:
             self._refuse_column_type_mismatch(table, updates, node, 'update', db)
             count = self._regulated_write(
                 db, ctx, 'update', table,
-                lambda: self._update_sealed_rows(db, table, updates, _bx_conditions, empties),
-                lambda _n: dict(match_fields=list(conditions.keys()) + [f for f, _t in empties],
-                                fields=list(updates.keys()), count=_n,
+                lambda: self._update_sealed_rows(db, table, updates, _bx_conditions, empties,
+                                                 guard=guard, adjust=adjust),
+                lambda _n: dict(match_fields=list(conditions.keys()) + [f for f, _t in empties]
+                                + _update_extra_fields(guard, None),
+                                fields=_changed_fields, count=_n,
                                 values=conditions),
-                fields=list(updates.keys()))
+                fields=_changed_fields)
         except Exception as e:
             if any(isinstance(h, OnFailure) for h in node.handlers):
                 # T0-4/FORK-8: see the identical comment on save's error path.
@@ -31781,7 +34858,9 @@ class MohioInterpreter:
         if self.verbose: print(f"  [update] {table} — {count} rows")
 
         self._bind_write_count(node, ctx, count)
-        self._handle_success(node.handlers, ctx)
+        # `when nothing changed` branches on the rows this statement really changed (RULED by Ron
+        # 2026-11-18): 0 is the guard or the match finding no row, the compare-and-set that lost.
+        self._handle_success(node.handlers, ctx, changed=0 if count is None else int(count))
         return None
 
     def _exec_RemoveBlock(self, node, ctx):
@@ -31908,8 +34987,9 @@ class MohioInterpreter:
             raise _Raise(error_name='db_error',
                 message=f"clearing table '{table}' failed: {e}",
                 line=getattr(node, 'line', None),
-                hint="Check the table name and that it exists. remove.all truncates "
-                     "every row, so the table must be present.")
+                hint=self._lock_contention_hint(e) or (
+                     "Check the table name and that it exists. remove.all truncates "
+                     "every row, so the table must be present."))
         # `remove.all ... as n`: the rows it cleared, bound the way `remove ... as n` binds its count.
         self._bind_write_count(node, ctx, count)
         if self.verbose:
@@ -31926,6 +35006,7 @@ class MohioInterpreter:
         if self._txn_depth == 0:
             db.begin_transaction()
             _note_served_txn(True)
+            self._txn_wrote = False        # no write has landed in this transaction yet (_first_write_may_retry)
         self._txn_depth += 1
 
     def _txn_commit(self, db):
@@ -31946,6 +35027,7 @@ class MohioInterpreter:
                 except _Raise:
                     self._txn_rollback(db)
                     raise
+            self._held_envelopes_kept_or_refuse(db)
             db.commit_transaction()
             _note_served_txn(False)
             self._upload_unrowed = []     # committed: every object written inside has its row
@@ -31956,6 +35038,40 @@ class MohioInterpreter:
             # 2026-10-06: the fraud demo's decisions committed with no audit records).
             self._flush_pending_audit('committed')
 
+    def _held_envelopes_kept_or_refuse(self, db):
+        """Before the outermost commit: is every audit envelope this transaction wrote still in it?
+
+        THE ENVELOPE IS THE TRANSACTION'S OWN EVIDENCE that its writes are there, written on the same
+        connection as each write. One that has gone means a statement inside the transaction ended it on the
+        database and the program carried on: the writes before that statement are gone, and committing now
+        would keep only the ones after it, answer success, and acknowledge records of writes the database
+        does not hold (banking R71 chunk C, 2026-11-28: an acknowledgement naming no envelope). So the rest is
+        rolled back too, the held records are written as rolled back, nothing is acknowledged, and the request
+        refuses. Asked of the evidence itself, so it holds whatever statement ended the transaction early."""
+        acks = getattr(self, '_pending_envelope_acks', None) or []
+        if not acks:
+            return
+        by_db = {}
+        for _entry, edb, eid in acks:
+            by_db.setdefault(id(edb), (edb, []))[1].append(eid)
+        missing = []
+        for edb, ids in by_db.values():
+            if not getattr(edb, '_in_transaction', False):
+                continue        # written on a connection that committed it on its own, outside this transaction
+            have = self._envelopes_present(edb, ids)
+            missing += [e for e in ids if e not in have]
+        if not missing:
+            return
+        self._txn_rollback(db)
+        raise MohioRuntimeError(
+            f"a statement inside this transaction ended it on the database before the transaction finished, so "
+            f"the {len(missing)} protected write(s) made before that statement were not kept, and the program went "
+            f"on as if they had been. Nothing in the transaction was kept: the rest was rolled back with them, and "
+            f"their audit records say rolled back. The request was refused rather than answered as a success.\n"
+            f"  To proceed: send the request again. If it happens again, the server log names the statement that "
+            f"failed just before this; report it, since a Mohio statement that ends your transaction is a fault "
+            f"in Mohio, not in the program.")
+
     def _txn_rollback(self, db):
         """Roll the WHOLE nest back: a failure anywhere inside a transaction aborts all of it, so the
         backend rolls back and the depth returns to 0 regardless of how deep the failure was. The
@@ -31965,6 +35081,14 @@ class MohioInterpreter:
         _note_served_txn(False)
         self._remove_unrowed_uploads("its transaction rolled back")
         self._flush_pending_audit('rolled_back')   # an undone attempt is still on the record
+
+    def _raise_caught_busy(self):
+        """A caught failure that was another request meeting this one answers as what it was, the plain busy
+        refusal (RULED by Ron 2026-11-28), not the generic failure: the transaction rolled back, and sending it
+        again is the fix. Any other caught failure keeps the transaction's own refusal."""
+        _wf = getattr(self, '_transaction_write_failure', None)
+        if _wf and getattr(_wf[0], 'error_name', None) == 'db_busy':
+            raise _wf[0]
 
     def _mark_txn_write_failed(self, exc, node):
         """A write inside an open transaction failed and its own `on.failure` caught it. The
@@ -32139,10 +35263,21 @@ class MohioInterpreter:
         if not key:
             why = (f"Under `sector: {decl.sector}` this route moves value or calls another service, so it "
                    if decl.sector else "This route ")
+            # A plain HTML form post cannot carry a header at all, so the page, not the caller, has to change.
+            # MioScript `send` adds a new `Idempotency-Key` to each submission (d6b3316f), so name it when
+            # the key is that header and the request is a form post.
+            ctype = str(headers.get('content-type') or '').lower()
+            form_note = ""
+            if (decl.header.lower() == 'idempotency-key'
+                    and ctype.startswith(('application/x-www-form-urlencoded', 'multipart/form-data'))):
+                form_note = (" This came from a plain HTML form, which cannot send a header. A page that moves "
+                             "value posts its form with MioScript `send`, which adds a new key to each "
+                             "submission: `listen for submit on #pay` / `send #pay to \"/pay\"` / "
+                             "`send: done` / `listen: done`.")
             return self._idempotency_refusal(400, (
                 f"This request needs an `{decl.header}` header. {why}does its work once per key "
                 f"and answers a repeated key with the answer it already gave: send a new key for each "
-                f"new request, and the same key to retry one."))
+                f"new request, and the same key to retry one.{form_note}"))
         if len(key) > 255:
             return self._idempotency_refusal(400, (
                 f"The `{decl.header}` header is longer than 255 characters. Send a shorter key, such as "
@@ -32247,20 +35382,23 @@ class MohioInterpreter:
     def _atomic_wrap_db(self, node, ctx=None):
         """The db to make a handler atomic over, or None to run the handler exactly as before.
 
-        A handler is wrapped only when it performs MORE THAN ONE db write and does not open its own
-        transaction/saga. A SINGLE write is already atomic -- it either commits or does not -- so
-        wrapping it would add nothing and would change its concurrency (it would hold a write lock
-        across the whole body, turning a duplicate-key race that resolves to one 201 + one 409 into a
-        held transaction). Per-statement autocommit is the defect only when there are TWO writes and a
-        refusal or failure lands between them, leaving the first committed and the second not -- the
-        partial row this wrap prevents. (An upload's orphaned object is handled separately, by
-        deferring the object write to after the body succeeds, so a single db write plus an upload
-        does not need a transaction here.)"""
+        EVERY WRITING HANDLER IS WRAPPED (RULED by Ron 2026-11-24, 0v, T1-SINGLE-WRITE-REFUSAL-KEEPS-WRITE),
+        unless it opens its own transaction or saga. It was only a handler with two or more writes, on the
+        reasoning that one write is atomic on its own. That holds for the write and not for the answer: a
+        handler that saved a row and then answered `give back [403]` kept the row while saying it refused,
+        measured through mio serve. Inside the request transaction the answer decides what is kept (HC-127):
+        a 4xx or 5xx rolls the write back, a 2xx or 3xx commits it. (An upload's object is deferred to after
+        the body succeeds, separately, so an upload alone does not need a transaction.)"""
         db = getattr(self, '_db', None)
         if db is None:
             return None
         count, own = self._handler_write_profile(node, ctx)
-        if count < 2 or own:
+        if count < 1 or own:
+            return None
+        if count == 1 and not getattr(db, 'supports_transactions', True):
+            # ONE WRITE ON A BACKEND WITH NO PROGRAM TRANSACTION (MongoDB, T1-MONGO-PROGRAM-TRANSACTION)
+            # runs as it did before 0v: the write is atomic, and a refusal after it keeps it. Refusing
+            # instead would stop every MongoDB handler that saves. Banked for Ron (DECISIONS, 0v).
             return None
         # A backend that cannot do real transactions (MongoDB without a replica set) must not be
         # wrapped -- a no-op begin/commit would leave the handler NON-atomic while looking atomic, the
@@ -32315,6 +35453,7 @@ class MohioInterpreter:
         try:
             result = self._exec_block(node.body, ctx)
             if self._transaction_write_failed:
+                self._raise_caught_busy()
                 raise MohioRuntimeError(
                     "a write inside this transaction failed. Its on.failure handler ran, but "
                     "on.failure cannot rescue a partial transaction -- the whole block still "
@@ -32355,6 +35494,7 @@ class MohioInterpreter:
                 # cheerful status over an empty table.
                 self._txn_rollback(db)
                 self._flush_pending_audit('rolled_back')
+                self._raise_caught_busy()
                 raise MohioRuntimeError(
                     "a write inside this transaction failed, so the `give back` in it cannot "
                     "report success -- the whole block rolled back, completed writes included. "
@@ -33187,9 +36327,14 @@ class MohioInterpreter:
 
         Raw SQL escape hatch with {{ }} template interpolation.
         Interpolates variables from ctx before execution.
+
+        Inside a transaction it counts as a write that landed: raw SQL may change rows, and a first write that
+        meets another request is tried again only when nothing before it would be lost (_first_write_may_retry).
         Returns list of dicts for SELECT, row count for INSERT/UPDATE/DELETE.
         """
         import re as _re
+        if getattr(self, '_txn_depth', 0) > 0:
+            self._txn_wrote = True
 
         # SECURITY: raw sql bypasses the compiler's compliance enforcement, so it is
         # not allowed in a certified sector (financial/healthcare) where baselines are
@@ -33346,10 +36491,34 @@ message=(f"Raw sql cannot run on this connection: "
             # before, so a plain raw write still persists immediately.
             if not getattr(db, '_in_transaction', False):
                 conn.commit()
+                if any(str(_s).strip().split(None, 1)[0].lower() in self._SQL_WRITE_WORDS
+                       for _s in statements if str(_s).strip()):
+                    # Saved now, before anything after it: a later busy answer says so (_saved_before_note).
+                    self._writes_saved_outside_txn = getattr(self, '_writes_saved_outside_txn', 0) + 1
         except Exception as e:
             # Fail loud: the developer's SQL is wrong -- never silently swallow it.
-            try: conn.rollback()
-            except Exception: pass
+            # INSIDE A PROGRAM TRANSACTION THE TRANSACTION DECIDES, NEVER THIS STATEMENT (found 2026-11-28, item 4's
+            # sql path). This rolled the CONNECTION back, which ended the whole program transaction, and a `try`
+            # around the block carried on: the writes before it were gone, the writes after it committed in a new
+            # transaction, and the request answered 200 "all written" (measured on MySQL through mio serve, and on
+            # SQLite with a plain SQL mistake). The failure is marked on the transaction instead, the way a write
+            # with its own on.failure is, so the block or the request transaction rolls back as a whole and
+            # refuses, whether or not anything caught this.
+            if getattr(db, '_in_transaction', False):
+                self._mark_txn_write_failed(e, node)
+            else:
+                try: conn.rollback()
+                except Exception: pass
+            if _is_write_race(e):
+                # Another request met this one on the same rows: the plain busy answer (RULED by Ron 2026-11-28),
+                # never "Check the SQL syntax", which told the operator their SQL was wrong.
+                raise self._db_write_raise(e, node) from e
+            # NOT THE DEVELOPER'S SQL when the database cancelled it at its limit: that is the statement
+            # deadline (MOHIO_DB_STATEMENT_TIMEOUT_MS, or the request's own under `mio serve`), and it answers
+            # 504 with the same words as every other verb. It said "Check the SQL syntax" and answered 500
+            # (measured 2026-11-17 through `mio serve`, a pg_sleep past MOHIO_REQUEST_TIMEOUT).
+            if _is_db_statement_timeout(e):
+                raise self._statement_timeout_refusal(e, getattr(node, 'line', None))
             raise _Raise(
                 error_name='sql.error',
                 message=f"Raw sql failed: {e}",
@@ -34529,7 +37698,7 @@ message=(f"Raw sql cannot run on this connection: "
         _db = ctx.get_connection('db') if ctx is not None else None
         _held = getattr(_db, '_in_transaction', False)
         _sinks = self._audit_requirement(ctx)[1] if ctx is not None else []
-        if _held and _sinks:
+        if _held and _sinks and self._write_required_record_now(enriched, log_name, ctx):
             return
         _why = ("no store is connected to hold it" if not _sinks
                 else "the audit store did not accept it")
@@ -34539,6 +37708,81 @@ message=(f"Raw sql cannot run on this connection: "
                      f"completes without its record, so its result is not used."),
             line=None,
             hint="Connect the database the record is written to: connect db from env.DATABASE_URL")
+
+    def _write_required_record_now(self, enriched, log_name, ctx):
+        """A REQUIRED RECORD IS WRITTEN AT ITS STEP, transaction or not (T1-REQUIRED-RECORD-IN-REQUEST-TRANSACTION,
+        RULED by Ron 2026-11-27: write the required record before the request commits).
+
+        Inside a transaction a record is held to the flush, after the answer, so a store that refused a
+        governed step's record could no longer stop the step: the decision answered, the line after it ran,
+        and the write committed with its record NOT RECORDED (measured 2026-11-26 on Postgres, MySQL and
+        Oracle). A governed step's record is taken out of the hold and written now, on the audit's own
+        connection, the side connection every record already commits on, where the request's rollback cannot
+        reach it. Accepted, the step completes; refused, the caller raises and the step takes its failure path
+        exactly as it does outside a transaction, so the request never commits a step that has no record.
+
+        Its outcome is `committed`: the record is the step's own, a decision that was made and is not undone by a
+        later rollback of the data written beside it. That data's own records stay held and say whether it stuck.
+
+        ON SQLITE THE SIDE CONNECTION CANNOT WRITE while the app's connection holds the write lock, and an
+        in-memory database has no side connection at all (`audit_record_lands_inside_open_write`). There the
+        record is written on the app's own connection, inside the transaction: refused, the step fails closed;
+        accepted, it commits with the request. If the request rolls back, the record went with it, so it is
+        written again once the transaction has ended (`_settle_required_inside`), and the trail keeps it.
+
+        True when the record is in the trail."""
+        pending = getattr(self, '_pending_audit', None) or []
+        at = next((i for i, (_ln, e, _c) in enumerate(pending) if e is enriched), None)
+        if at is None:
+            return False
+        del pending[at]
+        enriched['outcome'] = 'committed'
+        user_db = ctx.get_connection('db') if ctx is not None else None
+        _inside = getattr(user_db, 'audit_record_lands_inside_open_write', None)
+        sinks = None
+        if callable(_inside) and _inside():
+            twin = getattr(user_db, '_audit_twin', None)
+            sinks = [user_db if (s is twin or s is user_db) else s for s in self._audit_requirement(ctx)[1]]
+        unwritten = dict(enriched)
+        rec = self._audit_event_persist(log_name, enriched, ctx, sinks=sinks)
+        if not (isinstance(rec, dict) and rec.get('entry_hash')):
+            return False
+        if sinks is not None and any(s is user_db for s in sinks):
+            # Only a record that LANDED inside the transaction is written again if the transaction is undone.
+            self.__dict__.setdefault('_required_inside', []).append((log_name, unwritten, ctx, user_db))
+        enriched.update(rec)
+        return True
+
+    def _settle_required_inside(self, outcome):
+        """A required record written inside the app's transaction (see `_write_required_record_now`), once
+        that transaction has ended. Committed, it is in the trail. Otherwise it was undone with the data, so
+        it is written again, now that nothing holds the write lock; a record that did land (a commit that
+        itself failed after writing) is found by its id and not written twice. Either way the connection's
+        memory of the log (its chain head, and that the table and its index exist) is dropped, because a
+        rollback took what it remembers, and a commit moved the head past what the side connection holds."""
+        written = self.__dict__.pop('_required_inside', None)
+        if not written:
+            return
+        for log_name, unwritten, ctx, conn_db in written:
+            twin = getattr(conn_db, '_audit_twin', None)
+            for holder in {id(conn_db): conn_db, id(twin): twin}.values():
+                if holder is None:
+                    continue
+                (getattr(holder, '_mohio_chain_heads', None) or {}).pop(log_name, None)
+                if outcome != 'committed':
+                    for marker in ('_mohio_audit_ready', '_audit_ux_done'):
+                        _set = getattr(holder, marker, None)
+                        if isinstance(_set, set):
+                            _set.discard(log_name)
+            if outcome != 'committed':
+                rec = self._audit_event_persist(log_name, dict(unwritten), ctx)
+                _aid = rec.get('audit_id') if isinstance(rec, dict) else None
+                if not (isinstance(rec, dict) and rec.get('entry_hash')) and not (_aid and any(
+                        self._audit_record_exists(s, log_name, _aid) for s in self._audit_requirement(ctx)[1])):
+                    import sys as _sys
+                    print(f"  [audit] WARNING: the record for {log_name} written inside the transaction "
+                          f"was undone when it {outcome.replace('_', ' ')}, and could not be written again. "
+                          f"The step it describes is NOT in the trail.", file=_sys.stderr)
 
     def _write_ai_step_record(self, log_name, entry, what, ctx):
         """Write the record an `ai.audit to <log>` line asks for, outside ai.decide and ai.rank
@@ -34894,8 +38138,11 @@ message=(f"Raw sql cannot run on this connection: "
         and it is the auditor rather than the developer who finds out.
         """
         inputs = {}
-        weigh = next((b for b in node.body if isinstance(b, WeighClause)), None)
-        if weigh:
+        # EVERY `weigh` LINE IS READ (2026-11-22). The last-wins sweep counted `weigh` as additive, like
+        # `supported` and `require role`, and the run read the first line only, so the inputs on any later
+        # line never reached the model, the egress guard or the record. Every check-time reader already
+        # walked all of them.
+        for weigh in [b for b in node.body if isinstance(b, WeighClause)]:
             for _pos, dotted in enumerate(weigh.inputs, 1):
                 if isinstance(dotted, WeighLiteral):
                     # A LITERAL weighed as context: the model reads its value under a key no name
@@ -35024,9 +38271,8 @@ message=(f"Raw sql cannot run on this connection: "
         # ── payload hash: the weighed inputs of the Tier-3 decision ──
         payload = {}
         if block is not None:
-            weigh = next((b for b in getattr(block, 'body', [])
-                          if isinstance(b, WeighClause)), None)
-            if weigh:
+            for weigh in [b for b in getattr(block, 'body', [])
+                          if isinstance(b, WeighClause)]:   # every line, as the run reads them
                 for _pos, dotted in enumerate(weigh.inputs, 1):
                     if isinstance(dotted, WeighLiteral):
                         # A literal is part of what the decision weighed, so it is part of its
@@ -36072,12 +39318,19 @@ message=(f"Raw sql cannot run on this connection: "
                     'path': norm_req,
                 }, ctx)
                 self._audit_logs.setdefault('security_audit_log', []).append(_evt)
-                raise _Raise(
+                _hidden = _Raise(
                     error_name='not_found',
                     message="Not found.",
                     hint=(f"hidden: {norm_req} is not served." if is_hidden else
                           f"{norm_req} is not served -- a path segment starting with "
                           f"_ is always hidden."))
+                # A HIDDEN PATH ANSWERS EXACTLY WHAT AN UNROUTED ONE DOES (2026-11-18, the enumeration
+                # oracle): it answered its own 36-byte JSON 404 where an unrouted path answers an empty one
+                # (GET) or "No route matches" (POST), so a correct guess of a hidden route could be read
+                # off the length. run_with_session answers it as the unrouted request; the audit row above
+                # is the only record that it was a hidden path.
+                _hidden.hidden_unrouted = True
+                raise _hidden
 
             if kind == 'authorize':
                 _evt = self._audit_event('security_audit_log', {
@@ -36980,14 +40233,18 @@ message=(f"Raw sql cannot run on this connection: "
         elif kind == 'number':
             min_val = node.min_val if hasattr(node, 'min_val') and node.min_val is not None else 0
             max_val = node.max_val if hasattr(node, 'max_val') and node.max_val is not None else 100
-            try:
-                lo = float(str(min_val))
-                hi = float(str(max_val))
-                if lo == int(lo) and hi == int(hi):
-                    return _random.randint(int(lo), int(hi))
-                return _random.uniform(lo, hi)
-            except (ValueError, TypeError):
-                return _random.randint(0, 100)
+            # A reversed range used to raise here and be replaced by a number from 0 to 100, with nothing said
+            # (measured 2026-11-20: `between 10 and 1` gave 54). `mio check` refuses the literal form
+            # (between_bounds_reversed); this is the run-time twin, for a range no check could see.
+            lo = float(str(min_val))
+            hi = float(str(max_val))
+            if lo > hi:
+                raise MohioRuntimeError(
+                    f"random.number between {min_val} and {max_val} puts the higher bound first, so there is no "
+                    f"number to pick. Write the lower bound first: random.number between {max_val} and {min_val}.")
+            if lo == int(lo) and hi == int(hi):
+                return _random.randint(int(lo), int(hi))
+            return _random.uniform(lo, hi)
 
         elif kind == 'count':
             # random.N -- returns a random integer 1..N
@@ -37437,32 +40694,32 @@ message=(f"Raw sql cannot run on this connection: "
             f"{label}: there is no file at '{raw}'. Paths are read from the app folder "
             f"and the file area, so a file outside those is not reachable.")
 
-    _IMAGE_MAGIC = (
-        (b'\x89PNG\r\n\x1a\n', 'image/png'),
-        (b'\xff\xd8\xff', 'image/jpeg'),
-        (b'GIF87a', 'image/gif'),
-        (b'GIF89a', 'image/gif'),
-    )
-
     def _derive_image_content_type(self, content, name):
-        """The image content-type for `give ... as image`, from the filename first (mimetypes),
-        then by sniffing the leading bytes -- so `give bytes as image` with no name still serves
-        a recognizable PNG/JPEG/GIF/WEBP correctly. Returns None when it is NOT a raster image, so
-        the caller refuses loud rather than mislabelling a non-image as one. SVG is deliberately
-        excluded: an SVG can carry script, so serving one inline is XSS, and it belongs in
-        `as download` (which serves it as an attachment the browser saves, never runs)."""
+        """The image content-type for `give ... as image`, from the BYTES first and the filename only
+        when there are no bytes to read (MIO-IMG-001 Phase 1). The name came first, so a .png name on
+        any bytes was served as image/png; bytes that are not a raster image are never served as one,
+        whatever they are called. Returns None when it is NOT a raster image, so the caller refuses loud
+        rather than mislabelling a non-image as one. SVG is deliberately excluded: an SVG can carry
+        script, so serving one inline is XSS, and it belongs in `as download` (which serves it as an
+        attachment the browser saves, never runs)."""
         import mimetypes as _mt
+        if isinstance(content, (bytes, bytearray)):
+            raw = bytes(content)
+        elif isinstance(content, str):
+            raw = content.encode('utf-8')
+        else:
+            # A number, a record, a list: not a file's bytes, so never an image, whatever it is called
+            # (`give 5 as image "logo.png"` was served as image/png).
+            return None
+        detected = _detect_image_format(raw) if raw else None
+        if detected:
+            return _IMAGE_FORMAT_TYPES[detected]
+        if raw:
+            return None
         if name:
             guessed = _mt.guess_type(str(name))[0]
             if guessed and guessed.startswith('image/') and guessed != 'image/svg+xml':
                 return guessed
-        raw = bytes(content) if isinstance(content, (bytes, bytearray)) else None
-        if raw:
-            for sig, ct in self._IMAGE_MAGIC:
-                if raw.startswith(sig):
-                    return ct
-            if raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
-                return 'image/webp'
         return None
 
     def _exec_GiveStmt(self, node, ctx):
@@ -37535,10 +40792,9 @@ message=(f"Raw sql cannot run on this connection: "
             if content_type is None:
                 raise MohioRuntimeError(
                     "`give ... as image` displays an image inline, but this value is not a "
-                    "recognized image (png, jpeg, gif, webp). "
-                    + ("Give the filename so the type is known, for example "
-                       "`give bytes as image \"photo.png\"`." if not filename else
-                       "The name `%s` is not an image type." % filename)
+                    "recognized image (PNG, JPEG, GIF, WebP, BMP or TIFF). Its bytes decide that, "
+                    "not its name"
+                    + (", so `%s` does not make it one." % filename if filename else ".")
                     + " To hand a non-image file over for the browser to save, use `as download`. "
                       "(An SVG is served with `as download`, never inline: it can carry script.)")
             _op = 'display'
@@ -39316,10 +42572,26 @@ message=(f"Raw sql cannot run on this connection: "
                         best = z
             return best
 
-        def _enforce_zone(raw, size_bytes):
+        def _source_bytes(src):
+            """What a copy or a move would put in the destination area, for its format: the first
+            bytes of the source file, or the whole file unsealed when it is stored sealed (the
+            ciphertext has no format of its own). None for a folder, which has no bytes."""
+            if not src.is_file():
+                return None
+            with src.open('rb') as _fh:
+                _head = _fh.read(64)
+            if self._looks_sealed(_head):
+                return self._unseal_upload_body(src.read_bytes())
+            return _head
+
+        def _enforce_zone(raw, size_bytes, body):
             """Apply a matching zone's accept / max size. A path in no declared zone
             keeps the default file-area behaviour (the check-time scan warns about it),
-            so declaring zones tightens without breaking programs that declare none."""
+            so declaring zones tightens without breaking programs that declare none.
+
+            `body` is the content being written (or the source's, for a copy or a move): `accept`
+            is held to the format its bytes are, and to the name only where the bytes carry no
+            signature, as on an upload field."""
             z = _zone_for(raw)
             if z is None:
                 return
@@ -39336,7 +42608,22 @@ message=(f"Raw sql cannot run on this connection: "
                     f"never accepts. Listing {ext} in `accept` does not change this -- the "
                     f"same rule applies to uploads. To proceed: use a non-executable type.")
             acc = z.get('accept')
-            if acc and ext not in acc:
+            _why = _accept_by_content(ext, body, acc) if acc else None
+            _ln = getattr(node, 'line', None)
+            if _why and _why[0] == 'format_not_accepted':
+                raise MohioRuntimeError(
+                    f"Line {_ln if _ln is not None else '?'}: miofile: '{raw}' is a {_why[1].upper()} "
+                    f"file by its bytes, and the {area} area accepts {', '.join(acc)}. The type is "
+                    f"read from the content, not the name, and nothing was written. To proceed: use "
+                    f"an accepted type, or add {_CONTENT_FORMAT_EXTS[_why[1]][0]} to `accept` on the "
+                    f"area.", line=_ln)
+            if _why and _why[0] == 'bytes_not_named_format':
+                raise MohioRuntimeError(
+                    f"Line {_ln if _ln is not None else '?'}: miofile: '{raw}' is named as a "
+                    f"{_why[1].upper()} file and its bytes are not one, so the {area} area refuses it "
+                    f"and nothing was written. To proceed: write the real {_why[1].upper()} content, "
+                    f"or give the file a name that says what it is.", line=_ln)
+            if _why:
                 raise MohioRuntimeError(
                     f"miofile: '{raw}' is not an accepted file type for the {area} area, "
                     f"which accepts {', '.join(acc)}. To proceed: use an accepted type, or "
@@ -39413,10 +42700,30 @@ message=(f"Raw sql cannot run on this connection: "
             # unless it is masked first, as for a field with no tag (RULED by Ron 2026-10-08).
             self._egress('file', _cv, what='miofile.write', destination=f'the file {raw}', node=node,
                          ctx=ctx)
-            content = "" if _cv is None else str(_cv)
-            _enforce_zone(raw, len(content.encode("utf-8")))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            # BYTES ARE WRITTEN AS THEMSELVES (2026-11-26, found beside the encode fix). str() wrote a
+            # file read with miofile.read, or a decoded image, as its printed form `b'\x89PNG...'`, so
+            # a copy of a PNG was a text file of escapes that no viewer opens. Text is written as before.
+            if isinstance(_cv, (bytes, bytearray)):
+                content = bytes(_cv)
+                _enforce_zone(raw, len(content), content)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+            else:
+                # The same str() wrote a true as `True` and a list or a record as its printed form.
+                if isinstance(_cv, (list, tuple, set, dict)):
+                    _src = self._encode_src_name(node.content, "items")
+                    raise MohioRuntimeError(
+                        f"Line {getattr(node, 'line', '?')}: miofile.write writes text or file bytes, and "
+                        f"this value is {'a record' if isinstance(_cv, dict) else 'a list'}. Writing it "
+                        f"used to write its internal printed form. Turn it into text first, for example "
+                        f"`as.json`:" + chr(10) + f"    {_src}_json {_src} as.json" + chr(10)
+                        + f"    miofile.write \"{raw}\" {_src}_json", line=getattr(node, 'line', None))
+                if isinstance(_cv, bool):
+                    _cv = "true" if _cv else "false"
+                content = "" if _cv is None else str(_cv)
+                _enforce_zone(raw, len(content.encode("utf-8")), content.encode("utf-8"))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
             self._audit_egress('miofile', raw, ctx, op='write')
             # THE AREA THAT GOVERNS THIS PATH, not the one uploads go to. `_zone_for` is the
             # same lookup `_enforce_zone` just used to decide whether the write was allowed at
@@ -39472,7 +42779,7 @@ message=(f"Raw sql cannot run on this connection: "
                     f"`miofile.{op} \"{sraw}\" to \"{draw}\" allow overwrite` to replace it, or "
                     f"choose another name.", line=getattr(node, 'line', None))
             self._refuse_file_on_temporary_disk(op, draw, node)
-            _enforce_zone(draw, src.stat().st_size if src.is_file() else None)
+            _enforce_zone(draw, src.stat().st_size if src.is_file() else None, _source_bytes(src))
             # Read from the SOURCE while it is still there: a move leaves nothing behind to ask.
             try:
                 _head = src.open('rb').read(len(self._ENC_PREFIX)) if src.is_file() else b''
@@ -40171,7 +43478,12 @@ message=(f"Raw sql cannot run on this connection: "
         # BYTES ARE HASHED AS THEMSELVES. A file read with miofile.read is bytes, and making it text
         # first hashed its printed form (`b'...'`), so the SHA-256 of an uploaded image was the digest
         # of a string nobody stored and matched no other tool's checksum of the same file.
-        data = bytes(_vp) if isinstance(_vp, (bytes, bytearray)) else str(_vp).encode()
+        # THE VALUE ITSELF, BY ENCODE'S RULE (RULED GO 2026-11-27, grounded first): a true hashed as `True`, an
+        # empty value as the word `None`, a list or a record as its printed form. A true or a false is now
+        # `true` / `false` as Mohio writes it, and an empty value, a list or a record refuse, teaching the
+        # text to hash. No digest Mohio stores goes through here (the audit chain, the outbound fingerprint and
+        # the blind index are each their own function), so none changes.
+        data, _was_bytes = self._encode_input_bytes(value, 'hash', node)
         algo = getattr(node, 'algorithm', None)
         if not algo:
             # Unreachable from source: the transformer refuses a `hash` with no
@@ -40248,27 +43560,105 @@ message=(f"Raw sql cannot run on this connection: "
     # nothing is worse than no escaping primitive, because the program reads as though it is
     # protected. html is implemented here rather than refused: it is a documented format and
     # `html.escape` is its standard meaning, so there is no design choice being invented.
+    #
+    # BYTES ARE ENCODED AS THEMSELVES (found by the banking lane 2026-11-26). The value was made
+    # text with str() first, so a file read with miofile.read (bytes) was encoded as its printed
+    # form, `b'\x89PNG...'`, and the base64 of an image decoded to a string nobody stored. The same
+    # str() wrote a true as `True`, an empty value as `None` and a list as `['red', 'blue']`, each
+    # encoded without a word. Bytes now go in as they are, text and numbers as before, a true or
+    # false as Mohio writes it, and an empty value, a list or a record refuse.
+    @staticmethod
+    def _encode_src_name(value_node, fallback):
+        """The name a value was written as (`colors`, `r.photo`), for a fix example; else `fallback`."""
+        _parts = getattr(value_node, 'parts', None)
+        return '.'.join(str(p) for p in _parts) if _parts else fallback
+
+    def _encode_input_bytes(self, val, verb, node):
+        py = val.to_python() if isinstance(val, MohioValue) else val
+        if isinstance(py, (bytes, bytearray)):
+            return bytes(py), True
+        line = getattr(node, 'line', None)
+        where = ("Line %s: " % line) if line else ""
+        doing = {'encode': 'Encoding', 'decode': 'Decoding', 'hash': 'Hashing'}.get(verb, verb)
+        if py is None:
+            src = self._encode_src_name(getattr(node, 'value', None), "x")
+            raise MohioRuntimeError(
+                where + verb + ": this value is empty, so there is nothing to " + verb + ". " + doing + " it "
+                "used to give the word None. Give it a value first, or check it with `when " + src + " is empty`.",
+                line=line)
+        if isinstance(py, (list, tuple, set, dict)):
+            kind = "a record" if isinstance(py, dict) else "a list"
+            src = self._encode_src_name(getattr(node, 'value', None), "items")
+            # The same fix, written in this verb's own form (`hash X as NAME using sha256`, `encode X as base64 as NAME`).
+            named = getattr(node, 'alias', '') or src + "_encoded"
+            if verb == 'hash':
+                # A hash always names its algorithm (the transformer refuses one with no `using`).
+                taught = verb + " " + src + "_json as " + named + " using " + str(node.algorithm)
+            else:
+                taught = verb + " " + src + "_json as base64 as " + named
+            raise MohioRuntimeError(
+                where + verb + " works on text or file bytes, and this value is " + kind + ". " + doing + " "
+                "it used to " + verb + " its internal printed form. Turn it into text first, for example "
+                "`as.json`:" + chr(10) + "    " + src + "_json " + src + " as.json" + chr(10) + "    " + taught,
+                line=line)
+        if isinstance(py, bool):
+            return ("true" if py else "false").encode('utf-8'), False
+        return str(py).encode('utf-8'), False
+
+    # AN ENCODED PROTECTED VALUE IS STILL THAT VALUE (T1-ENCODE-CARRIES-PROTECTION, RULED by Ron
+    # 2026-11-27: keep the protection). The base64 of a [pci] card number IS the card number to anyone
+    # who decodes it, so the class, `[hide]`, the handling rule and the purposes go with the result,
+    # the rule a joined string already follows: `show` masks it, a write seals it, and the egress gate
+    # refuses it unless it is masked or the record it came from is `stripped`. Decoding gives the class
+    # back to what it decodes. `hash` is one-way and is left alone.
+    def _carry_protection(self, src, result):
+        """`result`, made from `src` by encode or decode, carrying `src`'s protection."""
+        py = src.to_python() if isinstance(src, MohioValue) else src
+        dc = getattr(src, 'data_class', None) or value_class_of(py)
+        handling = getattr(src, 'handling', None) or value_handling_of(py)
+        hidden = self._is_hidden(src)
+        purposes = getattr(src, '_purposes', None)
+        if not (dc or handling or hidden or purposes):
+            return result
+        if isinstance(result._value, str):
+            result = MohioValue(ClassifiedText(result._value, dc, handling, hidden), 'text')
+        result.data_class = dc
+        result.handling = handling
+        result.hidden = hidden
+        if purposes:
+            result._purposes = set(purposes)
+            if getattr(src, '_purpose_fields', None):
+                result._purpose_fields = set(src._purpose_fields)
+        return result
+
     def _exec_EncodeStmt(self, node, ctx):
         import base64, html as _html
         val = self._eval(node.value, ctx) if node.value else MohioValue('')
-        raw = str(val.to_python() if isinstance(val, MohioValue) else val)
         fmt = str(getattr(node, 'format', 'base64')).lower()
+        data, is_bytes = self._encode_input_bytes(val, 'encode', node)
         if fmt == 'base64':
-            result = base64.b64encode(raw.encode()).decode()
+            result = base64.b64encode(data).decode('ascii')
         elif fmt == 'url':
             import urllib.parse
-            result = urllib.parse.quote(raw)
+            result = urllib.parse.quote(data)
         elif fmt == 'hex':
-            result = raw.encode().hex()
+            result = data.hex()
         elif fmt == 'html':
-            result = _html.escape(raw, quote=True)
+            if is_bytes:
+                line = getattr(node, 'line', None)
+                raise MohioRuntimeError(
+                    (("Line %s: " % line) if line else "") + "encode as html escapes text, and this "
+                    "value is file bytes, which are not text. To put a file in a page, encode it as "
+                    "base64:" + chr(10) + "    encode " + self._encode_src_name(getattr(node, 'value', None), "photo")
+                    + " as base64 as " + (getattr(node, 'alias', '') or "encoded"), line=line)
+            result = _html.escape(data.decode('utf-8'), quote=True)
         else:
             # No silent no-op on an unrecognised format. The old `else` returned the value
             # unchanged, so a typo like `as base46` encoded nothing and said nothing.
             raise MohioRuntimeError(
                 "encode: '" + fmt + "' is not a format this knows." + chr(10) +
                 "    Use one of: base64, url, hex, html.")
-        mv = MohioValue(result)
+        mv = self._carry_protection(val, MohioValue(result))
         alias = getattr(node, 'alias', '')
         if alias:
             ctx.set(alias, mv)
@@ -40281,36 +43671,63 @@ message=(f"Raw sql cannot run on this connection: "
     # its own: `except Exception: result = raw` meant that ANY failure to decode returned the
     # INPUT unchanged. `decode "not-base64" from base64` handed back "not-base64", so a
     # program decoding a token carried on with the undecoded token and nothing said so.
+    #
+    # BYTES WHEN IT IS NOT TEXT (2026-11-26, beside the encode fix). Decoding base64 or hex made the
+    # result text with a UTF-8 decode, so an encoded image refused as "not valid base64" although it
+    # was, and a url decode put U+FFFD in place of every byte that was not UTF-8, without a word. The
+    # result is text when it is UTF-8, exactly as before, and the real bytes when it is not, the rule
+    # miofile.read keeps. base64 is read strictly: a character outside its alphabet used to be dropped
+    # and the rest decoded, so url-safe base64 (`-`, `_`) gave wrong bytes. Line breaks are allowed.
     def _exec_DecodeStmt(self, node, ctx):
-        import base64, html as _html
+        import html as _html
         val = self._eval(node.value, ctx) if node.value else MohioValue('')
-        raw = str(val.to_python() if isinstance(val, MohioValue) else val)
         fmt = str(getattr(node, 'format', 'base64')).lower()
         if fmt not in ('base64', 'url', 'hex', 'html'):
             raise MohioRuntimeError(
                 "decode: '" + fmt + "' is not a format this knows." + chr(10) +
                 "    Use one of: base64, url, hex, html.")
+        line = getattr(node, 'line', None)
+        where = ("Line %s: " % line) if line else ""
+        data, _was_bytes = self._encode_input_bytes(val, 'decode', node)
         try:
-            if fmt == 'base64':
-                result = base64.b64decode(raw.encode()).decode()
-            elif fmt == 'url':
-                import urllib.parse
-                result = urllib.parse.unquote(raw)
-            elif fmt == 'hex':
-                result = bytes.fromhex(raw).decode()
-            else:
-                result = _html.unescape(raw)
-        except Exception:
+            raw = data.decode('utf-8')
+        except UnicodeDecodeError:
             raise MohioRuntimeError(
-                "decode: this value is not valid " + fmt + ", so there is nothing to decode."
-                + chr(10) +
-                "    Returning it undecoded is what this used to do, which let a program carry "
-                "on with the raw value as though it had been decoded.")
-        mv = MohioValue(result)
+                where + "decode: this value is file bytes, not " + fmt + " text, so there is nothing to "
+                "decode. Decode the text a sender encoded, not the file itself.", line=line)
+        if fmt == 'html':
+            mv = MohioValue(_html.unescape(raw))
+        else:
+            mv = self._decode_to_text_or_bytes(fmt, raw, where, line)
+        mv = self._carry_protection(val, mv)
         alias = getattr(node, 'alias', '')
         if alias:
             ctx.set(alias, mv)
         return mv
+
+    def _decode_to_text_or_bytes(self, fmt, raw, where, line):
+        """base64, url or hex decoded: text when the result is UTF-8, else the bytes themselves."""
+        import base64, binascii, urllib.parse
+        urlsafe = fmt == 'base64' and any(c in raw for c in '-_')   # the url-safe alphabet's two letters
+        try:
+            if fmt == 'base64':
+                out = base64.b64decode(''.join(raw.split()).encode('ascii'), validate=True)
+            elif fmt == 'url':
+                out = urllib.parse.unquote_to_bytes(raw)
+            else:
+                out = bytes.fromhex(raw)
+        except (binascii.Error, ValueError, UnicodeEncodeError):
+            raise MohioRuntimeError(
+                where + "decode: this value is not valid " + fmt + ", so there is nothing to decode."
+                + chr(10) +
+                "    Returning it undecoded is what this used to do, which let a program carry "
+                "on with the raw value as though it had been decoded."
+                + ((chr(10) + "    It has a - or _, which is url-safe base64, a different alphabet "
+                    "this does not read.") if urlsafe else ""), line=line)
+        try:
+            return MohioValue(out.decode('utf-8'))
+        except UnicodeDecodeError:
+            return MohioValue(out, "bytes")
 
     # ── ParseStmt ───────────────────────────────────────────────────────
     # parse "2026-03-31" as date
@@ -40900,7 +44317,22 @@ message=(f"Raw sql cannot run on this connection: "
             # ...and it reads as `show` reads it, never the host language's form of a list or a record
             # (`{'ts': MohioValue(...)}`, RULED T1-LIST-DISPLAY-FORM, found still open here 2026-11-06).
             raw = self._display_str(val)
+        if cast in ('string', 'uc', 'lc', 'title', 'sentence') and isinstance(raw, bool):
+            # A true-or-false reads as Mohio writes it, `true` / `false`. `str()` gave the host
+            # language's `True`, so `flag as.text` was "True" (found 2026-12-01 with M072).
+            raw = 'true' if raw else 'false'
         if cast == 'string':   return MohioValue(str(raw), 'text')
+        if cast == 'boolean' and isinstance(raw, str):
+            # TEXT BECOMES TRUE OR FALSE ONLY WHEN IT SAYS SO, the same words a request field takes.
+            # `bool()` made every non-empty text true, so `"false" as.bool` was true, and so was
+            # `"maybe" as.bool` (found 2026-12-01 with M072).
+            _bw = self._BOOL_WORDS.get(raw.strip().lower())
+            if _bw is None:
+                raise MohioRuntimeError(
+                    f'{label} is the text "{raw}", which is not true or false, so as.bool has no '
+                    f'answer. Text converts when it is true, false, yes, no, on, off, 1 or 0; check '
+                    f'the value first, for example `check {label} / when {label} is "yes"`.')
+            return MohioValue(_bw, 'boolean')
         if cast == 'boolean':  return MohioValue(bool(raw), 'boolean')
         if cast == 'uc':       return MohioValue(str(raw).upper(), 'text')
         if cast == 'lc':       return MohioValue(str(raw).lower(), 'text')
@@ -41274,6 +44706,24 @@ message=(f"Raw sql cannot run on this connection: "
                                 f"not run on this request, so there is no result to read.",
                         hint=f"Read `{_dn}` only where `ai.decide {_dn}` has run: move the read inside the same "
                              f"branch, or invoke `ai.decide {_dn}` before the branch.")
+                _unv_bare = scoped_attr(ctx, '_get_unvalidated') if len(node.parts) == 1 else None
+                if _unv_bare is not None and node.parts[0] in _unv_bare['declared']:
+                    # A BARE GET READING A FIELD ITS SHAPE DECLARES, by its bare name (banking D sibling,
+                    # 2026-12-01): `Shape.field` and `request.field` answered a missing required field with
+                    # the POST's 422 and a missing optional one as empty, and the bare spelling answered 500
+                    # "variable 'name' is not declared". All three spellings now answer the same.
+                    if node.parts[0] in _unv_bare['missing']:
+                        raise _ViewFieldMissing(status=422, value={'errors': _unv_bare['errors']})
+                    return MohioValue(None, 'null')
+                if len(node.parts) == 1 and _BARE_DATE.fullmatch(str(node.parts[0])):
+                    # A DATE WRITTEN BARE, the ruled teaching (2026-10-11) on every path: `due 2026-11-20`
+                    # and `when due is 2026-11-20` taught declaring `2026-11-20` as a name here, where
+                    # `save` / `show` / `check` already taught quoting it (found 2026-11-17).
+                    raise _Raise(
+                        error_name='undeclared_variable',
+                        message=_unknown_name_message("This line", node.parts[0]),
+                        line=getattr(node, 'line', None),
+                        hint=f"Write \"{node.parts[0]}\".")
                 raise _Raise(
                     error_name='undeclared_variable',
                     message=f"variable '{node.parts[0]}' is not declared -- there is no value "
@@ -42065,39 +45515,57 @@ message=(f"Raw sql cannot run on this connection: "
                 f"it in a find with `timespan {name}`.")
         start = end = None
         for b in (getattr(ts, 'body', None) or []):
-            if type(b).__name__ == 'TimespanAnchor':
-                de = getattr(b, 'datetime_expr', None)
-                if type(de).__name__ == 'TimeExpr':
-                    # `until now` / `start now` (and `now - 2 days`): the moment is resolved when
-                    # the query runs. It was handed to the date parser as a node, read as no date,
-                    # and every timespan ending `until now` refused to filter as having no end
-                    # (T1-NOW-UNTIL-SINCE, measured 2026-10-06).
-                    v = self._eval_time(de, Context())
-                    raw = v.to_python() if isinstance(v, MohioValue) else v
-                    if b.anchor_type in ('end', 'until') and getattr(de, 'base', None) in (
-                            'now()', 'now') and not getattr(de, 'offset', None):
-                        # `until now` INCLUDES now. The window is half-open, and a run's `now` is
-                        # one moment, so a row saved earlier in the same run carries exactly the
-                        # end instant and was left out (measured 2026-10-06 under --memory).
-                        _end_dt = self._parse_datetime(raw)
-                        if _end_dt is not None:
-                            raw = (_end_dt + datetime.timedelta(microseconds=1)).isoformat()
-                else:
-                    raw = getattr(de, 'date', None) if (de is not None and hasattr(de, 'date')) else de
-                dt = self._parse_datetime(raw)
-                if b.anchor_type == 'start':
-                    start = dt
-                elif b.anchor_type in ('end', 'until'):
-                    end = dt
+            if type(b).__name__ != 'TimespanAnchor':
+                continue
+            de = getattr(b, 'datetime_expr', None)
+            dt, whole_day = self._timespan_anchor_moment(de)
+            if b.anchor_type in ('start', 'between'):
+                start = dt
+            elif b.anchor_type == 'through' and dt is not None:
+                # A `between`'s HIGH END IS INCLUDED (RULED 2026-11-20, uniform with `is between`): all of a
+                # day written as a date (or `today`), the exact moment of one written with a time (or `now`).
+                # The window stays half-open underneath, so its end moves one day or one microsecond on.
+                end = dt + (datetime.timedelta(days=1) if whole_day else datetime.timedelta(microseconds=1))
+            elif b.anchor_type in ('end', 'until'):
+                # `until now` includes every row saved earlier in the run with no extra microsecond: the
+                # clock never answers the same moment twice in one process (`_now_utc`), so a row's stamp
+                # is always strictly before the `now` read here (RULED 2026-11-24, T1-NOW-UNTIL-SINCE).
+                end = dt
         if start is None or end is None:
             raise MohioRuntimeError(
                 f"timespan '{name}' needs both a `start` and an `end` (or `until`) date to filter a "
                 f"query (it has start={start is not None}, end={end is not None}).")
         if end <= start:
             raise MohioRuntimeError(
-                f"timespan '{name}' has end ({end.date()}) on or before start ({start.date()}); the "
-                f"window would be empty. It is a half-open [start, end) range.")
+                f"timespan '{name}' ends before it starts: its end ({end.isoformat()}) is on or before its "
+                f"start ({start.isoformat()}), so the window would be empty. Write the earlier moment first; "
+                f"`end` and `until` leave their own moment out, and a `between` keeps both of its ends.")
         return start.isoformat(), end.isoformat()
+
+    def _timespan_anchor_moment(self, de):
+        """(moment, written as a whole day) for one timespan anchor, the moment naive UTC as the window holds
+        it. A date, or a date and time, is read in the APP ZONE (the one-app-zone ruling of 2026-10-15: text
+        with no offset reads the app zone), so a timespan's day is the journey zone's day, as `is.in today`
+        is. The time on `start 2026-01-01 at 09:00` is kept; it was dropped, and the window widened to whole
+        days (found 2026-11-20). A calendar word that names a day (`today`) is that day; `now` is its moment."""
+        if type(de).__name__ == 'DatetimeExpr':
+            text = de.date + ('T' + de.time if getattr(de, 'time', None) else '')
+            whole_day = not getattr(de, 'time', None)
+        elif type(de).__name__ == 'TimeExpr':
+            v = self._eval_time(de, Context())
+            raw = v.to_python() if isinstance(v, MohioValue) else v
+            moment, date_only = self._parse_dt_grain(raw)
+            if not date_only:
+                return moment, False
+            text, whole_day = moment.date().isoformat(), True
+        else:
+            return None, False
+        try:
+            wall = datetime.datetime.fromisoformat(text)
+        except ValueError:
+            return None, False
+        wall = wall.replace(tzinfo=self._resolve_app_tz())
+        return wall.astimezone(datetime.timezone.utc).replace(tzinfo=None), whole_day
 
     def _eval_time(self, node, ctx):
         now = _now_utc_naive()
@@ -42555,7 +46023,7 @@ message=(f"Raw sql cannot run on this connection: "
         if shape is None or not isinstance(data, dict):
             return []
         applied = []
-        for f in (getattr(shape, 'fields', None) or []):
+        for f in _shape_all_fields(shape):
             props = self._shape_field_props(f)
             name, dflt = props['name'], props.get('default')
             if dflt is None:
@@ -43059,7 +46527,7 @@ message=(f"Raw sql cannot run on this connection: "
         out = {}
         self._pending_uploads = {}   # a fresh handler starts with no buffered uploads
         self._upload_unrowed = []    # ...and no written object waiting for its row
-        for field in (getattr(shape, 'fields', None) or []):
+        for field in _shape_all_fields(shape):
             p = self._shape_field_props(field)
             if not p.get('is_upload'):
                 continue
@@ -43136,13 +46604,26 @@ message=(f"Raw sql cannot run on this connection: "
         return (t.upper() in self._CURRENCIES
                 or t.lower().split('.')[0] in ('number', 'num', 'decimal', 'dec', 'integer', 'int'))
 
+    @staticmethod
+    def _accept_refusal_text(disp, why, accept, area=None):
+        """The 422 text for an upload `_accept_by_content` refused, naming the area when it is one."""
+        reason, what = why
+        rule = (f"the {area} area accepts {', '.join(accept)}" if area
+                else f"only {', '.join(accept)} are accepted")
+        if reason == 'format_not_accepted':
+            return f"{disp} is a {what.upper()} file, and {rule}."
+        if reason == 'bytes_not_named_format':
+            return f"{disp} is named as a {what.upper()} file, and its content is not one."
+        return (f"{disp} must be one of: {', '.join(accept)}." if area is None
+                else f"{disp} is a {what} file, and {rule}.")
+
     def _validate_against_shape(self, shape, get_value):
         """Validate submitted values against a shape's field rules. Returns an
         ordered dict {field_name: message} with the first failure per field.
         Defaults cover required / email / allowed; a field's `error "..."`
         modifier overrides the default for any failure on that field."""
         errors = {}
-        for field in (getattr(shape, 'fields', None) or []):
+        for field in _shape_all_fields(shape):
             p = self._shape_field_props(field)
             name = p['name']
             raw = get_value(name)
@@ -43161,12 +46642,57 @@ message=(f"Raw sql cannot run on this connection: "
                 if ext in self._DANGEROUS_UPLOAD_EXT:
                     errors[name] = custom or f"{ext} files are not allowed."
                     continue
-                if p.get('accept') and ext not in [e.lower() for e in p['accept']]:
+                # An image's accept list is held to the format its bytes are, below, not to its name,
+                # and so is a plain file's wherever its bytes carry a signature (a PNG, a PDF).
+                if p.get('accept') and p['type'] == 'file':
+                    _why = _accept_by_content(ext, fd.get('content'), p['accept'])
+                    if _why:
+                        errors[name] = custom or self._accept_refusal_text(disp, _why, p['accept'])
+                        continue
+                elif p.get('accept') and p['type'] != 'image' and ext not in [e.lower() for e in p['accept']]:
                     errors[name] = custom or f"{disp} must be one of: {', '.join(p['accept'])}."
                     continue
                 mx = p.get('maxsize')
                 if mx is not None and (fd.get('size') or 0) > mx:
                     errors[name] = custom or f"{disp} must be {mx / (1024 * 1024):g} MB or smaller."
+                    continue
+                # WHAT THE BYTES ARE (MIO-IMG-001 Phase 1). Checked here, before the upload is buffered
+                # or written, so a refusal is the shape's own 422: nothing is stored, the previous file
+                # is still the stored one, and the handler (and anything it would save or record) never
+                # runs.
+                if p['type'] == 'image':
+                    _fmt = _detect_image_format(fd.get('content'))
+                    if _fmt is None:
+                        _svg = b'<svg' in bytes(fd.get('content') or b'')[:2048].lower()
+                        errors[name] = custom or (
+                            f"{disp} must be an image (PNG, JPEG, GIF, WebP, BMP or TIFF), and this file is "
+                            + ("an SVG, which can carry script, so it is not taken as an image."
+                               if _svg else "not one."))
+                        continue
+                    if p.get('accept') and not (set(_IMAGE_FORMAT_EXTS[_fmt]) & set(p['accept'])):
+                        errors[name] = custom or (f"{disp} is a {_fmt.upper()} image, and only "
+                                                  f"{', '.join(p['accept'])} are accepted.")
+                        continue
+                if p['type'] == 'pdf' and not bytes(fd.get('content') or b'').startswith(b'%PDF-'):
+                    errors[name] = custom or f"{disp} must be a PDF, and this file is not one."
+                    continue
+                # THE AREA THE UPLOAD WILL LAND IN HAS ITS OWN RULES (T1-MIOFILE-AREA-ACCEPT-BY-BYTES).
+                # A declared cloud area claims every upload, and its `accept` and `max size` were kept
+                # on the declaration and never applied: a PNG went into an area declared `accept pdf`.
+                # Held here, with the field's own rules, so a refusal is the same 422 before anything
+                # is stored.
+                _zone = self._upload_zone()
+                if _zone is not None and _zone.get('accept'):
+                    _why = _accept_by_content(ext, fd.get('content'), _zone['accept'])
+                    if _why:
+                        errors[name] = custom or self._accept_refusal_text(
+                            disp, _why, _zone['accept'], area=_zone.get('name'))
+                        continue
+                if (_zone is not None and _zone.get('maxsize') is not None
+                        and (fd.get('size') or 0) > _zone['maxsize']):
+                    errors[name] = custom or (
+                        f"{disp} must be {_zone['maxsize'] / (1024 * 1024):g} MB or smaller for the "
+                        f"{_zone.get('name')} area.")
                     continue
                 continue
 
@@ -43555,7 +47081,7 @@ message=(f"Raw sql cannot run on this connection: "
                 raise _Raise(error_name='unknown_shape', line=line,
                     message=f"{{{{ {e} }}}} refers to a shape '{sname}' that is not defined.",
                     hint=f"Declare it with `shape {sname} ... shape: done` before rendering it.")
-            fields = getattr(shape, 'fields', None) or []
+            fields = _shape_all_fields(shape)
 
             # Submitted values (for re-render) come from a bound instance of this
             # shape; errors come from the gate's per-field map. Both are absent on
@@ -43604,6 +47130,11 @@ message=(f"Raw sql cannot run on this connection: "
 
     def _eval_condition(self, node, ctx):
         if node is None: return False
+
+        # A moment form in an `unless`, a `while` or a compound `when` (Q3, RULED 2026-11-18) is the same
+        # wc_* comparison a `when` answers alone, answered the same way (_when_moment_compare).
+        if type(node).__name__ == 'Tree' and str(getattr(node, 'data', '')).startswith('wc_'):
+            return self._match_where_condition(node, None, ctx)
 
         if isinstance(node, Condition):
             # Evaluate RAW first (not _eval_simple) so an absent-person sentinel is still detectable:
@@ -43654,6 +47185,9 @@ message=(f"Raw sql cannot run on this connection: "
             if op in ('is', '==', '=', 'is not', '!=', '>', '<', '>=', '<=', 'above', 'below'):
                 self._refuse_kind_clash(_lv_raw, _rv_raw, node.left, node.right,
                                         getattr(node, 'line', None))
+            if op in ('is', '==', '=', 'is not', '!='):
+                self._refuse_moment_against_day(_lv_raw, _rv_raw, node.left, node.right,
+                                                getattr(node, 'line', None))
             # The same loosened equality `when x is ...` uses, so `(n == "5")` and `when n is "5"`
             # give one answer (the paren form compared 5 with "5" exactly and said no).
             if op in ('is', '==', '='):  return self._loose_eq(lv, rv)
@@ -44425,7 +47959,8 @@ message=(f"Raw sql cannot run on this connection: "
             if isinstance(_active, _TableNewerThanRead) or isinstance(reason, _TableNewerThanRead):
                 raise _Raise(error_name='table_created_this_request', message=str(reason),
                              hint="Send the request again: the table exists now, so it succeeds.")
-            raise _Raise(error_name='db_error', message=str(reason))
+            raise _Raise(error_name='db_error', message=str(reason),
+                         hint=self._lock_contention_hint(reason) or "")
         return self._handle_otherwise(handlers, ctx)
 
     def _bind_write_count(self, node, ctx, count):
@@ -44479,7 +48014,7 @@ message=(f"Raw sql cannot run on this connection: "
             else:
                 frame._vars[alias] = MohioValue('unknown')
 
-    def _handle_success(self, handlers, ctx):
+    def _handle_success(self, handlers, ctx, changed=None):
         """The NON-FAILURE path of a verb block. Two stages, in order.
 
         DESIGN (Ronnie):
@@ -44500,16 +48035,26 @@ message=(f"Raw sql cannot run on this connection: "
 
         # STAGE 2 -- conditions on the result. Same engine `check` uses: the conditions are
         # self-contained (`when t is empty`), so there is no implicit subject.
-        return self._run_conditional_set(handlers, ctx)
+        return self._run_conditional_set(handlers, ctx, changed=changed)
 
-    def _run_conditional_set(self, handlers, ctx):
-        """`when` ... `when` ... `otherwise` -- first match wins, otherwise is the fallback."""
+    def _run_conditional_set(self, handlers, ctx, changed=None):
+        """`when` ... `when` ... `otherwise` -- first match wins, otherwise is the fallback.
+        `changed` is the rows an update changed, or for `save ... unless <key> exists` 1 when it put
+        the row in and 0 when the row was already there, which `when nothing changed` asks; a block
+        with no such answer passes None, and the arm refuses rather than answer a question it cannot."""
         from mohio_ast import CheckWhen
         whens = [h for h in (handlers or []) if isinstance(h, CheckWhen)]
         for when in whens:
             _wv = getattr(when, 'value', None)
             fired = False
-            if type(_wv).__name__ == 'Tree' and str(getattr(_wv, 'data', '')).startswith('wc_'):
+            if isinstance(when, WhenNothingChanged):
+                if changed is None:
+                    raise _Raise(error_name='nothing_changed_outside_update',
+                        message="`when nothing changed` asks whether a write changed nothing, and this block always writes or never writes.",
+                        line=getattr(when, 'line', None),
+                        hint="Use it on an update, or on a `save ... unless <key> exists`, which may find its row already there.")
+                fired = changed == 0
+            elif type(_wv).__name__ == 'Tree' and str(getattr(_wv, 'data', '')).startswith('wc_'):
                 fired = self._match_where_condition(_wv, None, ctx)
             elif type(_wv).__name__ == 'Condition':
                 fired = self._eval_condition(_wv, ctx)
@@ -44583,6 +48128,37 @@ message=(f"Raw sql cannot run on this connection: "
 
     def run_with_session(self, program, request, session_id, store, raw_request=None):
         """Session-aware run. Releases the thread's pooled DB lease on every exit."""
+        self._enter_one_request()
+        try:
+            return self._run_with_session_entered(program, request, session_id, store, raw_request)
+        finally:
+            self._leave_one_request()
+
+    def _enter_one_request(self):
+        """ONE REQUEST AT A TIME ON ONE INTERPRETER (found 2026-11-27). A request's state lives on the
+        interpreter (tests/request_state_table.txt, class R), so two threads inside one at once share it: two
+        concurrent creates of one id both answered 201 while one row was kept, because one request's begin and
+        commit swallowed the other's and its failed insert was never seen. `mio serve` lets one request in at a
+        time through its door (_with_timeout); a caller that runs requests itself must too. A second thread
+        refuses here instead of sharing; the same thread re-entering (a nested run) is the one request."""
+        me = _threading.get_ident()
+        with _ONE_REQUEST_LOCK:
+            owner = self.__dict__.get('_request_thread')
+            if owner is not None and owner[0] != me:
+                raise MohioRuntimeError(
+                    "two requests entered one interpreter at once, and a request keeps what it is doing on "
+                    "the interpreter, so they would share their transaction and their answers. Nothing in this "
+                    "request was run. `mio serve` runs one request at a time on an interpreter.\n  To proceed: "
+                    "code that runs requests itself holds one lock around `run_with_session`, or gives each "
+                    "thread its own interpreter.")
+            self._request_thread = (me, (owner[1] if owner is not None else 0) + 1)
+
+    def _leave_one_request(self):
+        with _ONE_REQUEST_LOCK:
+            me, depth = self._request_thread
+            self._request_thread = None if depth <= 1 else (me, depth - 1)
+
+    def _run_with_session_entered(self, program, request, session_id, store, raw_request=None):
         self._note_include_origin(program)
         self._index_program(program)
         # Released on entry as well as exit, for the reason given in run(). The session store
@@ -44614,6 +48190,7 @@ message=(f"Raw sql cannot run on this connection: "
     def _run_with_session_inner(self, program, request, session_id, store, raw_request=None):
         self._ai_call_count = 0   # reset per request
         self._data_ops_done = 0   # the 504's "after N database operations" is this request's, not the process's
+        self._writes_saved_outside_txn = 0   # this request's writes saved outside a transaction (_saved_before_note)
         self._saga_failed = False  # reset saga-failure flag per request
         # The raw request bytes + headers for webhook signature verification, on a private channel
         # never exposed to Mohio code (it is NOT put into the request shape). Reset per request so no
@@ -44700,6 +48277,7 @@ message=(f"Raw sql cannot run on this connection: "
                 self._register_loose_unique_targets(program)
                 self._reconcile_shape_unique(getattr(self, '_db', None))
                 self._reconcile_bare_decimal_text(getattr(self, '_db', None))
+                self._reconcile_datetime_text(getattr(self, '_db', None))
                 self._register_join_indexed_fields(program)
                 self._register_ai_blocks(program)
                 self._base_ctx = base_ctx
@@ -44941,6 +48519,14 @@ message=(f"Raw sql cannot run on this connection: "
             if isinstance(e, _GiveBack):
                 return _attach_cookies(self._format_response(e))
             if isinstance(e, _Raise):
+                if getattr(e, 'hidden_unrouted', False):
+                    # The unrouted answer, byte for byte (_exec_listeners' own no-route dict), marked so
+                    # the server does not try convention serving for it: a hidden folder's page is never
+                    # rendered by convention.
+                    _r = request if isinstance(request, dict) else {}
+                    return _attach_cookies({'status': 404, '_no_route': True, '_hidden': True,
+                                            'body': f"No route matches {_r.get('_method', 'GET')} "
+                                                    f"{_r.get('_path')}"})
                 # Same reasoning as the MohioRuntimeError branch just below: a failed
                 # request must not silently drop the session cookie either. Previously
                 # inconsistent with that branch for no stated reason -- fixed alongside
@@ -45076,6 +48662,29 @@ message=(f"Raw sql cannot run on this connection: "
                 if not hasattr(self, '_declared_rank_results'):
                     self._declared_rank_results = {}
                 self._declared_rank_results.setdefault(id(stmt), None)
+            if isinstance(stmt, AiRankBlock):
+                # A TOP-LEVEL RANK RUNS HERE, before any plain top-level line (T2-TOP-LEVEL-RANK-PLAIN-VALUE-
+                # MESSAGE). A value it reads that a plain line sets does not exist yet, and the refusal said
+                # "Define score first" about a name line 1 defines. Said as it is, naming `hold`.
+                try:
+                    self._exec(stmt, ctx)
+                except _Raise as _rank_err:
+                    _m = re.match(r"variable '([A-Za-z_][\w]*)' is not declared", str(_rank_err.message or ''))
+                    _set_by = next((s for s in program.statements if type(s).__name__ == 'Assignment'
+                                    and _m and str(getattr(s, 'name', '')) == _m.group(1)), None)
+                    if _rank_err.error_name != 'undeclared_variable' or _set_by is None:
+                        raise
+                    _nm = _m.group(1)
+                    raise _Raise(
+                        error_name='undeclared_variable',
+                        message=(f"ai.rank {getattr(stmt, 'name', '') or ''} reads `{_nm}`, and a top-level "
+                                 f"ai.rank runs when the program starts, before line "
+                                 f"{getattr(_set_by, 'line', 0) or '?'} sets `{_nm}`, so there is no value to "
+                                 f"read yet."),
+                        line=getattr(stmt, 'line', None),
+                        hint=(f"Hold the value, so it is set when the program starts:  hold {_nm} <value>\n"
+                              f"    or put the ai.rank inside the handler that reads it.")) from _rank_err
+                continue
             if isinstance(stmt, decl_types):
                 self._exec(stmt, ctx)
             elif isinstance(stmt, JourneyDecl):

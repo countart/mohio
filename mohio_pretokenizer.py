@@ -41,7 +41,41 @@ _RUNTIME_SHAPES = {
 }
 
 
-def pretokenize(source: str, user_symbols: Set[str], 
+# A DOTTED KEYWORD IS NEVER A USER VARIABLE (found 2026-11-27). The symbol table reads a word that
+# opens a line as a name being set, so the `as r` capture line of a miohttp block registered `as`, and
+# `rec as.json` anywhere in that file was then marked `rec __USERVAR__as.json`: the cast read as a
+# field of a variable named `as`. Measured through `mio check`: the line after it failed with "No
+# terminal matches 's'", and with a declared shape around it `mio run` reported the variable the cast
+# assigned as undeclared. The same held for every dotted keyword whose first word can open a line
+# (`match.any` after `match id to 1`, `on.failure`, `is.empty`, `show.<x>`). A dotted keyword the
+# grammar spells (`as.json`, `match.any`, `order.by`) is left for the grammar, so a missed mark costs
+# speed and never the tree; a real field of a real variable (`order.total`) is still marked.
+_GRAMMAR_DOTTED = None
+
+
+def _grammar_dotted_words():
+    """Every `word.word` literal the grammar spells, as (head, member) pairs, read once."""
+    global _GRAMMAR_DOTTED
+    if _GRAMMAR_DOTTED is None:
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(here, 'mohio_data', 'mohio.lark')
+        if not os.path.exists(path):
+            path = os.path.join(here, 'mohio.lark')
+        with open(path, encoding='utf-8') as fh:
+            grammar = fh.read()
+        _GRAMMAR_DOTTED = frozenset((h.lower(), m.lower()) for h, m in
+                                    re.findall(r'"([A-Za-z][A-Za-z_]*)\.([A-Za-z][A-Za-z_0-9]*)"', grammar))
+    return _GRAMMAR_DOTTED
+
+
+def _is_grammar_dotted(left: str, rest: str) -> bool:
+    """True when `left` + its first `.member` is a dotted keyword of the grammar."""
+    member = rest[1:].split('.', 1)[0].lower()
+    return (left, member) in _grammar_dotted_words()
+
+
+def pretokenize(source: str, user_symbols: Set[str],
                 builtin_names: Set[str]) -> str:
     """
     Mark user variable dotted accesses in source before Lark parses it.
@@ -119,7 +153,7 @@ def _mark_line(line: str, all_user: Set[str], all_builtins: Set[str]) -> str:
             left = m.group(1).lower()
             rest = m.group(2)
             
-            if left in all_user and left not in all_builtins:
+            if left in all_user and left not in all_builtins and not _is_grammar_dotted(left, rest):
                 # User variable in RHS position -- mark it
                 result.append(USERVAR_MARKER + m.group(1) + rest)
                 i = m.end()

@@ -150,10 +150,12 @@ startup, **never mid-request**, so an app refuses to start on an expired secret 
 live call:
 
 ```
-$ mio check rot.mho            # WEBHOOK_SECRET_ROTATED unset
-  x `/w` uses the secret env.WEBHOOK_SECRET under a regulated sector, so its rotation date must be
-    recorded, and env.WEBHOOK_SECRET_ROTATED is not set. Set it to the date the secret was last
-    rotated:
+$ mio check rot.mho            # neither WEBHOOK_SECRET_ROTATED nor WEBHOOK_SECRET_ROTATION set
+  x `/w` uses the secret env.WEBHOOK_SECRET under a regulated sector, so when it was last rotated and
+    how often it must rotate are both recorded, and neither env.WEBHOOK_SECRET_ROTATED nor
+    env.WEBHOOK_SECRET_ROTATION is set. Set both:
+        WEBHOOK_SECRET_ROTATED=2026-09-01
+        WEBHOOK_SECRET_ROTATION=90 days
 
 $ mio check rot.mho            # rotated 2020-01-01, interval 90 days
   x `/w` uses the secret env.WEBHOOK_SECRET, which is PAST its rotation interval (rotated 2020-01-01,
@@ -174,6 +176,54 @@ sector rule infers which kind of endpoint you have from what the handler does: o
 webhook-shaped and is flagged if it carries neither a role nor a signature. Full treatment, with the
 sector error and the rotation rules, is in `Docs/guides/compliance.md`, "An inbound request must
 prove who sent it."
+
+---
+
+### A verified sender may add fields your shape does not declare (0z33)
+
+Since 6.0.5 a request body field a shape does not declare is refused with `422` (the shape is the
+allowlist, `0z30`; see Chapter 16 and the 6.0.5 upgrade guide). A real provider delivery carries
+dozens of fields and adds new ones over time, so that rule on its own would refuse every delivery
+unless your shape declared every field the provider might ever send, and a provider adding a field
+later would break the integration.
+
+**On a route that verifies a signature, the rule relaxes.** The signature has already proven who
+sent the request, so a field the sender adds that your shape does not declare is accepted, and the
+delivery is handled:
+
+```mohio
+connect db as sqlite from env.DATABASE_URL
+
+shape Payment
+    amount as int
+shape: done
+
+listen for sh.Payment at /webhooks/pay
+    verify signature using env.WEBHOOK_SECRET
+    give back [200] ("mode=" & request.livemode)
+listen: done
+```
+
+```
+POST /webhooks/pay   {"amount": 7, "livemode": "true", "created": 1}   (correctly signed)
+200  {"message": "mode=true"}
+```
+
+Three things hold, and they are what keep this safe:
+
+- **The extra field is not bound as a bare name.** It stays in `request`, the raw inbound data, and
+  you read it as `request.livemode`. A handler that reads it as a bare `livemode` is refused at
+  check (that is `0z36`), and the message points you at `request.livemode`. So a sender can never
+  introduce a name your program reads without you writing `request.` in front of it.
+- **The audit names the undeclared fields.** The record of the accepted delivery lists the fields
+  the shape did not declare, by name, never by value, so the trail shows what the sender added.
+- **A near miss of a declared field is still refused**, signed or not, with a did-you-mean, because
+  a misspelled field's value would otherwise be lost. A signed `{"amonut": 7}` answers `422`
+  naming `amount`.
+
+A route that does **not** verify a signature keeps `0z30`: a field its shape does not declare is
+refused `422`. The relaxation is for verified senders only. Held by
+`tests/test_battery_webhook_undeclared_fields.py`.
 
 ---
 

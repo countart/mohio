@@ -129,7 +129,11 @@ def _iter_nodes(node, seen=None):
         for n in node:
             yield from _iter_nodes(n, seen)
         return
-    if not hasattr(node, "__dict__"):
+    # A VALUE IS NOT A NODE, even one that carries an attribute. Once includes and the journey are
+    # applied every node's `line` is a SourceLine, an int that knows its file, and it has a
+    # `__dict__`. Walked as a node it was "unrecognised", so through the real path every loop read
+    # DEPENDENT -- safe, and wrong, and invisible to a battery that never resolved a journey.
+    if isinstance(node, (int, float, str, bytes)) or not hasattr(node, "__dict__"):
         return
     if id(node) in seen:
         return
@@ -355,40 +359,55 @@ def analyze_loop_write(intent: WriteIntent, loop_node, loop_item=None):
     return verdict, tuple(reasons)
 
 
-def analyze_program(program, classifier=None):
+def analyze_program(program, classifier=None, visit=None, sector=None):
     """Every write in a program, with its loop context resolved and its verdict recorded.
 
     A write NOT inside a loop gets no verdict: the question Phase 2 asks is about iterations, and
     a write that runs once has none. It is left UNKNOWN, which forbids, because a plan that wants
     to do something clever with a single write has to justify that on its own terms.
+
+    THE SAME WRITES `lower_program` SEES, with the same sector and condition answers. This walk
+    used to skip the branches of a try (`on.failure`, `on.success`, `catch`, `always`) and
+    `while.active`, so a write there was missing from the list a planner reads, and it lowered
+    every write as if no sector existed, so a sector program's writes read not-regulated here
+    while `mio writes` said regulated. Both walks now visit the same places and agree.
+
+    `visit(node, intent)`, when given, is called for each write with its AST node, so a caller
+    can read a structural fact off the node without the node (and the values it holds) ever
+    entering the IR.
     """
-    from mohio_write_intent import lower_program, lower_write, classify_program
+    from mohio_write_intent import (lower_write, classify_program, program_activates_sector,
+                                    _CONDITIONAL_NODES)
 
     if classifier is None:
         classifier = classify_program(program)
+    if sector is None:          # a caller that already walked the program passes its answer
+        sector = program_activates_sector(program)
 
-    loops = []      # (loop_node, item, txn_scope)
     out = []
 
-    def walk(node, txn, loop):
+    def walk(node, txn, loop, conditional=False):
         if node is None:
             return
         if isinstance(node, (list, tuple)):
             for n in node:
-                walk(n, txn, loop)
+                walk(n, txn, loop, conditional)
             return
         kind = type(node).__name__
         if kind == "TransactionBlock":
-            walk(getattr(node, "body", None), TransactionScope.ENCLOSING_BLOCK, loop)
+            walk(getattr(node, "body", None), TransactionScope.ENCLOSING_BLOCK, loop, conditional)
             return
-        if kind in ("EachBlock", "RepeatBlock", "WhileBlock", "LoopBlock"):
+        if kind in _LOOP_NODES:
             item = getattr(node, "item", None)
-            walk(getattr(node, "body", None), txn, (node, item))
+            walk(getattr(node, "body", None), txn, (node, item), conditional)
             return
         if kind in _WRITE_NODES:
-            intent = lower_write(node, classifier, False, txn)
+            intent = lower_write(node, classifier, sector, txn)
             if intent is None:
                 return
+            intent.conditional = conditional
+            if visit is not None:
+                visit(node, intent)
             intent.in_loop = loop is not None
             if loop is not None:
                 loop_node, item = loop
@@ -404,10 +423,20 @@ def analyze_program(program, classifier=None):
                     "question to answer",)
             out.append(intent)
             return
-        for attr in ("body", "statements", "when_clauses", "otherwise", "handlers",
-                     "listeners", "body_stmts"):
-            walk(getattr(node, attr, None), txn, loop)
+        _cond_here = conditional or kind in _CONDITIONAL_NODES
+        for attr in _BRANCH_ATTRS:
+            walk(getattr(node, attr, None), txn, loop, _cond_here)
 
     walk(getattr(program, "statements", None) or getattr(program, "body", None),
          TransactionScope.PER_ROW, None)
     return out
+
+
+# The loop forms. `while.active` repeats its body like the others and was missing, so a write in
+# one was reported as running once.
+_LOOP_NODES = ("EachBlock", "RepeatBlock", "WhileBlock", "LoopBlock", "WhileActiveBlock")
+
+# Where a write can sit below a statement: the same attributes `lower_program` walks, try branches
+# included, so the two lists of writes are one list.
+_BRANCH_ATTRS = ("body", "statements", "when_clauses", "otherwise", "handlers", "listeners",
+                 "body_stmts", "catch", "on_failure", "on_success", "always")

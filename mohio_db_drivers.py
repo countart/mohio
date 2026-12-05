@@ -23,6 +23,45 @@ SUPPORTED_DB_DRIVERS = frozenset({
 SUPPORTED_DB_DRIVERS_DISPLAY = 'sqlite, postgres, mysql, mongodb or oracle'
 
 
+# Every address scheme Mohio opens, and the engine each one names. A scheme not here is refused, never
+# guessed (M069, 2026-11-25): `db2://` or a mistyped `postgresl://` used to fall through to SQLite, so the
+# app opened the address as a file name and, where that open succeeded, wrote to the wrong database.
+ADDRESS_SCHEMES = {
+    'sqlite': 'sqlite',
+    'postgres': 'postgres', 'postgresql': 'postgres',
+    'mysql': 'mysql', 'mariadb': 'mysql',
+    'mongodb': 'mongo', 'mongodb+srv': 'mongo',
+    'oracle': 'oracle',
+}
+
+ADDRESS_SCHEMES_DISPLAY = ('sqlite://, postgres:// (or postgresql://), mysql:// (or mariadb://), '
+                           'mongodb:// (or mongodb+srv://) or oracle://')
+
+
+def driver_from_address(address, source=None):
+    """The engine an address names, from its scheme. An address with no `://` is a file path, so SQLite,
+    unchanged. An address whose scheme is not in ADDRESS_SCHEMES refuses, naming the schemes Mohio opens.
+
+    `source` names where the address came from (`env.DATABASE_URL`), so the refusal points at the setting
+    to fix. The refusal names the scheme only, never the address, which can carry a password."""
+    s = str(address or '').strip()
+    if '://' not in s:
+        return 'sqlite'
+    scheme = s.split('://', 1)[0].lower()
+    engine = ADDRESS_SCHEMES.get(scheme)
+    if engine:
+        return engine
+    import difflib
+    near = difflib.get_close_matches(scheme, list(ADDRESS_SCHEMES), n=1, cutoff=0.75)
+    where = (" in %s" % source) if source else ""
+    raise RuntimeError(
+        "the address%s starts with `%s://`, which is not a database Mohio can open, so nothing was "
+        "connected: guessing an engine for it, SQLite or any other, would connect to the wrong database.\n"
+        "    To proceed: %suse %s, or a file path for SQLite."
+        % (where, scheme, ("did you mean `%s://`? Otherwise " % near[0]) if near else "",
+           ADDRESS_SCHEMES_DISPLAY))
+
+
 def is_supported_driver(driver):
     """True when `driver` is an engine Mohio knows (case-insensitive)."""
     return (driver or '').strip().lower() in SUPPORTED_DB_DRIVERS

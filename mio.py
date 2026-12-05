@@ -95,8 +95,11 @@ def _load_grammar():
 
 def _make_parser(grammar):
     from lark import Lark
-    return Lark(grammar, parser="earley", ambiguity="resolve",
-                propagate_positions=True)
+    import mohio_earley
+    parser = Lark(grammar, parser="earley", ambiguity="resolve",
+                  propagate_positions=True)
+    mohio_earley.install(parser)       # the Earley core this process runs (mohio_earley.py)
+    return parser
 
 
 def _detach_re_module(parser):
@@ -179,6 +182,8 @@ def _make_parser_cached(grammar):
                 payload = pickle.load(f)
             parser, re_module_name = payload["parser"], payload["re_module"]
             _reattach_re_module(parser, re_module_name)
+            import mohio_earley
+            mohio_earley.install(parser)   # a cache written on either core is right on this one
             if _cache_debug():
                 print(f"  [parser] cache hit: {cache_file}", file=sys.stderr)
             _PARSER_MEMO[grammar_hash] = parser
@@ -209,6 +214,8 @@ def _make_parser_cached(grammar):
     from lark import Lark
     parser = Lark(grammar, parser="earley", ambiguity="resolve",
                   propagate_positions=True)
+    import mohio_earley
+    mohio_earley.install(parser)       # the Earley core this process runs (mohio_earley.py)
     _PARSER_MEMO[grammar_hash] = parser
 
     if cache_file and not _PARSER_UNCACHEABLE:
@@ -363,9 +370,13 @@ def _parse_fingerprint() -> str:
     # already broken, where a clear traceback beats a quietly-wrong cache key.
     # mohio_segment.py shifts and joins the segments of a segmented parse into the tree this caches;
     # mohio_treepickle.py writes every cached tree and decides which token fields survive the cache.
+    # mohio_earley.py is the Earley core that builds the tree: its trees are Lark's own, proven by the
+    # tree-identity gate, and an edit to it still re-parses, so a cached tree never vouches for a new core.
+    # mohio_expect_lexer.py and its bridgemap rules are the word-cutter, which builds the tree too.
     for fn in ('mohio_pretokenizer.py', 'mohio_symbol_table.py', 'mohio_langmap.py', 'mohio_segment.py',
-               'mohio_treepickle.py'):
-        with open(os.path.join(here, fn), 'rb') as f:
+               'mohio_treepickle.py', 'mohio_earley.py', 'mohio_expect_lexer.py',
+               'mohio_data/bridgemap/dotted_words.toml'):
+        with open(os.path.join(here, *fn.split('/')), 'rb') as f:
             h.update(fn.encode())
             h.update(f.read())
     h.update(b'grammar|')
@@ -572,6 +583,71 @@ def _construct_ai_runtime(api_key, verbose, path=None):
     return AnthropicAiRuntime(api_key=api_key, verbose=verbose, declared_keys=_declared_ai_keys(path))
 
 
+def _true_false_name_message(text):
+    """`true 5` / `false 0` (T1-TRUE-FALSE-NAME-MESSAGE): the teaching message for a line that uses a
+    true-or-false value as a variable name, or None when the line is not that mistake."""
+    _tf = re.match(r'\s*(true|false)\s+\S', text or "")
+    if not _tf:
+        return None
+    return (f"`{_tf.group(1)}` is a value, a true-or-false, so it cannot also be a variable name, "
+            f"or `show {_tf.group(1)}` would mean two different things.\n"
+            f"Name the value for what it holds, for example:  is_ready {_tf.group(1)}")
+
+
+_WHERE_EQUALS = re.compile(r'^(\s*where\s+)([A-Za-z_][\w.]*)\s*(=+)\s*(\S.*?)\s*$')
+_MATCH_EQUALS = re.compile(r'^(\s*match\s+)([A-Za-z_][\w.]*)\s*(=+)\s*(\S.*?)\s*$')
+
+
+def _equals_comparison_message(text, col=None):
+    """`where status = "x"` / `match status = 1` (and `match status == 1`): the SQL habit, taught as the plain
+    form with the line's own names, or None when the line is not that mistake. When the parser gave a column it
+    must be the `=` itself, so a line that fails for another reason is never told this."""
+    for rx, verb in ((_WHERE_EQUALS, 'where'), (_MATCH_EQUALS, 'match')):
+        m = rx.match(text or "")
+        if not m:
+            continue
+        if col and m.start(3) + 1 != col:
+            return None
+        field, sign, value = m.group(2), m.group(3), m.group(4)
+        # `where status == "x"` is a working comparison (wc_cmp), so a where is taught only its single `=`.
+        taught = ('=',) if verb == 'where' else ('=', '==')
+        if sign not in taught:
+            return None
+        if verb == 'where':
+            return (f"`where` compares a field with `is`, not `{sign}`. Did you mean:\n"
+                    f"    where {field} is {value}")
+        return (f"`match` pairs a field with its value using `to`, not `{sign}`. Did you mean:\n"
+                f"    match {field} to {value}")
+    return None
+
+
+def _print_equals_comparison(line, text, col=None):
+    """Print the `=` in a where/match refusal led by `Line N:`, as the true-or-false one is. True when printed."""
+    m = _equals_comparison_message(text, col)
+    if not m:
+        return False
+    _first, _, _rest = m.partition("\n")
+    print(f"  {red('x')} Line {line}: {_first}")
+    for _r in _rest.splitlines():
+        print(f"    {dim(_r)}")
+    print()
+    return True
+
+
+def _print_true_false_name(line, text):
+    """Print the true-or-false-as-a-name refusal led by `Line N:`, the way a reserved name is refused.
+    Returns True when the line was that mistake and the message was printed."""
+    m = _true_false_name_message(text)
+    if not m:
+        return False
+    _first, _, _rest = m.partition("\n")
+    print(f"  {red('x')} Line {line}: {_first}")
+    for _r in _rest.splitlines():
+        print(f"    {dim(_r)}")
+    print()
+    return True
+
+
 def _beginner_parse_hint(e, source, line):
     """Recognize a few common traps from the offending line and return a clear
     fix hint, so a cryptic parser message ('No terminal matches +') becomes
@@ -581,10 +657,33 @@ def _beginner_parse_hint(e, source, line):
     # loop header and the error often lands on a LATER line, so scan the whole
     # source rather than just the offending line. `loop <number>` is always the
     # misuse (loop is the conditional loop), so this is safe.
+    # (Corrected 2026-11-22: this taught `loop while ...` / `loop until ...`, which do not parse. `loop` is
+    # open-ended and ends at `stop`; a condition is `while`.)
     for _ln in (source or "").splitlines():
         if _re.match(r'\s*loop\s+\d', _ln.lower()):
-            return ("'loop' is for conditional loops (loop while ... / loop until ...).\n"
-                    "For a counted loop, use:  repeat 3 times -> ...  then  repeat: done")
+            return ("`loop` runs until a `stop` inside it; it takes no count.\n"
+                    "For a counted loop, use:  repeat 3 times  ...  repeat: done\n"
+                    "For a condition, use:  while x is less than 3  ...  while: done")
+    # A line a `limits` block does not take (T1-LIMITS-UNKNOWN-WORD-MESSAGE): it breaks the block, and the
+    # error lands on `limits: done`, which is correct. The line itself is named, with the six forms.
+    from mohio_transformer_ast import limits_line_not_taken
+    _lim = limits_line_not_taken(source)
+    if _lim:
+        return _lim[1]
+    # `true 5` / `false 0` (T1-TRUE-FALSE-NAME-MESSAGE): the words are values, so the parser had nothing to
+    # make of the line and said `No terminal matches '5'`. Named the way a reserved name is.
+    for _ln in (source or "").splitlines():
+        _tf = _true_false_name_message(_ln)
+        if _tf:
+            return _tf
+    # Task inputs in parentheses: `task greet(name)`. The error lands on a later line, so the whole source
+    # is read. (Corrected 2026-11-22: this taught the retired header form `task greet name as text` and
+    # `receive`; inputs are a `take` line in the body.)
+    for _ln in (source or "").splitlines():
+        _tk = _re.match(r'\s*task\s+(\w+)\s*\(', _ln)
+        if _tk:
+            return ("A task takes its inputs on a `take` line in its body, not in parentheses:\n"
+                    f"    task {_tk.group(1)}\n        take name as text\n        ...\n    task: done")
     # An unknown `ai.<verb>`: the AI namespace fails cryptically ('No terminal matches ...') because
     # only the real verbs are terminals. Name the valid ones instead of failing blankly. `generate`
     # is the common trap -- generation lives on `ai.create`. These are INVALID verbs (not a
@@ -607,25 +706,27 @@ def _beginner_parse_hint(e, source, line):
     s   = snippet.strip()
     low = s.lower()
     msg = str(e)
-    # task parameters in parentheses:  task greet(name)
-    if _re.match(r'task\s+\w+\s*\(', s):
-        return ("Tasks don't take parameters in parentheses.\n"
-                "Use:  task greet name as text   — or put  receive name  inside the task body.")
-    # 'when' combined with a comparison:  when above 12
-    m = _re.search(r'\bwhen\s+(above|below|contains|not|is\s+in)\b', low)
-    if m:
-        word = m.group(1)
-        return ("'when' matches a value (e.g.  when \"active\" -> ...).\n"
-                f"For a comparison, drop 'when' and use the bare form:  {word} 12 -> ...")
+    # 'when' with a comparison and no subject: `when above 12`. The error lands on the line after it, so the
+    # whole source is read. (Corrected 2026-11-22: it taught the bare `above 12 ->`; the form to teach names
+    # the value being compared.)
+    for _ln in (source or "").splitlines():
+        m = _re.match(r'\s*when\s+(above|below|contains|is\s+in)\b', _ln.lower())
+        if m:
+            word = ' '.join(m.group(1).split())
+            return ("`when` needs the value it compares, before the comparison:\n"
+                    f"    when x is {word} 12" if word in ('above', 'below') else
+                    "`when` needs the value it compares, before the comparison:\n"
+                    f"    when x {word} 12")
     op_unmatched = bool(_re.search(r"No terminal matches '[-+*/]'", msg))
     # '+' next to a string -> a text-join attempt
     if op_unmatched and '"' in s and '+' in s:
         return ("Mohio doesn't use + to join text.\n"
                 "Insert a value with double braces:  show \"Hi {{ name }}\".")
-    # arithmetic operator outside parentheses:  hold x = a + b
+    # arithmetic operator outside parentheses:  total = a + b. (Corrected 2026-11-22: the example used
+    # `hold` as assignment, which it never is.)
     if op_unmatched and _re.search(r'=\s*[^()\n]*[-+*/]', s):
         return ("Math must be wrapped in parentheses.\n"
-                "Use:  hold total = (a + b)   — parentheses are required around calculations.")
+                "Use:  total (a + b)  -- parentheses go around every calculation.")
     return None
 
 
@@ -919,6 +1020,29 @@ def _find_misplaced_no_symbol(source):
         if _r.match(r'^[A-Za-z_][A-Za-z0-9_]*\s+as\s+[A-Za-z]{3}\b', line):
             continue
         return i + 1
+    return None
+
+
+# The key events are key.press, key.hold and key.release (RULED by Ron 2026-12-03, re-spelled from
+# key.down / key.up). Any other `listen for key.<word>` fails at the grammar on a later line, the first
+# client statement in its body, which names neither the word nor the three that exist.
+_KEY_EVENT_RESPELL = {'down': 'hold', 'up': 'release'}
+
+
+def _find_unknown_key_event(source):
+    """(line, word, nearest) of the first `listen for key.<word>` whose word is not a key event, or
+    None. Asked only after a parse has failed."""
+    import re as _r
+    import difflib as _dl
+    from mohio_mioscript import _KEY_EVENTS
+    known = [k.split('.', 1)[1] for k in _KEY_EVENTS]
+    for i, raw in enumerate(_mask_noncode(source).split("\n")):
+        m = _r.match(r'listen\s+for\s+key\.([A-Za-z_]\w*)', _code_part(raw).strip())
+        if not m or m.group(1) in known:
+            continue
+        w = m.group(1)
+        near = _KEY_EVENT_RESPELL.get(w.lower()) or next(iter(_dl.get_close_matches(w.lower(), known, 1, 0.5)), None)
+        return i + 1, w, near
     return None
 
 
@@ -1561,6 +1685,21 @@ def _print_parse_error_body(e, source="", filename=""):
         print()
         return
 
+    _ke = _find_unknown_key_event(source)
+    if _ke and _at_reported_position(source, _ke[0], at):
+        _ke_line, _ke_word, _ke_near = _ke
+        print(f"  {red('x')} Line {_ke_line}: {bold('key.' + _ke_word)} is not a key event, so this "
+              f"listener could never fire.")
+        _echo_line_if_new(source, _ke_line, line)
+        print(f"\n    The key events are key.press (once per press), key.hold (while the key is held,")
+        print(f"    repeats included) and key.release (when the key is let go).")
+        if _ke_near:
+            print(f"    Did you mean key.{_ke_near}?")
+            _ke_src = source.split("\n")[_ke_line - 1].strip()
+            print(f"        {_ke_src.replace('key.' + _ke_word, 'key.' + _ke_near, 1)}")
+        print()
+        return
+
     # F5 (RULED by Ron, 2026-10-06): `no.symbol` is a SHAPE FIELD modifier. Written after a value
     # (`give back [200] r.amount no.symbol`, `show amt no.symbol`) the parse failed further down and
     # borrowed the square-bracket hint, naming a problem the line did not have. Name the real one.
@@ -1736,6 +1875,13 @@ def _print_parse_error_body(e, source="", filename=""):
         # lexed but the parser could only reject at end-of-input (common in a check/when or request
         # handler body) arrives here with no position; `_locate_unfinished` recovers the actual line.
         _u_line, _u_snip = _locate_unfinished(source)
+        _u_lines = (source or "").splitlines()
+        if (_u_line is not None and 0 < _u_line <= len(_u_lines)
+                and _true_false_name_message(_u_lines[_u_line - 1])):
+            if _u_snip is not None:
+                print(f"  {dim(str(_u_line) + ' |')} {_u_snip}\n")
+            _print_true_false_name(_u_line, _u_lines[_u_line - 1])
+            return
         if _u_line is not None:
             print(f"  {red('x')} Line {_u_line} has something the parser cannot read, and it was "
                   f"only caught at the end of the file.")
@@ -1764,6 +1910,14 @@ def _print_parse_error_body(e, source="", filename=""):
         print()
         return
 
+    # `true 5` / `false 0` (T1-TRUE-FALSE-NAME-MESSAGE): the line names its own mistake, so the message leads
+    # with `Line N:` the way a reserved name does, and the parser's `No terminal matches` line is not shown.
+    _src_lines = (source or "").splitlines()
+    if line and 0 < line <= len(_src_lines) and _print_true_false_name(line, _src_lines[line - 1]):
+        return
+    # `where status = "x"` / `match status = 1`: the SQL habit, the plain form taught with the line's own names.
+    if line and 0 < line <= len(_src_lines) and _print_equals_comparison(line, _src_lines[line - 1], col):
+        return
     print(f"  {msg}\n")
     hint = _beginner_parse_hint(e, source, line)
     if hint:
@@ -1961,10 +2115,13 @@ def _print_advisory_count(counts, n_warn):
     adv, sup = counts
     if not adv:
         return
-    lead = ((f"All {n_warn} warning(s) " if adv == n_warn else f"{adv} of the {n_warn} warning(s) ")
-            + ("is an advisory" if adv == 1 else "are advisories") + ", ergonomic rather than governance")
+    if n_warn == 1:
+        lead = "The one warning is an advisory, ergonomic rather than governance"   # not "All 1 warning(s) is"
+    else:
+        lead = ((f"All {n_warn} warning(s) " if adv == n_warn else f"{adv} of the {n_warn} warning(s) ")
+                + ("is an advisory" if adv == 1 else "are advisories") + ", ergonomic rather than governance")
     if sup:
-        lead += (f"; a journey may silence {sup} of " + ("it" if adv == 1 else "them") + " by code"
+        lead += ("; a journey may silence " + ("it" if sup == 1 else f"{sup} of them") + " by code"
                  f" (`suppress <code> reason \"...\"`)")
     print(f"  {dim(lead + '.')}")
 
@@ -2142,7 +2299,37 @@ def _display_target(target):
         return '<the database address>'
 
 
-def _die(message, exit_code=1):
+# THE RUNTIME ABI (CP-007 and CP-012, mohio_abi.py): `mio serve` sets this, under --packaged or whenever
+# stderr is read by a program rather than a person, so every failure also writes the one MOHIO_FAILURE line
+# a host branches on.
+_STRUCTURED_FAILURES = [False]
+
+
+def _failure_code_for(exit_code):
+    from mohio_abi import EXIT_CODES
+    return {1: "failed", 2: "input", 3: "usage"}.get(exit_code) or next(
+        (n for n, c in EXIT_CODES.items() if c == exit_code), "failed")
+
+
+def _structured_failure(code, message):
+    """The MOHIO_FAILURE line, when a host is reading. Never the only account: the prose follows it."""
+    from mohio_abi import failure_line
+    if _STRUCTURED_FAILURES[0]:
+        print(failure_line(code, message), file=sys.stderr, flush=True)
+
+
+def _failure_kind(exc):
+    """The ABI kind of a start-up exception (mohio_abi.failure_kind), or None to keep the site's own code."""
+    from mohio_abi import failure_kind
+    return failure_kind(exc)
+
+
+def _die(message, exit_code=1, failure=None):
+    from mohio_abi import EXIT_CODES, failure_line
+    if failure is not None:
+        exit_code = EXIT_CODES[failure]
+    if _STRUCTURED_FAILURES[0]:
+        print(failure_line(failure or _failure_code_for(exit_code), message), file=sys.stderr, flush=True)
     print(f"\n{bold(red('Error'))}  {message}\n", file=sys.stderr)
     sys.exit(exit_code)
 
@@ -2175,6 +2362,7 @@ def _die_unexpected(exc, command):
     message. The full trace is shown only under MOHIO_DEBUG=1, for compiler devs."""
     import os as _os
     etype = type(exc).__name__
+    _structured_failure("internal", f"mio {command} stopped on an unexpected {etype}.")
     print(f"\n{bold(red('Internal error'))}  mio {command} stopped on an unexpected "
           f"{etype}.", file=sys.stderr)
     msg = str(exc).strip()
@@ -2187,7 +2375,24 @@ def _die_unexpected(exc, command):
     sys.exit(2)
 
 
+_MASK_NONCODE_KEPT = {}
+
+
 def _mask_noncode(src):
+    """`_mask_noncode_uncached(src)`, kept per source text (T1-CHECK-PERFORMANCE-LARGE-APP, 2026-11-17).
+    It is a pure function of the text, and a syntax error's report asked it for the same file thousands
+    of times: 3,714 calls from `_at_reported_position` for one 1,946-line page of the banking app, about
+    28 s of a 52 s check. The answer for a text is the one working it out again would give. A handful
+    of texts are kept, so a long run of many files does not hold every one."""
+    hit = _MASK_NONCODE_KEPT.get(src)
+    if hit is None:
+        if len(_MASK_NONCODE_KEPT) >= 8:
+            _MASK_NONCODE_KEPT.clear()
+        hit = _MASK_NONCODE_KEPT[src] = _mask_noncode_uncached(src)
+    return hit
+
+
+def _mask_noncode_uncached(src):
     """Return src with comment and raw-block interiors replaced by spaces, preserving
     every newline and character offset (so error line/col still line up with the source).
     Raw blocks -- `sql`, a bare `show`, and `render` in ANY kind or spelling (`render`,
@@ -2662,7 +2867,7 @@ def _verdict_close(filepath, app_root, rec, segs, ctx, program):
     return _vc.store(filepath, app_root, rec, {"ctx": ctx, "program": program, "segs": dict(segs)})
 
 
-def _parse_and_validate(source, filename, verbose=False):
+def _parse_and_validate(source, filename, verbose=False, count_warnings=True):
     """Parse source and run compile-time validation.
 
     Returns (tree, ctx) or exits on hard failure. ctx.errors is populated if validation
@@ -3090,11 +3295,63 @@ def _parse_and_validate(source, filename, verbose=False):
     if ctx.warnings and verbose:
         for w in ctx.warnings:
             _print_compile_warning(w, source, filename)
-    elif ctx.warnings:
+    elif ctx.warnings and count_warnings:
         if '--json' not in sys.argv:
             print(yellow(f"  {len(ctx.warnings)} warning(s) -- run mio check for details"))
 
     return tree, ctx
+
+
+def _report_start_warnings(ctx, at_validate, source, filename, verbose=False):
+    """The start-up warning line, printed once the whole-program scans have run
+    (T1-START-WARNING-COUNT-OMITS-SCANS). Printed by validation it counted Layer 1 alone, so a
+    program whose only warning came from a scan was never told to run mio check, while check named
+    it. `at_validate` is how many warnings validation found; in verbose mode validation already
+    printed those, so the ones the scans added are printed here, and the count otherwise."""
+    if not ctx.warnings or '--json' in sys.argv:
+        return
+    if verbose:
+        for w in ctx.warnings[at_validate:]:
+            _print_compile_warning(w, source, filename)
+        return
+    print(yellow(f"  {len(ctx.warnings)} warning(s) -- run mio check for details"))
+
+
+# "Never read" cannot be judged on one file of a program with several: a value an include or a journey sets
+# may be read by the page, and validation sees only its own file. The page's own rule already suppresses
+# these two when it has an include or a journey (mohio_transformer, the cross-file suppression in the dead-
+# store pass), so a sub-file's are not carried either. Measured 2026-11-20: carried, `shared "value"` in an
+# include read by `show shared` in the page was reported as set but never used.
+_READ_ACROSS_FILES = ('dead_store', 'typo_declared_never_read')
+
+
+def _carry_findings(program, sub_ctx, path):
+    """Keep a sub-file's own validation findings on the program that takes its statements, each line
+    stamped with the file it is written in, so the program reports them in its one count and its errors
+    stop the build. Before, the sub-parse printed its own count and dropped the rest, errors included."""
+    from mohio_ast import SourceLine
+    kept = program.__dict__.setdefault('carried_findings', {'errors': [], 'warnings': []})
+    for kind in ('errors', 'warnings'):
+        for f in getattr(sub_ctx, kind, None) or []:
+            if kind == 'warnings' and getattr(f, 'code', '') in _READ_ACROSS_FILES:
+                continue    # judged on this file alone it is wrong; see _READ_ACROSS_FILES
+            ln = getattr(f, 'line', None)
+            if not getattr(ln, 'file', None):
+                try:
+                    f.line = SourceLine(int(ln or 0), path)
+                except (TypeError, ValueError):
+                    f.line = SourceLine(0, path)
+            kept[kind].append(f)
+
+
+def _carry_from(program, sub_program):
+    """Take over the findings a sub-program (an include, or a journey) carried."""
+    sub = getattr(sub_program, 'carried_findings', None)
+    if not sub:
+        return
+    kept = program.__dict__.setdefault('carried_findings', {'errors': [], 'warnings': []})
+    for kind in ('errors', 'warnings'):
+        kept[kind].extend(sub.get(kind) or [])
 
 
 def _resolve_includes(program, including_path, _seen=None, _depth=0, verbose=False, app_root=None):
@@ -3161,13 +3418,33 @@ def _resolve_includes(program, including_path, _seen=None, _depth=0, verbose=Fal
             # `_parse_and_validate` now owns the parse cache (the tree only, keyed on the
             # parse-affecting files), so an included file is parsed once and cached, and every check
             # after reads it. Batch 11's separate lookup-and-save here is no longer needed.
-            sub_tree, _sub_ctx = _parse_and_validate(sub_src, target, verbose)
-            sub_prog = _t(sub_tree, sub_src)
+            sub_tree, _sub_ctx = _parse_and_validate(sub_src, target, verbose, count_warnings=False)
+            # The included file's own validation findings travel with the program (one count, and its
+            # errors stop the build), each at its own file and line (T2-SUBPARSE-WARNING-COUNTS-UNMERGED).
+            _carry_findings(program, _sub_ctx, target)
+            from mohio_transformer_ast import MohioCompileError as _IncErr
+            try:
+                sub_prog = _t(sub_tree, sub_src)
+            except _IncErr:
+                if not _sub_ctx.errors:
+                    raise
+                # A file that failed validation, and whose transform then trips over the same line, gives
+                # the page no statements: its own error, carried above, stops the build and names the real
+                # line, where the transformer's message would be an unrelated one. A file whose transform
+                # succeeds is kept, so the page still sees what it declares and its own findings stay true.
+                continue
             _resolve_includes(sub_prog, target, _seen, _depth + 1, verbose, app_root=app_root)
+            _carry_from(program, sub_prog)
             # Every line in the included statements names its own file, so a finding on one is
             # reported at that file and line, not at the including file's line of the same number.
             from mohio_ast import tag_source_file
             tag_source_file(sub_prog.statements, target)
+            # The included file's own statements name its text, so a check scans them once for every
+            # page that includes it (T1-JOURNEY-SCAN-CACHE); a deeper include's already name theirs.
+            _seg = _segment_key(real, sub_src)
+            for _s in sub_prog.statements:
+                if getattr(_s, '_segment', None) is None:
+                    _s._segment = _seg
             new_stmts.extend(sub_prog.statements)
         else:
             new_stmts.append(stmt)
@@ -3223,7 +3500,16 @@ def _journey_chain_dirs(page_dir, app_root):
     return chain
 
 
+import mohio_check_cache as _check_cache_facts
 _JOURNEY_PROGRAMS = {}
+_JOURNEY_PROGRAM_DEPS = {}     # what each memoised journey was built from (mohio_check_cache)
+
+
+def _segment_key(path, text):
+    """What a shared file's statements are keyed on for the check's segment cache: its real path and the
+    SHA-256 of its text, so an edited file is never read from the kept findings."""
+    import hashlib
+    return (os.path.realpath(path), hashlib.sha256(text.encode('utf-8')).hexdigest())
 
 
 def _journey_program(journey_path, j_src, verbose=False):
@@ -3237,16 +3523,49 @@ def _journey_program(journey_path, j_src, verbose=False):
     the nodes it was handed, and no page may see another page's changes. Keyed on the file's real
     path and its exact text, so an edited journey is never served from the memo."""
     import copy
+    import mohio_check_cache as _cc_jp
     key = (os.path.realpath(journey_path), j_src)
     prog = _JOURNEY_PROGRAMS.get(key)
-    if prog is None:
-        from mohio_transformer_ast import transform as _t
-        # Same content-keyed AST cache the include path uses, so the shared spine is parsed once.
-        j_tree, _j_ctx = _parse_and_validate(j_src, journey_path, verbose)
-        prog = _t(j_tree, j_src)
-        _resolve_includes(prog, journey_path, verbose=verbose)  # a journey may include too
+    if prog is not None:
+        # A MEMO IS NOT A WAY AROUND THE RECORD: this page read nothing to get the journey, so what the
+        # journey was built from (its includes) is added to this page's kept verdict as well.
+        _cc_jp.replay(_JOURNEY_PROGRAM_DEPS.get(key))
+    else:
+        with _cc_jp.maybe_record() as _jdeps:
+            prog = _journey_program_build(journey_path, j_src, verbose)
+        _JOURNEY_PROGRAM_DEPS[key] = _jdeps
         _JOURNEY_PROGRAMS[key] = prog
     return copy.deepcopy(prog)
+
+
+def _journey_program_build(journey_path, j_src, verbose):
+    """The work _journey_program keeps once per process: parse, validate, transform, resolve includes."""
+    from mohio_transformer_ast import transform as _t
+    # Same content-keyed AST cache the include path uses, so the shared spine is parsed once.
+    j_tree, _j_ctx = _parse_and_validate(j_src, journey_path, verbose, count_warnings=False)
+    from mohio_transformer_ast import MohioCompileError as _JErr
+    try:
+        prog = _t(j_tree, j_src)
+    except _JErr:
+        if not _j_ctx.errors:
+            raise
+        # As an include that fails validation and then its transform (see _resolve_includes): the page
+        # takes no statements from it, and the journey's own errors, carried below, stop the build.
+        from mohio_ast import Program as _Program
+        prog = _Program(statements=[])
+    else:
+        _resolve_includes(prog, journey_path, verbose=verbose)  # a journey may include too
+    _carry_findings(prog, _j_ctx, journey_path)
+    # Each statement names the journey's text it came from, so a check scans this journey's
+    # statements once and keeps the findings for every page under it (T1-JOURNEY-SCAN-CACHE,
+    # mohio_reachability._SEGMENT_SCANS). An included file's statements already carry their own. The
+    # text is named by its digest: a served page's verdict keeps its program, and the journey's
+    # whole text on it would be kept again for every page.
+    _jseg = _segment_key(journey_path, j_src)
+    for _s in prog.statements:
+        if getattr(_s, '_segment', None) is None:
+            _s._segment = _jseg
+    return prog
 
 
 # PAGE CLASSIFICATION STRICTNESS, loosest to strictest: the ONE order. The journey cascade uses it
@@ -3286,6 +3605,10 @@ def _apply_journey(program, file_path, verbose=False, app_root=None):
     from mohio_ast import SectorDecl
     if not file_path:
         return program
+    # The page's own lines are the page's: marked as such, a scan never takes a journey's or an
+    # include's line N for the page's line N (mohio_ast.SourceLine). Its includes already carry theirs.
+    from mohio_ast import tag_source_file as _tag_page_lines
+    _tag_page_lines(program.statements, None)
     page_path = os.path.abspath(file_path)
     page_dir = os.path.dirname(page_path)
     # A directory serve/check passes its directory as the root; a single file finds its app root
@@ -3332,6 +3655,7 @@ def _apply_journey(program, file_path, verbose=False, app_root=None):
             continue  # don't apply a journey.mho to itself
         j_src = open(journey_path, encoding='utf-8-sig').read()
         j_prog = _journey_program(journey_path, j_src, verbose)
+        _carry_from(program, j_prog)
         # SECURITY ONLY TIGHTENS (Ron's ruling, the gap that prompted T1-JOURNEY-CASCADE): a
         # nearer journey may add sector levels or a new sector, but it may NEVER drop or weaken a
         # sector the root established. A nearer journey that restates the sector must COVER every
@@ -3499,7 +3823,12 @@ def _apply_journey(program, file_path, verbose=False, app_root=None):
     # The names every inheriting page writes travel with it; scan_ai_decide_never_invoked counts
     # them. Only names, from the text with comments removed, so a check never parses the pages.
     if os.path.basename(page_path) == 'journey.mho':
-        program.spine_names = _names_in_pages_under(page_dir, page_path)
+        # Kept verdicts record the questions asked of this set, not the pages it was read from
+        # (mohio_check_cache), so an edit to a page changes a journey's key only if it changes an answer.
+        import mohio_check_cache as _cc_sp
+        program.spine_names = _cc_sp.recorded_set(
+            _names_in_pages_under(page_dir, page_path), 'spine',
+            ((os.path.realpath(page_dir), os.path.realpath(page_path)),))
     elif _journey_dirs:
         # A PAGE checked with its journeys sees the journey's decisions as its own statements, so a
         # decision declared there and invoked from ANOTHER page under it was reported "declared but
@@ -3509,7 +3838,9 @@ def _apply_journey(program, file_path, verbose=False, app_root=None):
         _spine = set()
         for _jd, _jp in _journey_dirs:
             _spine |= _names_in_pages_under(_jd, _jp)
-        program.spine_names = _spine
+        import mohio_check_cache as _cc_sp
+        program.spine_names = _cc_sp.recorded_set(
+            _spine, 'spine', tuple((os.path.realpath(_jd), os.path.realpath(_jp)) for _jd, _jp in _journey_dirs))
         program.journey_declared = {
             str(getattr(s, 'name', '') or '') for s in prepend
             if type(s).__name__ == 'AiDecideBlock'}
@@ -3523,9 +3854,39 @@ def _apply_journey(program, file_path, verbose=False, app_root=None):
     return program
 
 
+_PAGE_NAMES_KEPT = None
+
+
 def _names_in_pages_under(folder, journey_path):
     """Every word written in the .mho pages under `folder` (the pages a journey there reaches),
-    comments and quoted text removed. Used only to tell whether a journey's declaration is used."""
+    comments and quoted text removed. Used only to tell whether a journey's declaration is used.
+
+    KEPT FOR ONE MULTI-FILE CHECK (T1-CHECK-PERFORMANCE-LARGE-APP, 2026-11-17). Every page under a
+    journey asks this for the same folder, and each call walked the folder and read every page in it,
+    so `mio check --all` over N pages read N times N files. While `_check_many` runs, the files do not
+    change, so the answer is worked out once per folder and journey and a copy handed to each page.
+    Nowhere else is it kept: a served app's reload asks again."""
+    kept = _PAGE_NAMES_KEPT
+    key = (os.path.realpath(folder), os.path.realpath(journey_path))
+    if kept is not None and key in kept:
+        return set(kept[key])
+    import mohio_check_cache as _cc_sp
+    with _cc_sp.suspended():      # recorded as the questions asked of it (_apply_journey), not as the pages
+        names = _names_in_pages_under_uncached(folder, journey_path)
+    if kept is not None:
+        kept[key] = frozenset(names)
+    return names
+
+
+def _spine_now(pairs):
+    """The journey spine for these (folder, journey) pairs as the pages are now (mohio_check_cache fact)."""
+    names = set()
+    for folder, journey_path in pairs:
+        names |= _names_in_pages_under_uncached(folder, journey_path)
+    return frozenset(names)
+
+
+def _names_in_pages_under_uncached(folder, journey_path):
     names = set()
     for root, _dirs, files in os.walk(folder):
         for fn in files:
@@ -3640,6 +4001,9 @@ def _cli_interpreter(ai, verbose, mho_file, args, serving=False):
     from mohio_interpreter import MohioInterpreter
     interp = MohioInterpreter(ai=ai, verbose=verbose, db_path=_resolve_sqlite_db_path(mho_file, args))
     interp.supplied_address = _supplied_db_address(args)
+    # Which flag gave it, for the connect's own words about it (T1-SERVE-MEMORY-ON-SERVER-ENGINE).
+    interp.supplied_flag = ('--memory' if getattr(args, 'memory', False)
+                            else ('--db ' + str(args.db)) if getattr(args, 'db', None) else None)
     interp.app_id = _app_identity(mho_file)
     # Handed to the protected-data-on-SQLite startup guard: whether this is a serve, and the
     # platform variable that marks a deploy (_PLATFORM_VARS, the one `serve --dev` refuses on).
@@ -3709,7 +4073,8 @@ def cmd_run(args):
         print(dim(f"\n  Loading {filename} ({len(source.splitlines())} lines)"))
 
     # -- Parse + validate --------------------------------------
-    tree, ctx = _parse_and_validate(source, filename, verbose)
+    tree, ctx = _parse_and_validate(source, filename, verbose, count_warnings=False)
+    _at_validate = len(ctx.warnings)
 
     # Compile errors block execution
     if ctx.errors:
@@ -3759,6 +4124,7 @@ def cmd_run(args):
             print(red(f"  {len(ctx.errors)} error(s) -- fix before running "
                       f"(run `mio check {filename}` for the full report).\n"))
             sys.exit(1)
+    _report_start_warnings(ctx, _at_validate, source, filename, verbose)
 
     # -- Execute -----------------------------------------------
     if program is None:
@@ -4336,6 +4702,25 @@ def _cached_parse_tree(source, filename):
     return tree
 
 
+def _app_manifest_findings(app_root, files, rel):
+    """(errors, warnings) for the app manifest at `app_root` (CP-003, mohio_app_manifest.py), read
+    against the code of every page and statement include in `files`."""
+    import mohio_app_manifest as _mf
+    if not os.path.isfile(os.path.join(str(app_root), _mf.MANIFEST_NAME)):
+        return [], []
+    parsed = []
+    for f in files:
+        try:
+            parsed.append((f, _cached_parse_tree(Path(f).read_text(encoding="utf-8-sig"), f)))
+        except (SyntaxError, UnicodeDecodeError, OSError):
+            continue    # SILENT-SHAPE-OK: a file that will not parse or read is refused by the check already
+        except Exception as e:
+            if e.__class__.__module__.startswith('lark'):
+                continue    # SILENT-SHAPE-OK: a parse error is refused by the check already, naming the file
+            raise
+    return _mf.check_app_manifest(str(app_root), parsed, rel)
+
+
 def _declared_route_paths(abs_path):
     """The route paths a file's top-level handlers DECLARE via `at`. Directory discovery uses these
     instead of the file's name (Batch 37 item 2): a handler that writes `new sh.X at /api/pay`
@@ -4656,6 +5041,44 @@ def _pages_at_runtime_routes(directory, pages):
     return out
 
 
+def _page_routes(directory, pages):
+    """(url, page) for each route a page answers: the paths its handlers declare, or its filename's URL."""
+    out = []
+    for page in pages:
+        if os.path.basename(page) == 'journey.mho':
+            continue                 # the spine every page in its folder inherits, not a page (as serve reads it)
+        for u in (_declared_route_paths(page) or [_page_url(os.path.relpath(page, str(directory)))]):
+            out.append((u, page))
+    return out
+
+
+def _route_owner_clashes(pairs):
+    """Two different files claiming one route, or two routes of one shape (`/runs/{{id}}` and
+    `/runs/{{name}}` answer the same requests, so nothing can say which file answers). Returns
+    (first_url, first_file, url, file) for each; a file repeating its own route collapses to one."""
+    from mohio_runtime_vocab import route_shape
+    seen, out = {}, []
+    for u, fp in pairs:
+        key = route_shape(u)
+        if key in seen and os.path.realpath(seen[key][1]) != os.path.realpath(fp):
+            out.append((seen[key][0], seen[key][1], u, fp))
+            continue
+        seen.setdefault(key, (u, fp))
+    return out
+
+
+def _route_owner_message(directory, clashes):
+    lines = []
+    for u0, f0, u1, f1 in clashes:
+        r0, r1 = os.path.relpath(f0, str(directory)), os.path.relpath(f1, str(directory))
+        what = f"the route {u0}" if u0 == u1 else f"the routes {u0} and {u1}, which answer the same requests,"
+        lines.append(f"    {what}\n        {r0}\n        {r1}")
+    return ("Two files claim one route:\n" + "\n".join(lines) + "\n\n  A route answers from one file. This "
+            "happens when a handler's `at` path (which wins over the filename) lands on a path another file "
+            "already owns, or two `at` paths differ only in a parameter's name. Change one of the `at` paths, "
+            "or rename a file, so each route has a single owner.")
+
+
 def _runtime_route_message(directory, clashes):
     lines = "\n".join(f"    {os.path.relpath(p, str(directory))} would answer at {u}" for p, u in clashes)
     return (f"These pages are answered by the runtime's own health checks, which come ahead of every page, "
@@ -4754,16 +5177,9 @@ def _cmd_serve_directory(args, directory, verbose=False):
     # would deploy with one route dead and no word. Refuse at startup, naming both files. (A file
     # legitimately declaring the same path more than once collapses to one route -- only DIFFERENT
     # files colliding is refused.)
-    _by_url = {}
-    for _u, _fp in mho_files:
-        if _u in _by_url and os.path.realpath(_by_url[_u]) != os.path.realpath(_fp):
-            _die(f"Two files claim the route {bold(_u)}:\n"
-                 f"    {os.path.relpath(_by_url[_u], str(directory))}\n"
-                 f"    {os.path.relpath(_fp, str(directory))}\n\n"
-                 f"  A route answers from one file. This happens when a handler's `at` path (which "
-                 f"wins over the filename) lands on a path another file already owns. Change one of "
-                 f"the `at` paths, or rename a file, so each route has a single owner.", exit_code=1)
-        _by_url.setdefault(_u, _fp)
+    _owners = _route_owner_clashes(mho_files)
+    if _owners:
+        _die(_route_owner_message(directory, _owners), exit_code=1)
     # Collapse a file's repeated identical path to a single route entry.
     mho_files = list(dict.fromkeys(mho_files))
 
@@ -4787,7 +5203,11 @@ def _cmd_serve_directory(args, directory, verbose=False):
     # start naming each one, exactly as `mio serve file.mho` refuses a file that does not load.
     failures = {}
 
-    def _load_failed(filepath, lines, reason):
+    failure_kinds = set()       # what a host branches on, when a file did not load (mohio_abi)
+
+    def _load_failed(filepath, lines, reason, kind="check_failed"):
+        # A failure no exception names (a parse or check error in the file itself) is the app's own error.
+        failure_kinds.add(kind if kind is not None else "check_failed")
         failures.setdefault(os.path.realpath(filepath), (filepath, [], reason))[1].extend(
             ln for ln in lines if ln)
 
@@ -4800,7 +5220,7 @@ def _cmd_serve_directory(args, directory, verbose=False):
             from mohio_ai import AnthropicAiRuntime
             ai = _construct_ai_runtime(args.api_key, verbose, path=directory)
         except ImportError:
-            _die("Anthropic SDK not installed. Run: pip install anthropic")
+            _die("Anthropic SDK not installed. Run: pip install anthropic", failure="missing_dependency")
         except RuntimeError as e:
             # A missing key raises RuntimeError. Without this the traceback escapes
             # and directory mode looks like a compiler crash, while single-file serve
@@ -4817,6 +5237,7 @@ def _cmd_serve_directory(args, directory, verbose=False):
     # interpreter for all of a file's routes that single-file serve has always used.
     _compiled = {}
     _verdicts_reused, _verdicts_rebuilt = [], []
+    _app_warnings = {}
     for url_path, filepath in mho_files:
         _prior = _compiled.get(os.path.realpath(filepath))
         if _prior is not None:
@@ -4853,7 +5274,8 @@ def _cmd_serve_directory(args, directory, verbose=False):
                     _errt = _Tee(sys.stderr)
                     try:
                         with _ctxl.redirect_stdout(_buf), _ctxl.redirect_stderr(_errt):
-                            tree, ctx = _parse_and_validate(source, filepath, verbose=False)
+                            tree, ctx = _parse_and_validate(source, filepath, verbose=False,
+                                                            count_warnings=False)
                     except SystemExit:
                         _said = _buf.getvalue()
                         print(_said, end='')
@@ -4907,6 +5329,15 @@ def _cmd_serve_directory(args, directory, verbose=False):
                                  f"{len(ctx.errors)} error(s)")
                     _compiled[os.path.realpath(filepath)] = ('failed', len(ctx.errors))
                     continue
+                # ONE COUNT FOR THE APP (T2-SUBPARSE-WARNING-COUNTS-UNMERGED): every page inherits its journey,
+                # so a line per page counted the journey's warning once per page. Each finding is kept once, by
+                # the file and line it is written on, and the app's one count is printed after every page.
+                for _w in ctx.warnings:
+                    _wl = getattr(_w, 'line', None)
+                    _app_warnings.setdefault(
+                        (getattr(_wl, 'file', None) or os.path.realpath(filepath), int(_wl or 0),
+                         str(getattr(_w, 'message', _w)).splitlines()[0] if str(getattr(_w, 'message', _w)) else ''),
+                        _w)
             finally:
                 _vkept = _verdict_close(filepath, str(directory), _vrec, _vsegs, ctx, program)
                 if _vkept:
@@ -4914,6 +5345,11 @@ def _cmd_serve_directory(args, directory, verbose=False):
                           file=sys.stderr)
             interp = _cli_interpreter(ai, verbose, filepath, args, serving=True)
             interp.run_declarations(program)
+            # GIVEN BACK PAGE BY PAGE, not only once every page has started: the pages of a directory
+            # share one driver pool per database (T1-SERVE-DIRECTORY-POOL-PER-PAGE), so a startup thread
+            # that kept every page's lease until the end would need a connection per page from a pool
+            # sized for the process, and the page past MOHIO_DB_POOL_MAX would wait out the pool timeout.
+            _release_boot_leases([interp])
             programs[url_path] = program
             interps[url_path] = interp
             _compiled[os.path.realpath(filepath)] = (program, interp)
@@ -4945,9 +5381,11 @@ def _cmd_serve_directory(args, directory, verbose=False):
             print(f"  {green('v')}  {url_path}")
         except Exception as e:
             print(f"  {red('x')}  {url_path} -- {e}")
-            _load_failed(filepath, [getattr(e, 'line', None)], _first_line(e))
+            _load_failed(filepath, [getattr(e, 'line', None)], _first_line(e), _failure_kind(e))
             _compiled[os.path.realpath(filepath)] = ('failed', 1)
 
+    if _app_warnings and '--json' not in sys.argv:
+        print(yellow(f"  {len(_app_warnings)} warning(s) -- run mio check for details"))
     for _vf, _vwhy in _verdicts_rebuilt:
         print(f"  {dim('Verdict for ' + _vf + ' rebuilt: ' + _vwhy)}")
     if _verdicts_reused:
@@ -4974,7 +5412,8 @@ def _cmd_serve_directory(args, directory, verbose=False):
                  f"the rest would answer for routes these files declare with something else.\n"
                  + "\n".join(_listed)
                  + "\n  Run `mio check` on each, correct what it reports, and start `mio serve` again."
-                 + _also, exit_code=1)
+                 + _also, failure=next((k for k in ("missing_dependency", "db_failure") if k in failure_kinds),
+                                       "check_failed"))
         for _u, _fp in mho_files:
             _f = failures.get(os.path.realpath(_fp))
             if _f:
@@ -4987,7 +5426,7 @@ def _cmd_serve_directory(args, directory, verbose=False):
         print(f"  {dim('This clears only when every file loads. Run `mio check` on each.')}\n")
 
     if not programs:
-        _die("No files compiled successfully.")
+        _die("No files compiled successfully.", failure="check_failed")
 
     # AUTHORED-DATA SEED CONVENTION (T0-DATA-DEPLOY, authored half). An application ships its AUTHORED
     # data -- the lookup and configuration rows that ARE the application, versioned with its code --
@@ -5068,7 +5507,8 @@ def _cmd_serve_directory(args, directory, verbose=False):
         # building the real server is a fault to report, never a reason to serve something else.
         _die(f"The directory server failed to start ({type(e).__name__}: {e}), so nothing is "
              f"served. If a package is missing, install it (`pip install fastapi uvicorn`); "
-             f"otherwise this is a Mohio fault worth reporting with the line above.", exit_code=1)
+             f"otherwise this is a Mohio fault worth reporting with the line above.", exit_code=1,
+             failure=_failure_kind(e))
     else:
         # create_multi_app built the app but nothing launched it -- the directory
         # branch fell through and the process exited, so `mio serve <dir>` never
@@ -5077,9 +5517,11 @@ def _cmd_serve_directory(args, directory, verbose=False):
         try:
             import uvicorn
         except ImportError:
-            _die("uvicorn not installed. Run: pip install uvicorn")
+            _die("uvicorn not installed. Run: pip install uvicorn", failure="missing_dependency")
         _start_anchor_timer()       # off unless MOHIO_AUDIT_ANCHOR_INTERVAL is set; refuses before listening
         _sock = _bind_serve_socket(args.host, args.port)
+        args.port = _packaged_port(args, _sock, args.port)
+        app = _packaged_app(args, app, args.port, interps.values())
         print(f"\n  {green('v')}  {len(programs)} routes loaded")
         print(f"  {bold('Listening on')}  http://{args.host}:{args.port}")
         print(f"  {bold('Health')}        http://{args.host}:{args.port}/mio/health")
@@ -5087,8 +5529,79 @@ def _cmd_serve_directory(args, directory, verbose=False):
         from mohio_server import install_log_timestamps
         install_log_timestamps()     # every log line from here starts with its UTC time (unit D)
         _release_boot_leases(interps.values())   # startup ran on this thread; requests do not
-        _run_on_bound_socket(app, _sock, args.host, args.port)
+        _run_on_bound_socket(app, _sock, args.host, args.port, getattr(args, '_listening_line', None))
 
+
+
+def _packaged_launch(args):
+    """`mio serve --packaged`: a packaged desktop app's runtime (DESIGN-local-auth-packaged-apps-2026-11-17).
+
+    Loopback only, on a random port nothing else can guess, and the launch token read from the first line of
+    stdin, where only the host that started this process can write. It is kept in memory for this launch:
+    never in the environment, an argument, a file or a log line. With --dev the token is not asked for and a
+    banner says the door is open."""
+    if not getattr(args, 'packaged', False):
+        return
+    if args.host not in ('127.0.0.1', 'localhost'):
+        _die(f"mio serve --packaged listens on 127.0.0.1 only, so another machine can never reach the app, and "
+             f"--host {args.host} asks for another address. Remove --host.")
+    if any(a in ('--port', '-p') or a.startswith('--port=') for a in sys.argv[1:]):
+        _die("mio serve --packaged picks a random port for each launch, so no other program can find the app "
+             "at a well-known one, and --port asks for a fixed one. Remove --port; the address it picks is "
+             "printed for the host on a line of its own once it listens.")
+    args.host, args.port = '127.0.0.1', 0
+    if getattr(args, 'dev', False):
+        args._owner_token = None
+        return
+    import threading
+    got = []
+    t = threading.Thread(target=lambda: got.append(sys.stdin.readline()), daemon=True)
+    t.start()
+    t.join(30)
+    if not got:
+        _die("mio serve --packaged waited 30 seconds for the launch token on the first line of stdin, and "
+             "nothing arrived. The host writes it there as soon as it starts the runtime, then keeps stdin "
+             "open. To serve without it while you build, use mio serve --dev.", failure="timeout")
+    from mohio_local_auth import check_launch_token, LaunchTokenInvalid
+    try:
+        args._owner_token = check_launch_token(got[0])
+    except LaunchTokenInvalid as e:
+        _die(str(e), failure="denied")
+
+
+def _packaged_port(args, sock, port):
+    """The port this launch actually holds: the one the system picked under --packaged, or for `--port 0`.
+
+    `--port 0` asks the system for a free port, and the socket bound one, but the banner said `Listening on
+    http://127.0.0.1:0`, an address nothing can reach (found 2026-11-23 removing the test port race: a caller that
+    lets serve pick has no other way to learn the port, and a port picked first and handed over can be taken in
+    between). The banner now names the port that is really held."""
+    if getattr(args, 'packaged', False) or not port:
+        return sock.getsockname()[1]
+    return port
+
+
+def _packaged_app(args, app, port, interps):
+    """Under --packaged, the app behind the local-owner gate, and the line the host reads to find it."""
+    if not getattr(args, 'packaged', False):
+        return app
+    from mohio_abi import LISTENING_LINE
+    token = getattr(args, '_owner_token', None)
+    if token is None:
+        bar = "!" * 78
+        print(f"\n  {red(bar)}\n  {red('LOCAL OWNER CHECK IS OFF (--dev).')} Any program on this machine can "
+              f"read and write this app\n  at http://127.0.0.1:{port}. A packaged app never runs like this; "
+              f"drop --dev to require the launch token.\n  {red(bar)}\n", file=sys.stderr, flush=True)
+        args._listening_line = f"{LISTENING_LINE} http://127.0.0.1:{port}"
+        return app
+    from mohio_local_auth import LocalOwnerGate, OWNER_ACTOR
+    for _it in interps:
+        if _it is not None:
+            _it._local_owner_actor = OWNER_ACTOR   # every request that reaches it is the owner's
+    # Printed by _run_on_bound_socket once the server is serving, never before: a host that acts on the
+    # line (sends a request, or a stop signal) must find a server that can answer it.
+    args._listening_line = f"{LISTENING_LINE} http://127.0.0.1:{port}"
+    return LocalOwnerGate(app, token, port)
 
 
 def _bind_serve_socket(host, port):
@@ -5118,7 +5631,7 @@ def _bind_serve_socket(host, port):
         sock.close()
         if e.errno == errno.EADDRINUSE or getattr(e, "winerror", None) == 10048:
             _die(f"port {port} is already in use on {host}, so mio serve cannot listen there. "
-                 f"Stop the program using it, or pick another port: mio serve <app> --port {port + 1}")
+                 f"Stop the program using it, or pick another port: mio serve <app> --port {port + 1}", failure="port_in_use")
         _die(f"mio serve cannot listen on {host}:{port}: {e.strerror or e}. "
              f"Pick another port with --port, or another host with --host.")
     return sock
@@ -5144,16 +5657,40 @@ def _release_boot_leases(interps):
             _rel()
 
 
-def _run_on_bound_socket(app, sock, host, port):
+def _run_on_bound_socket(app, sock, host, port, listening_line=None):
     """Run the app on the socket `_bind_serve_socket` already bound: the same uvicorn settings
-    `uvicorn.run` used, minus the bind it can no longer get wrong."""
+    `uvicorn.run` used, minus the bind it can no longer get wrong.
+
+    THE STOP SIGNAL (CP-007): SIGTERM, and CTRL_BREAK on Windows, shut the server down gracefully and the
+    process exits 0. uvicorn stops on either and then raises the signal again, which on Windows ended the
+    process with status 3 (the usage code); the handler below takes that second raise, so a stop the host
+    asked for is a success. `listening_line`, for a host, is printed once the server is serving."""
+    import signal as _signal
+    import threading as _threading
+    import time as _time
     import uvicorn
+    from mohio_abi import EXIT_CODES
     # THE EVENT LOOP GETS ITS TURN DURING A BUSY HANDLER (Option B). A handler now runs in a worker
     # thread, and pure interpreter work holds the GIL, so at Python's default 5 ms switch interval the
     # loop answered /health 0.41 to 0.45 s late during a 4.5 s handler. At 0.5 ms it answered in 0 to
     # 10 ms, and the handler took no longer (measured through `mio serve`, three runs each).
     sys.setswitchinterval(0.0005)
-    uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning")).run(sockets=[sock])
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
+    stopped = []
+    for _name in ("SIGTERM", "SIGBREAK"):
+        _sig = getattr(_signal, _name, None)
+        if _sig is not None:
+            _signal.signal(_sig, lambda signum, frame: stopped.append(signum))
+    if listening_line:
+        def _announce():
+            while not server.started and not server.should_exit:
+                _time.sleep(0.02)
+            if server.started:
+                print(listening_line, flush=True)
+        _threading.Thread(target=_announce, daemon=True).start()
+    server.run(sockets=[sock])
+    if stopped:
+        sys.exit(EXIT_CODES["ok"])
 
 
 def cmd_serve(args):
@@ -5162,6 +5699,10 @@ def cmd_serve(args):
     Parses, validates, and transforms once at startup.
     Handles all requests with a persistent interpreter instance.
     """
+    # The MOHIO_FAILURE line (mohio_abi): for the host under --packaged, and for any program reading stderr
+    # through a pipe. A person at a terminal reads the prose alone.
+    _STRUCTURED_FAILURES[0] = bool(getattr(args, 'packaged', False)) or not sys.stderr.isatty()
+    _packaged_launch(args)       # --packaged: the host's launch token from stdin, a random port; else nothing
     filename = args.file
     port     = args.port
     host     = args.host
@@ -5227,19 +5768,20 @@ def cmd_serve(args):
             _verdict_replay(_vhit, "validate")
         else:
             with _verdict_stage(_vsegs, "validate"):
-                tree, ctx = _parse_and_validate(source, filename, verbose=False)
+                tree, ctx = _parse_and_validate(source, filename, verbose=False, count_warnings=False)
             _vsegs["warnings_at_validate"] = len(ctx.warnings)
 
         if ctx.errors:
+            _structured_failure("check_failed", f"{filename} has {len(ctx.errors)} error(s), so the app is "
+                                f"not started. Run mio check {filename} for each one.")
             print(f"\n  {red('x')} Build failed -- fix errors before serving:\n")
             for e in ctx.errors:
                 _print_compile_error(e, source, filename)
             sys.exit(1)
 
-        # The start-up warning count is printed once, by _parse_and_validate above (replayed with
-        # the validate stage on a reused verdict), the same line `mio run` prints. serve printed it
-        # a second time here, so every warning count at start-up appeared twice. `serve` has no
-        # `--json` flag, so _parse_and_validate's own line always prints for it.
+        # The start-up warning count is printed once, after the scans below, the same line `mio run`
+        # prints (T1-START-WARNING-COUNT-OMITS-SCANS). serve once printed it twice; validation then
+        # printed it before the scans, so it left out every scan warning.
 
         # -- AST transform -----------------------------------------
         if _vhit is not None:
@@ -5255,7 +5797,7 @@ def cmd_serve(args):
                     program = _apply_journey(program, filename, verbose=verbose)
                 print(f"  {dim('Transformed --')} {len(program.statements)} top-level statements")
             except Exception as e:
-                _die(f"Transform failed: {e}")
+                _die(f"Transform failed: {e}", failure="check_failed")
 
         # -- Layer 3: whole-program scanners on the assembled program ---------------
         # Same single door as run/check. Without this, a Layer-3 error (e.g. a field typed with an
@@ -5280,7 +5822,10 @@ def cmd_serve(args):
                     _print_compile_error(e, source, filename)
                 print(red(f"  {len(ctx.errors)} error(s) -- run `mio check {filename}` "
                           f"for the full report.\n"))
+                _structured_failure("check_failed", f"{filename} has {len(ctx.errors)} error(s), so the app "
+                                    f"is not started. Run mio check {filename} for each one.")
                 sys.exit(1)
+        _report_start_warnings(ctx, len(ctx.warnings), source, filename)
     finally:
         _vkept = _verdict_close(filename, None, _vrec, _vsegs, ctx, program)
     if _vkept:
@@ -5298,7 +5843,7 @@ def cmd_serve(args):
                 ai = _construct_ai_runtime(args.api_key, verbose, path=filename)
                 print(f"  {dim('AI runtime:')} Anthropic API ({ai._model})")
             except ImportError:
-                _die("Anthropic SDK not installed. Run: pip install anthropic")
+                _die("Anthropic SDK not installed. Run: pip install anthropic", failure="missing_dependency")
             except RuntimeError as e:
                 _die(str(e))
         else:
@@ -5320,13 +5865,13 @@ def cmd_serve(args):
         _webhook_startup_rotation_gate(program, interp)
 
     except Exception as e:
-        _die(f"Interpreter setup failed: {e}")
+        _die(f"Interpreter setup failed: {e}", failure=_failure_kind(e))
 
     # -- Build server ------------------------------------------
     try:
         from mohio_server import MohioServer, create_app
     except ImportError:
-        _die("mohio_server.py not found in compiler directory.")
+        _die("mohio_server.py not found in compiler directory.", failure="missing_dependency")
 
     # Static files are served from the APP's directory, never the compiler's.
     server = MohioServer(program, interp, verbose=verbose,
@@ -5356,8 +5901,10 @@ def cmd_serve(args):
     try:
         import uvicorn  # noqa: F401  -- checked before the bind, so a missing package says so first
     except ImportError:
-        _die("uvicorn not installed. Run: pip install uvicorn")
+        _die("uvicorn not installed. Run: pip install uvicorn", failure="missing_dependency")
     _sock = _bind_serve_socket(host, port)
+    port = _packaged_port(args, _sock, port)
+    app = _packaged_app(args, app, port, [interp])
     print(f"\n  {green('v')}  Server ready")
     print(f"  {bold('Listening on')}  http://{host}:{port}")
     # No `API docs` line: the banner advertised /mio/docs, a route the server has never had, so
@@ -5369,7 +5916,7 @@ def cmd_serve(args):
         from mohio_server import install_log_timestamps
         install_log_timestamps()     # every log line from here starts with its UTC time (unit D)
         _release_boot_leases([interp])   # startup ran on this thread; requests do not
-        _run_on_bound_socket(app, _sock, host, port)
+        _run_on_bound_socket(app, _sock, host, port, getattr(args, '_listening_line', None))
     except KeyboardInterrupt:
         print(f"\n\n  {dim('Server stopped.')}\n")
 
@@ -5706,7 +6253,15 @@ def cmd_walk(args):
 
     from mohio_interpreter import MohioInterpreter, MockAiRuntime
     interp = _cli_interpreter(MockAiRuntime(), False, str(path), args)
-    interp.run_declarations(program)
+    # A refusal while the declarations run (a connect that cannot open, a shape the database
+    # contradicts) is the program's own error, said as one with its line and fix. It reached the
+    # catch-all and read "Internal error ... unexpected _Raise".
+    from mohio_interpreter import MohioRuntimeError, _Raise
+    try:
+        interp.run_declarations(program)
+    except (MohioRuntimeError, _Raise) as e:
+        _print_runtime_error(e, str(path), source)
+        sys.exit(1)
     interp.shown = []
 
     # Run the file first so the stages hold real values. A walk of a program that has never run
@@ -5765,8 +6320,16 @@ _CHECK_NOTES = [
 _SHARED_FINDINGS = {}
 
 
-def _finding_key(f):
-    return (str(getattr(f, 'message', '') or f), getattr(f, 'line', 0) or 0)
+def _finding_key(f, home):
+    """A finding is its message at one line of one FILE. `home` is the file a line with no file of its
+    own belongs to: the journey for the journey's own check, the page for the page's. A page's line N
+    and its journey's line N are two lines, so a page finding is inherited only when it is on the
+    journey's line (mohio_ast.SourceLine). A finding with no line (0) is about the whole program and
+    has no file: it matches the journey's same finding as it always did."""
+    from mohio_ast import _source_file_key
+    ln = getattr(f, 'line', 0) or 0
+    where = (getattr(ln, 'file', None) or home) if int(ln) else None
+    return (str(getattr(f, 'message', '') or f), _source_file_key(where) if where else None, int(ln))
 
 
 def _inherited_journey_files(page_path):
@@ -5828,16 +6391,113 @@ def _split_inherited_findings(filename, ctx, args):
             continue
         for kind, lst in (('w', info['warnings']), ('e', info['errors'])):
             for f in lst:
-                owners.setdefault((kind,) + _finding_key(f), jp)
+                owners.setdefault((kind,) + _finding_key(f, jp), jp)
     own_w, own_e, inherited = [], [], []
     for kind, lst, own in (('w', ws, own_w), ('e', es, own_e)):
         for f in lst:
-            jp = owners.get((kind,) + _finding_key(f))
+            jp = owners.get((kind,) + _finding_key(f, filename))
             if jp is None:
                 own.append(f)
             else:
                 inherited.append((jp, kind, f))
     return own_w, own_e, inherited
+
+
+class _OrderedTee:
+    """A stream that writes through and keeps each piece with the stream it went to, in one list shared
+    by stdout and stderr, so a kept verdict's output is shown again in the order it was first written."""
+
+    def __init__(self, real, name, kept):
+        self.real, self.name, self.kept = real, name, kept
+
+    def write(self, text):
+        self.kept.append((self.name, text))
+        return self.real.write(text)
+
+    def flush(self):
+        return self.real.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def _verdict_shape(payload):
+    """What a page's verdict SAYS, for the cache's verify mode: every finding by kind, message, file, line,
+    hint and code, the JSON document, the printed output and the exit status."""
+    def one(w):
+        ln = getattr(w, 'line', None)
+        return (type(w).__name__, str(getattr(w, 'message', w)), str(ln), getattr(ln, 'file', None),
+                str(getattr(w, 'hint', '') or ''), str(getattr(w, 'code', '') or ''))
+    info = payload.get('info') or {}
+    return (repr([one(w) for w in info.get('warnings', [])]), repr([one(w) for w in info.get('errors', [])]),
+            repr([one(w) for w in info.get('own_warnings', [])]), repr([one(w) for w in info.get('own_errors', [])]),
+            repr([(jp, k, one(w)) for (jp, k, w) in info.get('inherited', [])]),
+            repr([(one(w), r, ln) for (w, r, ln) in info.get('suppressed', [])]),
+            info.get('source'), info.get('n_lines'), json.dumps(payload.get('docs'), sort_keys=True, default=str),
+            repr(payload.get('out')), payload.get('rc'))
+
+
+def _check_one_kept(f, args, collected, failed, _cc, cmode, copts):
+    """One page of a folder check, answered from its kept verdict when nothing it was built from has
+    changed, else checked in full with every read recorded and its verdict kept (mohio_check_cache).
+    `verify` checks in full every time and refuses if the kept verdict differs from the one just built."""
+    entry, _why = _cc.load(f, copts)
+    if _why:
+        _CHECK_KEPT['rebuilt'].append((f, _why))
+    docs = getattr(args, '_json_docs', None)
+    if entry is not None and cmode == 'on':
+        _CHECK_KEPT['reused'] += 1
+        for name, text in entry['out']:
+            (sys.stdout if name == 'out' else sys.stderr).write(text)
+        if entry['info'] is not None:
+            collected[f] = entry['info']
+        if isinstance(docs, list):
+            docs.extend(entry['docs'])
+        if entry['rc'] not in (0, None):
+            failed.append(f)
+        return
+    kept = []
+    n_docs = len(docs) if isinstance(docs, list) else 0
+    rc = 0
+    _out, _err = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = _OrderedTee(_out, 'out', kept), _OrderedTee(_err, 'err', kept)
+    try:
+        with _cc.record() as deps:
+            try:
+                cmd_check(args)
+            except SystemExit as e:
+                rc = e.code
+    finally:
+        sys.stdout, sys.stderr = _out, _err
+    if rc not in (0, None):
+        failed.append(f)
+    info = collected.get(f)
+    payload = {'info': info, 'docs': list(docs[n_docs:]) if isinstance(docs, list) else [],
+               'out': kept, 'rc': rc}
+    if entry is not None and cmode == 'verify' and _verdict_shape(entry) != _verdict_shape(payload):
+        _die(f"the check cache kept a verdict for {f} that differs from the one just built, so a page "
+             f"could have been answered from a stale record. This is a Mohio fault in the cache's key, "
+             f"not in the program: report it with the page. MOHIO_CHECK_CACHE=off checks without it.",
+             exit_code=1)
+    # Only a verdict with no error, and none that read today's date, is ever kept.
+    if (rc in (0, None) and info is not None and not info.get('errors') and deps.uncacheable is None):
+        _cc.store(f, copts, deps, payload)
+
+
+_CHECK_KEPT = {'reused': 0, 'rebuilt': []}
+
+
+def _say_check_kept(n_pages, rel):
+    """One line: how many pages were answered from a kept verdict, and which kept verdicts were rebuilt
+    and why. It starts `[mio check]`, like the check's other notes."""
+    reused, rebuilt = _CHECK_KEPT['reused'], _CHECK_KEPT['rebuilt']
+    if not reused and not rebuilt:
+        return
+    line = f"  [mio check] {reused} of {n_pages} page(s) answered from a kept verdict"
+    if rebuilt:
+        shown = '; '.join(f"{rel(f).replace(chr(92), '/')} ({why})" for f, why in rebuilt[:5])
+        line += f"; checked again: {shown}" + (f"; and {len(rebuilt) - 5} more" if len(rebuilt) > 5 else '')
+    print(line + ". MOHIO_CHECK_CACHE=off checks every page in full.")
 
 
 def _check_many(files, args, rel):
@@ -5850,6 +6510,7 @@ def _check_many(files, args, rel):
 
     Returns (collected, failed, n_warn, n_err, n_shared, advisory), `advisory` being
     _advisory_counts over exactly the warnings counted into n_warn."""
+    global _PAGE_NAMES_KEPT
     import random
     print(f"  [mio check] {random.choice([m for m in _CHECK_NOTES if '{n}' not in m])}")
     def _depth(f):
@@ -5859,6 +6520,13 @@ def _check_many(files, args, rel):
     collected, failed = {}, []
     saved_all = getattr(args, 'all', False)
     args.all = False
+    _PAGE_NAMES_KEPT = {}            # one answer per folder and journey for this run of files
+    import mohio_check_cache as _cc
+    import mohio_reachability  # noqa: F401 -- registers the facts a kept verdict's questions are asked of
+    _cmode = _cc.mode()
+    _copts = _cc.options_digest(args, _CHECK_TARGET[0]) if _cmode != 'off' else None
+    _cc.forget_run()
+    _CHECK_KEPT['reused'], _CHECK_KEPT['rebuilt'] = 0, []
     for i, f in enumerate(ordered, 1):
         print(f"  [{i}/{len(ordered)}] {rel(f).replace(chr(92), '/')}", flush=True)
         memo = _SHARED_FINDINGS.get(os.path.realpath(f))
@@ -5867,13 +6535,19 @@ def _check_many(files, args, rel):
             continue
         args.file = f
         args._collect_into = collected
-        try:
-            cmd_check(args)
-        except SystemExit as e:
-            if e.code not in (0, None):
-                failed.append(f)
+        if _cmode == 'off':
+            try:
+                cmd_check(args)
+            except SystemExit as e:
+                if e.code not in (0, None):
+                    failed.append(f)
+        else:
+            _check_one_kept(f, args, collected, failed, _cc, _cmode, _copts)
         if f in collected and os.path.basename(f) == 'journey.mho':
             _SHARED_FINDINGS[os.path.realpath(f)] = collected[f]
+    _PAGE_NAMES_KEPT = None          # kept only while this run's files are read (_names_in_pages_under)
+    if _cmode != 'off':
+        _say_check_kept(len(ordered), rel)
     args._collect_into = None
     args.all = saved_all
 
@@ -6037,6 +6711,15 @@ def cmd_check(args):
     # crashed with IsADirectoryError.
     if path.is_dir():
         import os as _os
+        # A FOLDER'S `--json` IS ONE DOCUMENT (CP-005, found 2026-11-18): it wrote progress lines and one
+        # object per file to stdout, which no reader could parse, and the app-level findings were plain
+        # text. The text a folder check prints goes to stderr; each file's object is collected; stdout
+        # carries one document, written where the folder's verdict is.
+        _json_folder = bool(getattr(args, 'json', False))
+        _real_stdout = sys.stdout
+        if _json_folder:
+            args._json_docs = []
+            sys.stdout = sys.stderr
         mho = []
         for _root, _dnames, _fnames in _os.walk(str(path)):
             _dnames[:] = [d for d in _dnames if not d.startswith('.')]
@@ -6097,6 +6780,25 @@ def cmd_check(args):
             print(f"\n  {red('x')}  " + _runtime_route_message(path, _clashes).replace("\n", "\n  "))
             n_distinct_err += len(_clashes)
             failed = list(failed) + [p for p, _u in _clashes if p not in failed]
+        # Two files claiming one route, or one route shape, refuse here as `mio serve` refuses them.
+        _owners = _route_owner_clashes(_page_routes(path, mho))
+        if _owners:
+            print(f"\n  {red('x')}  " + _route_owner_message(path, _owners).replace("\n", "\n  "))
+            n_distinct_err += len(_owners)
+            failed = list(failed) + [f for _u0, _f0, _u1, f in _owners if f not in failed]
+        # THE APP MANIFEST (CP-003): mio.app.json at the folder's root, against its published schema and
+        # against what the app's own code uses. A folder with no manifest is not packaged; nothing runs.
+        _mf_errors, _mf_warnings = _app_manifest_findings(path, mho + private, _rel)
+        if not _json_folder:
+            from mohio_transformer import diagnostic_link as _mf_link
+            for _e in _mf_errors:
+                print(f"\n  {red('x')}  {_e['message']}\n     {dim('see ' + _mf_link(_e['code']))}")
+            for _w in _mf_warnings:
+                print(f"\n  {yellow('!')}  {_w['message']}\n     {dim('see ' + _mf_link(_w['code']))}")
+        n_distinct_err += len(_mf_errors)
+        n_distinct_warn += len(_mf_warnings)
+        if _mf_errors:
+            failed = list(failed) + [str(path / 'mio.app.json')]
 
         private_failed = []
         for f in sorted(private):
@@ -6107,7 +6809,7 @@ def cmd_check(args):
             # reported as the file's fault.
             try:
                 _parse_and_validate(Path(f).read_text(encoding="utf-8-sig"), f,
-                                    verbose=False)
+                                    verbose=False, count_warnings=False)
             except SystemExit as e:
                 if e.code not in (0, None):
                     private_failed.append(f)
@@ -6122,6 +6824,28 @@ def cmd_check(args):
         # leave the reader to count. `n_distinct_*` counts each finding once (a journey-declared one
         # counted at the journey, not per page).
         n_distinct_err += len(private_failed)   # an include target that will not parse is an error too
+        if _json_folder:
+            import json as _json
+            _app_errors = (
+                [dict(code="route_shadowed_by_runtime", line=0, file=_rel(p),
+                      message=f"{_rel(p)} would answer at {u}, a path the runtime answers itself, so it is never served.")
+                 for p, u in _clashes]
+                + [dict(code="route_claimed_twice", line=0, file=_rel(f1),
+                        message=f"{_rel(f0)} and {_rel(f1)} claim one route ({u0}, {u1}), so neither can be chosen.")
+                   for u0, f0, u1, f1 in _owners]
+                + [dict(code="include_does_not_parse", line=0, file=_rel(f),
+                        message=f"the include target {_rel(f)} does not parse.") for f in private_failed]
+                + _mf_errors)
+            from mohio_transformer import diagnostic_entry, diagnostic_link
+            for _e in _app_errors + _mf_warnings:
+                _entry = diagnostic_entry(_e["code"])
+                if _entry is not None:
+                    _e.update({"class": _entry["class"], "link": diagnostic_link(_e["code"])})
+            _passed = not failed and not private_failed
+            sys.stdout = _real_stdout
+            print(_json.dumps({"app": str(path), "passed": _passed, "files": args._json_docs,
+                               "errors": _app_errors, "warnings": _mf_warnings}, indent=2))
+            sys.exit(0 if _passed else 1)
         print(f"\n  {bold('Summary')}  {dim(str(len(mho)) + ' file(s) checked')} . "
               f"{yellow(str(n_distinct_warn) + ' warning(s)')} . "
               f"{red(str(n_distinct_err) + ' error(s)') if n_distinct_err else dim('0 errors')}")
@@ -6195,8 +6919,9 @@ def cmd_check(args):
     # `_parse_and_validate` reuses the cached PARSE (the tree, keyed on the parse-affecting files)
     # and re-runs the verdict every time, so a scanner change is picked up on a warm check while the
     # 87s parse is still skipped. The whole point of splitting the cache: the parse survives, the
-    # verdict never does.
-    tree, ctx = _parse_and_validate(source, filename, verbose=False)
+    # verdict never does. Check prints its own count once every layer has run, so validation's
+    # partial "run mio check" line is not printed inside mio check (T1-START-WARNING-COUNT-OMITS-SCANS).
+    tree, ctx = _parse_and_validate(source, filename, verbose=False, count_warnings=False)
 
     # Unreachable-code check -- needs the AST (clean statement lists), so it runs
     # here rather than in the Lark-tree validator. Appended after parse/validate so
@@ -6218,8 +6943,15 @@ def cmd_check(args):
         _l12_ctx, _program = _enforce(tree, source=source, filename=filename, scan=False)
         # fold any Layer-2 errors/warnings the fresh ctx found that ours does not already have
         _seen = {str(e) for e in (ctx.errors or [])}
+        # ONE FINDING IS REPORTED ONCE (T2-NOT-CONFIDENT-DOUBLE-MESSAGE): both layers refuse some things, and a
+        # second copy whose words differ from the validator's, under the same code at the same line, was
+        # printed again, so a file with two errors reported three. The same text is the same finding, and
+        # so is the same code at the same line.
+        _seen_at = {((getattr(e, 'code', '') or ''), getattr(e, 'line', 0) or 0)
+                    for e in (ctx.errors or []) if getattr(e, 'code', '')}
         for _e in (_l12_ctx.errors or []):
-            if str(_e) not in _seen:
+            _at = ((getattr(_e, 'code', '') or ''), getattr(_e, 'line', 0) or 0)
+            if str(_e) not in _seen and not (_at[0] and _at in _seen_at):
                 ctx.errors.append(_e)
         if _program is not None:
             _app_root = getattr(args, '_app_root', None)   # the folder a folder check was given
@@ -6457,8 +7189,12 @@ def cmd_check(args):
         output["suppressed"] = [dict(_registered(_err_to_dict(w)), file=_finding_file(w) or filename,
                                      reason=reason, suppressed_at=int(line or 0))
                                 for w, reason, line in getattr(ctx, 'suppressed', [])]
-        print(_json.dumps(output, indent=2))
-        sys.exit(0 if output["passed"] else 1)
+        _docs = getattr(args, '_json_docs', None)
+        if isinstance(_docs, list):
+            _docs.append(output)          # a folder's --json: collected into its one document
+        else:
+            print(_json.dumps(output, indent=2))
+            sys.exit(0 if output["passed"] else 1)
 
     # FOLDER AND --all COLLECT: hand this file's findings back to the aggregator instead of printing
     # them per file. The aggregator reports a finding in shared code ONCE, at the file it is in,
@@ -7298,7 +8034,79 @@ def cmd_sector(args):
         print()
 
 
-AUDIT_ENVELOPE_LABEL = "mohio_audit_envelope + ack"
+AUDIT_ENVELOPE_LABEL = "mohio_audit_envelope + receipt"
+
+_KNOWN_FIELDS = ("finding", "evidence", "reason", "reviewed_by", "reviewed_on")
+
+
+def _apply_known_exceptions(env, path):
+    """`mio audit verify --known FILE`: the reviewed exceptions, an audited allowlist (RULED by Ron 2026-11-28).
+
+    A finding is reviewed only when an entry names it EXACTLY, its words and the fingerprint of the stored rows it
+    is about (`evidence`, printed under each finding), and carries who reviewed it, when, and why. Nothing stored is
+    changed, deleted or written: the finding is still in the database and is still reported, as known and reviewed,
+    instead of failing. A finding no entry names fails as before. An entry whose finding is there but whose rows
+    changed, or whose finding is no longer there at all, fails too, since the evidence it was reviewed against is
+    not what the database holds now. Only the envelope findings can be reviewed; a broken chain never can.
+
+    Moves the reviewed findings out of env['problems'] and answers (reviewed, unmatched): each reviewed finding with
+    its entry, and the entries that no longer match, each with why."""
+    import json as _json
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            doc = _json.load(fh)
+    except Exception as e:
+        _die(f"Could not read the reviewed exceptions in {path}: {e}", exit_code=3)
+    entries = doc.get("exceptions") if isinstance(doc, dict) else None
+    _shape = ('    {"exceptions": [{"finding": "<the finding, as verify prints it>",\n'
+              '                    "evidence": "sha256:<as verify prints it under the finding>",\n'
+              '                    "reason": "<what was found when it was reviewed, and why it stays>",\n'
+              '                    "reviewed_by": "<who>", "reviewed_on": "<date>", "reference": "<optional>"}]}')
+    if not isinstance(entries, list) or not entries:
+        _die(f"{path} holds no reviewed exceptions. It is a JSON object with a list under \"exceptions\", "
+             f"one entry for each reviewed finding:\n{_shape}", exit_code=3)
+    for n, e in enumerate(entries, 1):
+        missing = [k for k in _KNOWN_FIELDS if not (isinstance(e, dict) and isinstance(e.get(k), str) and e[k].strip())]
+        if missing:
+            # AN UNJUSTIFIED ENTRY IS REFUSED WHOLE: an exception nobody explained is a silence, not a review.
+            _die(f"Reviewed exception {n} in {path} has no {', '.join(missing)}. Every entry says which finding it "
+                 f"is, on which rows, who reviewed it, when, and why it stays:\n{_shape}", exit_code=3)
+    problems, evidence = list(env.get("problems") or []), list(env.get("evidence") or [])
+    used = set()
+    kept_p, kept_e, reviewed = [], [], []
+    for text, ev in zip(problems, evidence):
+        hit = next((i for i, e in enumerate(entries) if i not in used and e["finding"] == text
+                    and e["evidence"] == ev), None)
+        if hit is None:
+            kept_p.append(text)
+            kept_e.append(ev)
+        else:
+            used.add(hit)
+            reviewed.append((text, entries[hit]))
+    unmatched = []
+    for i, e in enumerate(entries):
+        if i in used:
+            continue
+        if e["finding"] in problems:
+            unmatched.append((e, "the finding is still there, and the rows it is about are not the rows it was "
+                                 "reviewed on (their fingerprint is now different)"))
+        else:
+            unmatched.append((e, "the finding is no longer reported, so the evidence it was reviewed against is "
+                                 "no longer what the database holds; find out what changed before removing the entry"))
+    env["problems"], env["evidence"] = kept_p, kept_e
+    return reviewed, unmatched
+
+
+def _print_known(reviewed, unmatched, path):
+    """The reviewed findings, said as such, and the entries that no longer match, said as failures."""
+    if reviewed:
+        print(f"  {yellow('!')}  {AUDIT_ENVELOPE_LABEL}  {len(reviewed)} known, reviewed finding(s) from {path}")
+        for text, e in reviewed:
+            print(f"     {text}")
+            print(f"       {dim('reviewed by ' + e['reviewed_by'] + ' on ' + e['reviewed_on'] + ': ' + e['reason'])}")
+    for e, why in unmatched:
+        print(f"  {red('x')}  reviewed exception in {path} does not match: {why}")
+        print(f"     {e['finding']}")
 
 
 # ── Signed audit anchors (`mio audit publish`, `verify-anchors --verify-sig`) ─────────────────
@@ -7492,9 +8300,10 @@ def _anchor_publish(target, key, out_path=None):
     import base64
     _anchor_sink()                      # a sink that may not be used refuses before anything is signed
     shown = _display_target(target)
-    driver = _sniff_driver(target) if "://" in str(target) else "sqlite"
     import contextlib
     try:
+        # Inside the try: a scheme Mohio does not open refuses with the store named (M069).
+        driver = _sniff_driver(target) if "://" in str(target) else "sqlite"
         # The store's own connect notice goes to stderr, so stdout stays the anchors and nothing else.
         with contextlib.redirect_stdout(sys.stderr):
             sink = _make_db_runtime(driver, target, url=target if "://" in str(target) else None)
@@ -7750,9 +8559,10 @@ def cmd_audit(args):
     # really a refusal to look at the database that was named. A url carries its own driver, so
     # it is read either way now, and a plain path still means sqlite exactly as before.
     shown_target = _display_target(target)   # every message names the store without its password
-    driver = _sniff_driver(target) if '://' in str(target) else (
-        'sqlite' if explicit_file else _sniff_driver(target))
     try:
+        # Inside the try: a scheme Mohio does not open refuses with the store named (M069).
+        driver = _sniff_driver(target) if '://' in str(target) else (
+            'sqlite' if explicit_file else _sniff_driver(target))
         sink = _make_db_runtime(driver, target,
                                 url=target if '://' in str(target) else None)
     except Exception as e:
@@ -7784,13 +8594,13 @@ def cmd_audit(args):
         # first write, the log was never created. Refusing to relay because there is no log is
         # refusing exactly when the relay is most needed.
         # The relay is a drain, so it takes the same claim the automatic first-use drain does, to
-        # the same end: two drains must not deliver one owed record twice. Oracle is the only engine
-        # that claims per drain (and so must release here); the session-lock engines hold their claim
-        # for the connection's life, so claiming in this short-lived CLI process would make the relay
-        # refuse whenever an app is running -- hence the Oracle-only guard. If another process holds
-        # it, the owed records are being delivered right now, so there is nothing for this run to do.
-        _oracle = type(sink).__name__ == 'OracleRuntime'
-        if _oracle and not it._claim_relay(sink):
+        # the same end: two drains must not deliver one owed record twice. EVERY ENGINE claims per
+        # drain and hands the claim back (0z1, RULED by Ron 2026-11-27), so the relay claims on every
+        # engine too. It used to claim on Oracle alone, because Postgres and MySQL held theirs for a
+        # connection's life and a relay would have been refused whenever an app was running; with no
+        # claim it delivered beside a live drain. If another process holds it, the owed records are
+        # being delivered right now, so there is nothing for this run to do.
+        if not it._claim_relay(sink):
             print(f"\n  {dim('Another process is draining the trail right now; nothing to do.')}\n")
             return
         try:
@@ -7798,8 +8608,7 @@ def cmd_audit(args):
         except Exception as e:
             _die(f"Could not deliver the owed audit records: {e}", exit_code=3)
         finally:
-            if _oracle:
-                it._release_relay(sink)
+            it._release_relay(sink)
         _other = getattr(it, '_relay_other_app', 0)
         _owed = getattr(it, '_relay_still_owed', 0)
         if delivered or already:
@@ -7843,8 +8652,15 @@ def cmd_audit(args):
     # acknowledgement names the record that delivered its envelope, so a record removed from the end
     # of a log, or a whole log removed, is visible here even when every remaining chain is intact.
     _env = it.verify_audit_envelopes(sink) if action == "verify" else None
+    _known_path = getattr(args, "known", None)
+    if _known_path and action != "verify":
+        _die(f"--known reviews findings of `mio audit verify` only; `{action}` has none to review.", exit_code=3)
+    _reviewed, _unmatched = (_apply_known_exceptions(_env, _known_path) if (_env is not None and _known_path)
+                             else ([], []))
     if not logs and action != "verify-anchors":
-        if _env and _env['problems']:
+        if _unmatched or _reviewed:
+            _print_known(_reviewed, _unmatched, _known_path)
+        if _env and (_env['problems'] or _unmatched):
             # No log is left, and acknowledgements say records were delivered into one: the trail
             # was removed. This used to print "No audit logs found" and exit 0.
             print(f"\n  {red('x')}  No audit logs found in {shown_target}, and "
@@ -8034,14 +8850,24 @@ def cmd_audit(args):
             if info['broken_at']:
                 print(f"     {dim('at audit_id ' + str(info['broken_at']))}")
     if _env and _env['present']:
+        if _reviewed or _unmatched:
+            _print_known(_reviewed, _unmatched, _known_path)
+            failed = failed or bool(_unmatched)
         if _env['problems']:
             failed = True
             print(f"  {red('x')}  {AUDIT_ENVELOPE_LABEL}  INCONSISTENT with the trail")
-            for _p in _env['problems']:
+            for _p, _ev in zip(_env['problems'], _env.get('evidence') or [None] * len(_env['problems'])):
                 print(f"     {_p}")
+                if _ev:
+                    # The fingerprint a reviewed exception names (`--known`), once the finding has been reviewed.
+                    print(f"       {dim('evidence ' + _ev)}")
         else:
             print(f"  {green('v')}  {AUDIT_ENVELOPE_LABEL}  {_env['envelopes']} envelope(s) . "
                   f"{_env['acked']} delivered . {_env['owed']} owed . consistent with the trail")
+            if _env.get('owed_in_trail'):
+                # Counted, not accused: a record lands before its receipt commits, so a removed receipt and a
+                # delivery still finishing look the same here. `mio audit relay` finds the record and writes it.
+                print(f"     {dim(str(_env['owed_in_trail']) + ' already in the trail: the receipt is written by the next delivery or `mio audit relay`')}")
     if action != "head":
         print()
         print(f"  {dim('An intact chain still cannot prove nothing was removed from the END of')}")
@@ -8057,6 +8883,12 @@ def cmd_version(args):
     # language line, `v3.8 -- Phase 1`, beside the 6.0.0 release, so the one command a reader asks
     # "what is this" answered with two versions; and it never said which commit it was. The build
     # stamp is the same one /ping and /mio/health report (mohio_version.BUILD_SHA).
+    if getattr(args, 'json', False):
+        # For a host (CP-007): one document, the same three facts, nothing else on stdout.
+        import json as _json
+        from mohio_version import LANGUAGE_VERSION
+        print(_json.dumps({"version": VERSION, "build": BUILD_SHA, "language": LANGUAGE_VERSION}))
+        return
     print(f"\n  {bold('mio')}  Mohio Language CLI")
     print(f"  Mohio:            {VERSION} (build {BUILD_SHA})")
     print(f"  Grammar:          {GRAMMAR_FILE}")
@@ -8628,6 +9460,8 @@ def build_arg_parser():
     s.add_argument("--seed", default=None, metavar="seed.json")
     s.add_argument("--dev", action="store_true", default=False,
                    help="development: serve the files that load; a file that does not answers 503")
+    s.add_argument("--packaged", action="store_true", default=False,
+                   help="a packaged desktop app: 127.0.0.1 on a random port, every request needs the host's launch token")
 
     # run
     r = sub.add_parser("run", add_help=False)
@@ -8699,7 +9533,8 @@ def build_arg_parser():
     ini.add_argument("--description", default=None)
 
     # version / help
-    sub.add_parser("version", add_help=False)
+    ver = sub.add_parser("version", add_help=False)
+    ver.add_argument("--json", action="store_true", default=False)
     wu = sub.add_parser("warmup", add_help=False)
     wu.add_argument("target", nargs="?", default=None)
     gen = sub.add_parser("generate", add_help=False)
@@ -8750,6 +9585,10 @@ def build_arg_parser():
                      help="Anchors file publish adds its signed anchors to (default: print them)")
     aud.add_argument("--program", default=None,
                      help="The .mho program whose own audit logs the relay may deliver to (for relay)")
+    aud.add_argument("--known", default=None,
+                     help="A JSON file of reviewed envelope findings (for verify): each names a finding exactly, "
+                          "with the evidence fingerprint verify prints, who reviewed it, when and why. A reviewed "
+                          "finding is reported as known instead of failing; anything else still fails")
     sec = sub.add_parser("sector", add_help=False)
     sec.add_argument("file", nargs="?", default=None,
                      help="A .mho file whose sectors to report (omit for the deployment inventory)")
@@ -8789,7 +9628,8 @@ def cmd_test(args):
     path = Path(filename)
     source = _read_source(path, exit_code=3)
 
-    tree, ctx = _parse_and_validate(source, filename, verbose)
+    tree, ctx = _parse_and_validate(source, filename, verbose, count_warnings=False)
+    _at_validate = len(ctx.warnings)
     if ctx.errors:
         for e in ctx.errors:
             _print_compile_error(e, source, filename)
@@ -8811,6 +9651,7 @@ def cmd_test(args):
             for e in ctx.errors:
                 _print_compile_error(e, source, filename)
             sys.exit(1)
+    _report_start_warnings(ctx, _at_validate, source, filename, verbose)
 
     from mohio_interpreter import MohioInterpreter, MockAiRuntime
     ai = _construct_ai_runtime(getattr(args, "api_key", None), verbose) \
@@ -9318,10 +10159,29 @@ def cmd_migrate(args):
                     rewrites = db.bare_decimal_rewrites(table, col)
                     if rewrites:
                         text_plan.append((table, col, rewrites))
-    if not plan and not text_plan:
+    # A DECLARED DATETIME IN THE ONE FORM (0z4, RULED by Ron 2026-11-20): each stored value not in
+    # `YYYY-MM-DDTHH:MM:SS.ffffffZ` is rewritten to it, the step a deployed app is refused at startup without
+    # (_reconcile_datetime_text). A stored value that is not a moment is listed and nothing is changed. A protected
+    # field keeps its form, and an audit relation is never rewritten.
+    from mohio_audit_grades import audit_append_only_refusal as _aaor
+    dt_plan = []
+    for table in sorted(col_types):
+        if _aaor(table, 'mio migrate typed-storage'):
+            continue
+        for col, declared in sorted(col_types[table].items()):
+            if (str(declared or '').lower() == 'datetime' and not it._datetime_is_protected(table, col)
+                    and _migrate_current_type(engine, cur, table, col) is not None):
+                rewrites, not_moments = db.datetime_rewrites(table, col)
+                refusals.extend((table, col, '-', stored, f"not a moment ({n} row(s))") for stored, n in not_moments)
+                if rewrites:
+                    dt_plan.append((table, col, rewrites))
+    if not plan and not text_plan and not dt_plan and not refusals:
         _type_register_unmet(it, set())
         print(f"  {green('v')}  Nothing to migrate: every declared typed column is already typed.\n")
         return
+    for table, col, rewrites in dt_plan:
+        print(f"  {green('v')}  {table}.{col}  {sum(r[2] for r in rewrites)} datetime value(s) stored in the one "
+              f"datetime form (first: {rewrites[0][0]} -> {rewrites[0][1]})")
     for table, col, rewrites in text_plan:
         print(f"  {green('v')}  {table}.{col}  {sum(r[3] for r in rewrites)} decimal value(s) stored as "
               f"the one text each number has (first: {rewrites[0][1]} -> {rewrites[0][2]})")
@@ -9376,6 +10236,18 @@ def cmd_migrate(args):
             'detail': f'{table}.{col}: {rows} decimal value(s) stored as their one text',
         }, ctx)
         print(f"  {green('v')}  rewrote {rows} value(s) in {table}.{col}")
+    for table, col, rewrites in dt_plan:
+        try:
+            db.rewrite_datetimes(table, col, rewrites)
+        except Exception as e:  # noqa: BLE001 -- the runtime's own refusal is the reason reported
+            print(f"  {red('x')}  {table}.{col}: {e}")
+            sys.exit(1)
+        rows = sum(r[2] for r in rewrites)
+        it._audit_event('security_audit_log', {
+            'event': 'datetime_text_migrated', 'table': table, 'field': col,
+            'detail': f'{table}.{col}: {rows} datetime value(s) stored in the one datetime form',
+        }, ctx)
+        print(f"  {green('v')}  rewrote {rows} datetime value(s) in {table}.{col}")
     _type_register_unmet(it, set())
     print()
 
@@ -9411,7 +10283,8 @@ def cmd_schedule(args):
     path = Path(filename)
     source = _read_source(path, exit_code=3)
 
-    tree, ctx = _parse_and_validate(source, filename, verbose)
+    tree, ctx = _parse_and_validate(source, filename, verbose, count_warnings=False)
+    _at_validate = len(ctx.warnings)
     if ctx.errors:
         for e in ctx.errors:
             _print_compile_error(e, source, filename)
@@ -9435,6 +10308,7 @@ def cmd_schedule(args):
                 _print_compile_error(e, source, filename)
             print(red(f"  {len(ctx.errors)} error(s) -- run `mio check {filename}`.\n"))
             sys.exit(1)
+    _report_start_warnings(ctx, _at_validate, source, filename, verbose)
 
     from mohio_interpreter import MohioInterpreter, Context
     it = MohioInterpreter(verbose=verbose)
@@ -9813,6 +10687,16 @@ def main():
     p    = build_arg_parser()
     args = p.parse_args()
 
+    # THE EARLEY CORE SETTING IS READ ON EVERY COMMAND, not only when something parses: a run answered
+    # from the check cache never builds a parser, so a misspelled MOHIO_EARLEY_CORE checked clean there
+    # and was refused only on the next run that parsed.
+    import mohio_earley
+    try:
+        mohio_earley.core_wanted()
+        mohio_earley.layer_wanted()
+    except ValueError as _core_err:
+        _die(str(_core_err), exit_code=2)
+
     # A host that runs `mio serve` for many apps cannot rewrite the command line per
     # app, so MOHIO_AI=1 turns AI on the same way --ai does. Set once, centrally, so
     # every command that reads args.ai sees it.
@@ -9858,6 +10742,10 @@ def main():
     except Exception as e:
         _die_unexpected(e, args.command)
 
+
+
+# The journey spine, answered as the pages are now, for a kept check verdict's questions.
+_check_cache_facts.fact('spine', _spine_now)
 
 if __name__ == "__main__":
     main()

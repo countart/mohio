@@ -39,6 +39,19 @@ import os, sys
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
+# A TREE A CAN-FAIL PROOF HAS MUTATED IS NOT GATED (T2-SUITE-RUNS-ON-MUTATED-TREE, 2026-11-20): the count would be
+# a verdict on code changed on purpose. The runner's check, the one place that reads the proof's lock and record.
+def _refuse_a_mutated_tree():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+    from run_tests import tree_mutation_refusal
+    refusal = tree_mutation_refusal()
+    if refusal:
+        print(refusal)
+        sys.exit(3)
+
+
+_refuse_a_mutated_tree()
+
 from lark import Lark, UnexpectedInput
 
 import mohio_data
@@ -234,12 +247,15 @@ shape Member
     tags    as list NAME
 shape: done
 """)
+    # 0z32 (RULED 2026-12-01): a dotted field name is refused, naming it. The `status.allowed` line
+    # under a `status` field is the allowed-values form and still passes, so the error is the dotted one.
     run("shape_dotted_field", """
 shape Member
+    status as text
     status.allowed active, inactive, suspended
     mfa.verified as boolean default false
 shape: done
-""")
+""", expect="error", error_contains="`mfa.verified` has a dot in its name")
 
     # ── Task — new no-parens form ──────────────────────────────
     run("task_no_params", """

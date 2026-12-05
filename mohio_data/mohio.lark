@@ -373,6 +373,13 @@ DESCRIBE.2:   /describe(?![A-Za-z0-9_])/
 SEND.2:       /send(?![A-Za-z0-9_])/
 ON_PAUSE.3:   "on.pause"   // MioScript debounce: fire once after activity stops
 ON_IDLE.3:    "on.idle"    // MioScript: fire once the WHOLE PAGE has been quiet that long
+// MioScript key events (6.0.5.2, RULED by Ron): `listen for key.press "escape"`, page-wide, or
+// `... on #sel` for keys pressed inside that element. key.press fires once per press; key.hold fires
+// while the key is held, the browser's auto-repeat included; key.release fires when the key is let go.
+// Re-spelled by Ron's ruling (2026-12-03) from key.down / key.up, which are not words.
+KEY_HOLD.3:    "key.hold"
+KEY_RELEASE.3: "key.release"
+KEY_PRESS.3:   "key.press"
 // Dotted response access inside MioScript send branches: result.message, result.error.
 // Scoped to the dotted form so bare `result` used as a NAME elsewhere is untouched.
 RESULT_REF.6: /result\.[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*/
@@ -875,7 +882,12 @@ shape_body: shape_field
 // cannot tell `a, b` from `a.b`: measured, folding both into one rule turned `mfa.verified as
 // boolean` from one field into two and let it past the two-fields-on-one-line guard. Only a
 // comma makes a group, so only the comma alternative is named one.
-shape_field: (NAME | TYPE_NAME) ("." NAME)? (AS type_name)? (AS STRING)? shape_field_mod*   // supports dotted fields: status.allowed, mfa.verified
+// A DOTTED FIELD NAME (`mfa.verified`) PARSES ONLY SO IT CAN BE REFUSED WITH A TEACHING MESSAGE
+// (0z32, RULED by Ron 2026-12-01): it used to declare a field named by its first part and drop
+// the rest without a word. What a dotted name in a shape should mean is not designed yet. The
+// `NAME "." ALLOWED` alternative below is refused the same way: it declared an empty field and
+// dropped its values.
+shape_field: (NAME | TYPE_NAME) ("." NAME)? (AS type_name)? (AS STRING)? shape_field_mod*
            | (NAME | TYPE_NAME) ("," (NAME | TYPE_NAME))+ (AS type_name)? (AS STRING)? shape_field_mod*  -> shape_field_group
 
 // THE EXPLICIT NAME GOES LAST AND IN QUOTES: `name as text as "Full Name"`. The type is a bare
@@ -920,7 +932,7 @@ shape_field_mod: PAD_LEFT  _TO NUMBER _WITH (NUMBER | STRING)  -> field_pad_left
                | _MAX _SIZE NUMBER NAME     -> field_maxsize_mod
                | _RETAIN FOR duration_expr
                | ALLOWED allowed_list
-               | _STATUS "." ALLOWED allowed_list
+               | _STATUS "." ALLOWED allowed_list  -> field_status_allowed_mod   // the line form under a `status` field
                | TIMEZONE STRING -> field_timezone_mod
 
 // TYPE_NAME is accepted alongside NAME for the same reason `ext_list` takes it (see that rule):
@@ -1794,7 +1806,7 @@ timespan_body: START datetime_expr
              | TIMEZONE (STRING | NAME)
              | EVERY weekday_expr
              | EXCLUDE exclude_expr
-             | BETWEEN value_expr AND value_expr
+             | BETWEEN datetime_expr AND datetime_expr   // inclusive on both ends (RULED 2026-11-20)
              | _START value_expr _AT TIME_LIT NAME?
              | _END value_expr _AT TIME_LIT NAME?
 
@@ -1942,6 +1954,7 @@ listen_block: LISTEN FOR (SH_REF (AT (PATH_LIT | STRING))?)? listener_body* clos
             | LISTEN FOR NAME _ON? sel (ON_PAUSE duration_expr)? client_stmt* closer  -> client_listen_block
             | LISTEN FOR sel client_stmt* closer                  -> client_listen_change
             | LISTEN FOR _END _OF sel client_stmt* closer          -> client_listen_end
+            | LISTEN FOR (KEY_HOLD | KEY_RELEASE | KEY_PRESS) STRING (_ON sel)? client_stmt* closer -> client_listen_key
 
 // on.idle -- whole-page inactivity. on.pause debounces ONE selector on ONE event; this
 // watches the document for any sign of a person and fires when there has been none for
@@ -2316,7 +2329,11 @@ join_body: match_clause
 //   save to db.flags unless session_id, flag_name exists
 // One logical row is identified by all the named columns together. Single-field stays
 // exactly as it was (a name_list of one).
-save_block: SAVE TO source_ref (AS NAME)? (UNLESS name_list _EXISTS)? save_field* result_handlers closer
+// `balance.decrease 30` / `balance.increase 5` inside a save or an upsert (save_adjust) is parsed only to be
+// refused at transform, naming `update` (reported by Ron 2026-11-21): before, a save gave a raw parse error
+// and an upsert misparsed into a dead store and a closer mismatch. T1-UPSERT-ADJUST-VERBS.
+save_block: SAVE TO source_ref (AS NAME)? (UNLESS name_list _EXISTS)? (save_field | save_adjust)* result_handlers closer
+save_adjust: update_decrease | update_increase
 
 save_field: (NAME | TYPE_NAME) value_expr                    // static:  furnace_lit "true"
           | dotted_name _TO value_expr          // dynamic: puzzle.flag_set to "true"
@@ -2331,8 +2348,8 @@ UPSERT.2: /upsert(?![A-Za-z0-9_])/
 
 // Stacked match lines are AND-ed into one composite key (MHC-B011). With one match line only, a
 // second `match b to Y` line was read as a FIELD named `match`.
-save_or_update_block: SAVE OR UPDATE source_ref match_clause+ save_field* result_handlers closer
-                    | UPSERT source_ref match_clause+ save_field* result_handlers closer
+save_or_update_block: SAVE OR UPDATE source_ref match_clause+ (save_field | save_adjust)* result_handlers closer
+                    | UPSERT source_ref match_clause+ (save_field | save_adjust)* result_handlers closer
 
 // ── save all from (bulk insert) ───────────────────────────────
 
@@ -2344,7 +2361,40 @@ update_block: UPDATE source_ref (AS NAME)? update_body* result_handlers closer
 
 update_body: match_clause
            | update_where_empty
+           | update_only_when
+           | update_decrease
+           | update_increase
+           | update_where_other
            | save_field
+
+// THE CONDITIONAL-UPDATE GUARD (T1-CAS-INEQUALITY-GUARD, RULED by Ron 2026-11-18). `only when` takes
+// the comparison a `where` takes, the same words (`is above`, `is not below`, `is between`, `is`,
+// `is not`, and the symbols in ( )), and it joins the WHERE of the update's own statement, so the
+// test and the write are one atomic step. `match` stays strictly equality (the row selector); `only
+// when` is the value guard. Stacked lines are AND-ed.
+update_only_when.3: _ONLY WHEN where_condition
+                  | _ONLY WHEN wc_paren
+
+// `balance.decrease amount` subtracts in the update's own statement (balance = balance - amount),
+// so two decreases at once both count. It is the form in Ron's ruled guard example (2026-11-18).
+// The pretokenizer marks a dotted name whose left side is a known name as one USERVAR_DOTTED token,
+// so both lexings are written out.
+update_decrease.4: NAME "." _DECREASE value_expr
+                 | UPDATE_DECREASE_UV value_expr
+_DECREASE.2: /decrease(?![A-Za-z0-9_])/
+UPDATE_DECREASE_UV.6: /__USERVAR__[a-zA-Z_][a-zA-Z0-9_]*\.decrease(?![A-Za-z0-9_.])/
+
+// `balance.increase amount` (Q7, RULED by Ron 2026-11-18): the mirror of `.decrease`, with the same rules.
+update_increase.4: NAME "." _INCREASE value_expr
+                 | UPDATE_INCREASE_UV value_expr
+_INCREASE.2: /increase(?![A-Za-z0-9_])/
+UPDATE_INCREASE_UV.6: /__USERVAR__[a-zA-Z_][a-zA-Z0-9_]*\.increase(?![A-Za-z0-9_.])/
+
+// Any other `where` in an update (RULED by Ron 2026-11-18): an update has no `where`. It parsed as a
+// field named `where` and failed at run on an unknown variable. Parsed here only to refuse it at
+// check, naming `match` (for =) and `only when` (for a comparison).
+update_where_other.2: WHERE where_condition
+                    | WHERE wc_paren
 
 // MIOQL-EMPTY-UPDATE-01 (RULED by Ron 2026-10-25): `where <field> is empty` inside `update`, the
 // expected-empty half of a compare-and-set. It is the same predicate a `find`'s `where` has (no value,
@@ -3273,9 +3323,13 @@ action_stmt: give_back_stmt
 // `trusted` opts a give-back OUT of the XSS-safe {{ }} auto-escape (for intentional raw HTML/JSON).
 TRUSTED.5:        /trusted(?![A-Za-z0-9_])/
 
-give_back_stmt: GIVE BACK http_status? give_back_val TRUSTED? give_back_mod? for_purpose? trailing_qualifier?
-              | GIVE BACK http_status for_purpose? trailing_qualifier?    // status only, empty body (give back 404, give back ok)
-              | GIVE BACK give_back_block_body+ closer    // multi-value block form
+// LEFT-FACTORED (Q2, 2026-12-01): the three forms share `GIVE BACK`, so it is read once and the parser
+// predicts the three tails after it, instead of three alternatives each re-reading the same two words.
+// `_give_back_tail` is inlined (the leading underscore), so the tree is exactly what it was.
+give_back_stmt: GIVE BACK _give_back_tail
+_give_back_tail: http_status? give_back_val TRUSTED? give_back_mod? for_purpose? trailing_qualifier?
+               | http_status for_purpose? trailing_qualifier?    // status only, empty body (give back 404, give back ok)
+               | give_back_block_body+ closer    // multi-value block form
 
 // `give` hands a value to the requester as a file. `give back` answers what was
 // asked for; `give` hands something over. The trailing string is the saved filename,
@@ -3548,8 +3602,19 @@ result_handler: on_failure_handler
               | on_error_handler
               | on_failure_spaced
               | on_success_spaced
+              | when_nothing_changed
               | check_when
               | otherwise_clause
+
+// `when nothing changed` (RULED by Ron 2026-11-18): the update's affected-row count was 0, so its
+// `match` or its `only when` guard found no row to change (the compare-and-set lost). A condition on
+// the result, beside the other `when`s; `otherwise` after it is the row that changed. An update, and
+// (2026-11-19, T1-SAVE-UNLESS-OUTCOME) a `save ... unless <key> exists`, whose row was already there
+// so it wrote nothing; on any other block it refuses at check. Above check_when, which would read
+// `nothing` as a value.
+when_nothing_changed.5: WHEN _NOTHING _CHANGED ARROW? body_stmt*
+_NOTHING.2: /nothing(?![A-Za-z0-9_])/
+_CHANGED.2: /changed(?![A-Za-z0-9_])/
 
 on_failure_handler: ON_FAILURE inline_action? body_stmt*
 on_success_handler: ON_SUCCESS inline_action? body_stmt*
@@ -3802,13 +3867,19 @@ timespan_ref_clause: TIMESPAN NAME
 // operator; the anchor is a point in time. Always ranges from the anchor to NOW (a bounded range
 // from A to B is `between`, a different job). Explicit field only -- no silent column guessing.
 since_clause: dotted_name SINCE since_anchor   -> since_clause
-            | dotted_name FROM since_anchor    -> from_clause
+            | dotted_name FROM from_anchor     -> from_clause
 
 // dt_point -- the one resolvable point-in-time operand shared by the whole datetime word
 // family (since / from / after / before / newer than / older than). It resolves to a concrete
 // datetime: now() offset by a duration, a bare anchor word, a date literal, or an anchor word
 // shifted by a duration (last_month - 1 day) for full boundary control.
+// A VALUE IS A MOMENT HERE TOO (Q3, RULED yes by Ron 2026-11-18): a name or a dotted name, `when due is
+// after start`, holding a datetime or a date, compared exactly as the same moment written in place (a
+// date is the whole day). `from` keeps the moment written in place only: a `<name> from <name>` line in a
+// retrieve body would otherwise read as a time clause.
 since_anchor: dt_point
+            | dotted_name                                      -> dt_value
+from_anchor: dt_point
 
 dt_point: NOW_CALL "-" duration_expr                              -> dt_now_offset
         | NOW_WORD "-" duration_expr                              -> dt_now_offset
@@ -3888,6 +3959,18 @@ condition: value_expr IS NOT? value_expr      -> cond_is
          | value_expr CONTAINS value_expr      -> cond_contains
          | value_expr STARTS_WITH value_expr   -> cond_starts
          | value_expr ENDS_WITH value_expr     -> cond_ends
+         // The moment forms (Q3, RULED yes by Ron 2026-11-18): the same wc_* comparisons a `where` and a
+         // `when` answer, so an `unless`, a `while` and a compound `when ... and ...` take them too, with the
+         // same whole-day rule. `is between` stays with `where` and `when`: its `and` is the compound's `and`.
+         | dotted_name IS STR_AFTER since_anchor               -> wc_after
+         | dotted_name IS STR_BEFORE since_anchor              -> wc_before
+         | dotted_name IS_NOT STR_AFTER since_anchor            -> wc_not_after
+         | dotted_name IS_NOT STR_BEFORE since_anchor           -> wc_not_before
+         | dotted_name IS NOT STR_AFTER since_anchor            -> wc_not_after
+         | dotted_name IS NOT STR_BEFORE since_anchor           -> wc_not_before
+         | dotted_name IS OLDER THAN since_anchor               -> wc_older
+         | dotted_name IS NEWER THAN since_anchor               -> wc_newer
+         | dotted_name IS_IN time_period_expr                   -> wc_time_in
          | NOT condition                       -> cond_not
          | condition AND condition             -> cond_and
          | condition OR condition              -> cond_or

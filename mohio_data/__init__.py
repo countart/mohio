@@ -23,6 +23,12 @@ PROVIDERS_PATH = _ROOT / "providers.json"
 # hardcoded in the emitter, so a new destination is a one-line addition here, and an unknown
 # one is checked against this file rather than a list buried in Python.
 SHARE_DESTINATIONS_PATH = _ROOT / "share_destinations.json"
+# MioScript key events (`listen for key.press "escape"`): the friendly key names and the standard ones,
+# as data, so a new key is a line here and an unknown one is refused against this file.
+KEY_NAMES_PATH = _ROOT / "key_names.json"
 # The diagnostic-code registry: one entry per stable warning or error code (type, class, whether it
 # may be suppressed, message, fix). The getmohio link and the suppressible codes derive from it.
 DIAGNOSTICS_PATH = _ROOT / "diagnostics.json"
+# The app manifest's published schema (CP-003): what `mio.app.json` at an app folder's root may say.
+# `mio check <dir>` validates the manifest against it (mohio_app_manifest.py), so the rules live in data.
+APP_SCHEMA_PATH = _ROOT / "mio.app.schema.json"

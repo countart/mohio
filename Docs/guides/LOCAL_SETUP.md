@@ -118,11 +118,16 @@ $env:ADMIN_ENABLED = "true"
 
 ### Step 5 — Run Zork locally
 
+Zork is Mohio's own demo game, and it now lives in its **own repository**, not in this one
+(`tests/zork` was removed on 2026-12-01). Check that repository out separately, then serve its
+`index.mho` from wherever you put it:
+
 ```bash
-python mio.py serve tests/zork_demo.mho
+python mio.py serve C:\zork\index.mho
 ```
 
-Open browser: `http://localhost:8080`
+If you keep it somewhere else, point `MOHIO_ZORK_DIR` at that folder (the test harness reads the
+same variable). Then open browser: `http://localhost:8080`
 
 ---
 

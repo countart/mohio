@@ -1,15 +1,15 @@
 // Copyright 2026 Particular LLC. MOHIO(TM) is a trademark of Particular LLC.
 // Filter records to a named date window with `timespan`.
-// A declared timespan defines a [start, end) range; referencing it in a find keeps
+// A declared timespan runs from `start` up to, not including, `until`; referencing it in a find keeps
 // only the rows whose `created_at` falls inside it.
 // Run it:  mio run cookbook/sales-by-quarter.mho
 
 connect db as sqlite from env.DATABASE_URL default "app.db"
 
-// Q1 2026: January through March (the end date is exclusive).
+// Q1 2026: January through March (`until` leaves April 1 itself out).
 timespan first_quarter
     start 2026-01-01
-    end 2026-04-01
+    until 2026-04-01
 timespan: done
 
 save to db.sales

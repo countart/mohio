@@ -2,7 +2,7 @@
 <!-- Licensed under the Mohio Business Source License 1.1 (BSL). See LICENSE and LICENSE-SCOPE.md. -->
 # Mohio Language Reference
 
-*Generated from the grammar on 2026-11-16. Do not edit by hand -- edit `tools/langref/langref_meta.json` and regenerate.*
+*Generated from the grammar on 2026-12-05. Do not edit by hand -- edit `tools/langref/langref_meta.json` and regenerate.*
 
 ## How to use this reference
 
@@ -282,6 +282,7 @@ Display a value (`show "hi"`), or, as a block, raw HTML lines between `show` and
 ```
 Example:
 ```mohio
+name "Aria"
 show {{ name }}
 ```
 Drop a value into rendered output and render inline Mohio. The only brace form; single braces are illegal. A `{{ name }}` also resolves in a CONDITION value position, in a `where`, a `match` and a `check when`, quoted or not, and is the value of `name` (verified by running: with a row holding `Aria`, `where v is {{ name }}` and `match v to {{ name }}` each return it, and `when x is "{{ name }}"` matches `x "Aria"`; brace-escape probe, reports/BRACE-ESCAPE-PROBE-2026-10-15).
@@ -1369,6 +1370,7 @@ ai.rank: done
 ```
 Example:
 ```mohio
+score 90
 ai.rank tier returns text
     option "gold" if score is more than 80
     default "bronze"
@@ -1384,6 +1386,11 @@ ai.explain DECISION as NAME
 ```
 Example:
 ```mohio
+score 90
+ai.rank is_spam returns boolean
+    option true if score is more than 80
+    default false
+ai.rank: done
 ai.explain is_spam as reason
 ```
 Human-readable explanation of a decision.
@@ -1772,6 +1779,54 @@ listen for click on #buy
 listen: done
 ```
 A browser event listener. Name the event and the selector: `listen for click on #btn`. Exactly SIX human-intent words are mapped to DOM events: `typing` -> input, `leaving` -> blur, `entering` -> focus, `hover` -> pointerover, `press` -> pointerdown, `release` -> pointerup. Every OTHER name binds as the RAW DOM event of that name -- an escape hatch, so `click`, `submit`, `change`, `keydown` and the rest work directly. WARNING: a MISSPELLED intent or event name is NOT caught -- `listen for clik on #btn` checks clean and binds a listener for an event that never fires (a silent dead listener), so spell the event exactly. The selector-only form `listen for #sel` (no event named) infers the change event. A `submit` handler AUTOMATICALLY cancels the browser's native submit, so you do not write `prevent default`. Add `on.pause N <unit>` after the selector to debounce. Event data is read implicitly from the listened element: `value`, `key`, `x`, `y`. A dedicated variant, `listen for end of #media` (verified at check), fires when an audio/video element finishes playing.
+
+### ✅ `listen for key.press`  
+*canonical*
+
+```
+listen for key.press "KEY"
+    ...
+listen: done   (page-wide; add on #SEL to scope)
+```
+Example:
+```mohio
+listen for key.press "escape"
+    go to "/home"
+listen: done
+```
+A MioScript keyboard listener. `key.press` fires ONCE per logical press, with no auto-repeat: one press, one run. Name the key as a double-quoted string -- a friendly alias (escape, esc, enter, up, down, left, right, space, tab), a standard key name in any case (Backspace, PageDown, F5, ArrowUp), or a single character such as "a" or "/". An unknown key FAILS LOUD at `mio check` with a did-you-mean ("escp" offers "esc"), so a dead listener never ships silently. The listener is PAGE-WIDE by default; add `on #sel` to catch only keys pressed inside that element, as in `listen for key.press "escape" on #dialog`. This is the KEYBOARD family and is separate from the pointer `press` / `release` intents on `listen for EVENT on #sel`, which are mouse or touch. Siblings: `key.hold`, `key.release`.
+
+### ✅ `listen for key.hold`  
+*canonical*
+
+```
+listen for key.hold "KEY" on #SEL
+    ...
+listen: done   (on #SEL optional; page-wide without it)
+```
+Example:
+```mohio
+listen for key.hold "ArrowUp" on #panel
+    show #hint
+listen: done
+```
+A MioScript keyboard listener. `key.hold` fires WHILE the key is held down, the browser's auto-repeat included, so it runs repeatedly for as long as the key is down -- a game move, hold-to-scroll, press-and-hold. Key-naming is the same as `key.press`: a friendly alias, a standard key name in any case, or one character, and an unknown key is refused at `mio check` with a did-you-mean. PAGE-WIDE by default; `on #sel` scopes it to one element, as in `listen for key.hold "ArrowUp" on #panel`. Siblings: `key.press` (one press, no repeat), `key.release`.
+
+### ✅ `listen for key.release`  
+*canonical*
+
+```
+listen for key.release "KEY"
+    ...
+listen: done   (page-wide; add on #SEL to scope)
+```
+Example:
+```mohio
+listen for key.release "enter"
+    show #done
+listen: done
+```
+A MioScript keyboard listener. `key.release` fires when the key is LET GO, the up edge, once per release. It is the pair to `key.hold` for start-and-stop behaviour: hold to begin, release to end. Key-naming matches `key.press` -- a friendly alias, a standard key name in any case, or one character, with an unknown key refused at `mio check` with a did-you-mean. PAGE-WIDE by default; add `on #sel` to scope it to an element. Siblings: `key.press`, `key.hold`.
 
 ### ✅ `put / inject`  
 *canonical*
@@ -3900,8 +3955,8 @@ The word list comes from `mio harvest`, the compiler's own sweep of the grammar,
 | unit and currency families | 1 | 4 | 6 | 0 | 11 |
 | string, cast and condition words | 54 | 13 | 0 | 0 | 67 |
 | service calls | 31 | 6 | 58 | 0 | 95 |
-| everything else | 308 | 16 | 0 | 0 | 324 |
-| **all words** | **410** | **39** | **64** | **0** | **513** |
+| everything else | 311 | 16 | 0 | 0 | 327 |
+| **all words** | **413** | **39** | **64** | **0** | **516** |
 
 ### unit and currency families
 

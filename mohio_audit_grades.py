@@ -67,6 +67,56 @@ CANONICAL_AUDIT_COLUMNS = [
 ]
 
 
+# THE TYPED COLUMNS ARE FILLED FROM THE RECORD (`T1-AUDIT-DECISION-COLUMNS-EMPTY`, RULED by Ron 2026-11-21: fill
+# them, each from the same entry that becomes `detail`, and `mio audit verify` checks each against `detail`).
+# They were created on every audit table and left NULL, so `select result from spam_audit_log` read NULL for
+# every decision. One conversion serves the writer and the verifier, so a value is written as the verifier will
+# expect it: text, a true-or-false as `true` / `false`, a structure as sorted JSON.
+AUDIT_TYPED_COLUMNS = ('decision_name', 'inputs', 'result', 'confidence', 'model', 'fell_back',
+                       'input_binding', 'sector', 'session_id', 'member_id')
+
+
+def audit_typed_text(value):
+    """A record's value as its typed column holds it, or None for no value."""
+    import json as _json
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (dict, list, tuple)):
+        return _json.dumps(value, sort_keys=True, default=str)
+    return str(value)
+
+
+def audit_typed_columns(entry):
+    """{column: text} for the typed columns, read from the entry that becomes `detail`."""
+    return {c: audit_typed_text(entry.get(c)) for c in AUDIT_TYPED_COLUMNS}
+
+
+def audit_typed_disagreement(row):
+    """(column, stored, expected) for the first typed column that disagrees with the record's own `detail`, or
+    None. A NULL column is not a disagreement: rows written before the columns were filled hold NULL, and a
+    column is inside the record's hash, so emptying one later breaks the chain on its own."""
+    import json as _json
+    raw = row.get('detail')
+    try:
+        detail = _json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except ValueError:
+        return None          # an unreadable detail is the hash check's to report, not this one's
+    if not isinstance(detail, dict):
+        return None
+    for c in AUDIT_TYPED_COLUMNS:
+        stored = row.get(c)
+        if stored is None:
+            continue
+        expected = audit_typed_text(detail.get(c))
+        if expected is None:
+            expected = ''    # an engine that stores '' as NULL reads an empty value back the same
+        if str(stored) != expected:
+            return c, stored, expected
+    return None
+
+
 def canonical_audit_columns():
     """The single column list every audit table is created with. One source of truth so the
     ensure_table calls, the writers, and the platform pre-seed cannot drift from each other."""
@@ -101,6 +151,9 @@ STATIC_AUDIT_TABLES = frozenset({
     # a program cannot write to them, and a platform deriving append-only grants must
     # cover them, since evidence a tenant can edit is not evidence.
     'mohio_audit_envelope', 'mohio_audit_envelope_ack',
+    # THE RECEIPT: one row per delivered envelope, held to one by its own unique rule (0z1 option b,
+    # 2026-11-28). An acknowledgement is written only beside a new receipt, so the database decides once.
+    'mohio_audit_envelope_receipt',
 })
 
 

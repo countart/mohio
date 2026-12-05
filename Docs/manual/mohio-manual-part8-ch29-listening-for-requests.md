@@ -149,9 +149,9 @@ off the request with `request.q`, never through `sh.Feedback`'s own fields. `whe
 contains request.q` reads naturally, but the field-versus-request-property distinction is easy to
 miss coming from a framework where a query parameter and a form field are handled the same way.
 
-### A handler that writes more than once is all-or-nothing
+### A writing handler is all-or-nothing
 
-If a handler makes MORE THAN ONE database write, those writes succeed together or not at all. The
+If a handler writes, one row or many, those writes succeed together or not at all. The
 handler runs in one transaction, and the RESPONSE STATUS decides its fate: a **2xx or a 3xx commits**,
 a **4xx or a 5xx rolls back**, and anything that throws rolls back. So the client is never told one
 thing while the database holds another: the status the caller receives and the rows that were kept
@@ -183,10 +183,10 @@ listen: done
 
 Three things worth knowing:
 
-- **A single write is NOT transactional.** One write is atomic on its own, but outside a transaction it
-  is not rolled back by a later refusal: a handler that makes one write and then answers `[400]` KEEPS
-  that row (verified by running). Decide before you write, or wrap the write in a `transaction`. The full
-  treatment is in Chapter 43.
+- **A single write is wrapped too.** A handler that writes one row and then answers a non-2xx now rolls
+  that row back, exactly as a multi-write handler does (verified by running). The exception is MongoDB
+  (below), which has no request transaction yet: there a single write runs alone and a later refusal
+  keeps the row, so on MongoDB decide before you write. The full treatment is in Chapter 43.
 - **Your own `transaction` or `saga` keeps its own boundaries.** A handler that opens one is not
   double-wrapped; you stay in control of where it begins and ends.
 - **On MongoDB a multi-write handler REFUSES, at run.** A multi-write handler must be atomic, and a

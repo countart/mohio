@@ -14,6 +14,13 @@ between built and planned is money.
 shaped, including one built with `create`) is refused at check unless it is masked or the record is sent
 `stripped`; `miohttp` follows the same rule as an AI call. See the egress gate in `Docs/guides/compliance.md`.
 
+**Encoding does not launder a protected value.** `encode` and `decode` (base64, hex, url) keep the value's
+class, its `[hide]` and its handling rule, the way a joined string already does. So the base64 of a `[pci]`
+card number is still a `[pci]` value: `show` masks the encoding, and the egress gate refuses it at an
+outbound call, with nothing arriving. Decoding an encoded protected value gives back a protected value, masked
+and gated the same way. Only a value sent `stripped`, or one you have masked, goes out. An unprotected value
+encodes and leaves exactly as before.
+
 ## Headers and authentication
 
 An outbound call carries two different things on its way out: HEADERS, which are DATA, and a CREDENTIAL, which is

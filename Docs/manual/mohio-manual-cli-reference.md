@@ -79,6 +79,14 @@ nothing.
 it, the run calls the configured provider, which costs money and quota. The same applies to `mio ai-check`
 below.
 
+**`--memory` and `--db <addr>` run against a different database than the program connects to.** `--memory` runs
+against a throwaway in-memory SQLite; `--db <addr>` runs against a database you name. Both let you run or test
+without touching the real database. But if the program's `connect` reads a variable (for example
+`env.DATABASE_URL`) that is set to a DIFFERENT database, the flag is REFUSED before anything runs, and nothing is
+written: the variable would win, so a run that asked for a throwaway would have written the real database. Unset
+the variable for that run to use the flag, or drop the flag to use the variable's database. Giving the SAME
+address twice (the flag naming what the variable already names) runs, because nothing is overridden.
+
 **Passing a request.** A handler reads an incoming request; to drive one from the CLI, supply the request three
 ways (all verified by running):
 

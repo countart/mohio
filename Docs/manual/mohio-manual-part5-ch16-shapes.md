@@ -37,6 +37,22 @@ shape: done
 `required` refuses a missing field. `min`/`max` bound a text field's length (characters, both
 ends) or a number's range.
 
+**A shape field name is one word (0z32).** A dotted name such as `mfa.verified as boolean` is refused at
+check, with the error code `shape_field_dotted_name`. A dot does not declare a nested field: the line
+would declare a field named by its first part (`mfa`) and drop the rest without a word, and what a dotted
+name in a shape should mean is not designed yet, so it is refused rather than half-read. Name the field as
+one word instead:
+
+```
+Line 3: the shape field `mfa.verified` has a dot in its name. A shape field name is one word, and a dot does not declare a nested field: this line would declare a field named `mfa` and drop `.verified` without a word. Name the field as one word:
+        mfaVerified as boolean
+```
+
+Two related lines refuse the same way, each with its own code: a `name.allowed red, blue` line that
+declares no field of its own (`shape_allowed_without_field`), and a `status.allowed` line placed under a
+field that is not `status` (`shape_status_allowed_misplaced`, where the allowed values would land on the
+wrong field).
+
 **`default` fills a field only when a request binds to the shape, or the shape governs a table. It does NOT fill
 on an unconstrained direct `save`.** This is the rule to carry, not a footnote: on the request path a default
 fills for any shape (fixed 2026-10-05, after a spell when a plain shape's default did not fill), and a
@@ -106,6 +122,46 @@ curl -X POST http://localhost:8080/order -d '{"item":"widget"}'
 string `"9.99"` arrives as a real decimal the response can do math with, because the shape declares the
 type and the request-binding boundary is where text becomes a number; a value that cannot convert is a
 422, never a crash. A missing `required` field is a 422 that names it.
+
+**A field declared `as text` takes text, not a JSON number or boolean (M072).** Language-level, no sector
+needed. A field declared `as text` that is sent a JSON number, a `true`/`false`, a list or a group of
+fields is a 422, not silently turned into its digits, so an API can tell the text `"100"` from the number
+`100`. The 422 names the field, its declared type, the kind that arrived, and the fix: send it in quotes,
+or, to accept that kind here, declare the field as `int`, `dec` or `boolean` and write the field `as.text`
+where you need its text:
+
+```
+price is declared as text, but the request sent a number (100). Send it as text, in quotes: "100". To
+accept a number here, declare price as int and write `price as.text` where you need its text.
+```
+
+Text still passes, and a form body or a GET query (which arrive as text) still pass. `required` refusals
+are unchanged. The reverse direction is not affected: an `int` field still takes text digits, and a
+connector answer read through `returns` still turns a number into text, because that is a read, not a
+request write.
+
+**A request carries only the fields its shape declares (0z30), and a GET query is the one forgiving
+exception (0z31).** The shape is the allowlist. On a POST, a JSON-body or form-body field the shape does
+not declare is a 422, not silently dropped: the message names the field, names the shape, and lists what
+the shape takes, with a did-you-mean for a near miss of a declared name, which is what catches a
+misspelled optional field. A form re-render shows that message at the top of the page. Declared fields,
+required and optional, still pass, and a route parameter is the route's own, told apart from a body field:
+
+```
+is_admin is not a field of Member, so the request is refused rather than the value dropped. Member takes: name, plan.
+```
+
+A GET query is more forgiving, on purpose. An unknown query parameter PASSES, so a tracked link carrying
+`utm_source` and the like is never refused. Only a NEAR MISS of a declared field is refused, a 422 with
+the same did-you-mean, since a parameter that close to a declared name is most likely that field
+misspelled, and its value would otherwise be lost without a word:
+
+```
+thme is not a field of Prefs. Did you mean `theme`? A query parameter Prefs does not declare is passed by, but one this close to a declared field is refused, since its value would be lost without a word. Send `theme`, or declare `thme as <type>` in shape Prefs if it belongs there.
+```
+
+This is separate from reading a free-form query value such as a search term, which you still read off the
+request with `request.q` rather than declaring it as a shape field (see Chapter 29).
 
 **`mio check` sees only the shape, not the database's own constraints.** `mio check` validates a request
 against the SHAPE, statically, without opening the database (verified by running: a program checks with no

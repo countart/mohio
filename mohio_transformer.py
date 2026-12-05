@@ -1235,6 +1235,21 @@ class MohioValidator:
                 for child in node.children:
                     collect_segs(child)
         collect_segs(tree)
+        self._v_sector_line_ends(tree, segments)
+        if segments and self.ctx.sector_full and self.ctx.sector_full != ".".join(segments):
+            # ONE SECTOR PER FILE (the last-wins sweep, 2026-11-17): a second `sector:` line replaced
+            # the first, so a program read as governed by both was governed by the last. The same
+            # line repeated changes nothing and stays legal.
+            _ln = getattr(getattr(tree, 'meta', None), 'line', 0) or 0
+            self.ctx.error(
+                f"Line {_ln}: this file declares a second sector, `{', '.join(segments)}`, after "
+                f"`{self.ctx.sector_full.replace('.', ', ')}`. A program is governed by one sector "
+                f"declaration, so the second would replace the first.",
+                _ln,
+                hint="Keep one line. To narrow a sector, list its levels on that line:\n"
+                     f"    sector: {self.ctx.sector_full.replace('.', ', ')}, <level>",
+                code="sector_declared_twice")
+            return
         if segments:
             full_name = ".".join(segments)
             self.ctx.sector      = segments[0]   # base for .financial/.healthcare checks
@@ -1292,6 +1307,64 @@ class MohioValidator:
                 self.ctx.sector_profile = None
         except ImportError:
             self.ctx.sector_profile = None
+
+    def _v_sector_line_ends(self, tree, segments):
+        """A sector declaration is exactly one line, its levels separated by commas.
+
+        Two slips parse as something else and quietly change what the program is governed by,
+        measured through `mio run` and `mio check` 2026-11-17:
+          * a TRAILING COMMA joins the next line into the declaration. `sector: club,` above
+            `lock greeting = "hi"` read `lock` as a sector level with no profile, which only
+            warned, and the program ran with `greeting` an ordinary, changeable value.
+          * a MISSING COMMA ends the declaration at the first level. `sector: club club` above a
+            `connect` line is the sector `club` and then a statement `club`, which only warned as
+            an unread value, so the second level was never applied.
+        Where the joined text does not parse (`sector: club,` above `show "hi"`), the parser
+        already refuses, naming line 1.
+        Both refuse here, on the parse tree, so text in a page that happens to start with
+        `sector:` is never mistaken for one.
+        """
+        line = getattr(getattr(tree, 'meta', None), 'line', 0) or 0
+        if not line or not self.lines or line > len(self.lines):
+            return
+        written = self.lines[line - 1].strip()
+        seg_toks = []
+
+        def _collect(node):
+            if hasattr(node, 'type') and node.type == 'SECTOR_SEG':
+                seg_toks.append(node)
+            elif hasattr(node, 'children'):
+                for child in node.children:
+                    _collect(child)
+        _collect(tree)
+        joined = [t for t in seg_toks if getattr(t, 'line', line) != line]
+        if joined:
+            on_line = [str(t) for t in seg_toks if getattr(t, 'line', line) == line]
+            self.ctx.error(
+                f"Line {line}: `{written}` ends in a comma, so the next line was read as a sector "
+                f"level (`{joined[0]}`) instead of as its own line. A sector declaration is one line.",
+                line,
+                hint=f"Remove the trailing comma:\n    sector: {', '.join(on_line)}",
+                code="sector_line_trailing_comma")
+            return
+        end_line = getattr(getattr(tree, 'meta', None), 'end_line', line) or line
+        end_col = getattr(getattr(tree, 'meta', None), 'end_column', 0) or 0
+        if end_line != line or not end_col:
+            return
+        rest = self.lines[line - 1][end_col - 1:]
+        for _c in ("//", "/*"):
+            if _c in rest:
+                rest = rest[:rest.index(_c)]
+        rest = rest.strip()
+        if rest:
+            levels = [str(t) for t in seg_toks] + rest.replace(",", " ").split()
+            self.ctx.error(
+                f"Line {line}: `{rest}` follows the sector levels on the same line without a comma, "
+                f"so it is not a level: the program is governed by `{', '.join(str(t) for t in seg_toks)}` "
+                f"alone. Sector levels are separated by commas.",
+                line,
+                hint=f"Write:\n    sector: {', '.join(levels)}\nor move `{rest}` to its own line.",
+                code="sector_line_extra_words")
 
     def _check_sector_trust(self, sector_name, meta):
         line = getattr(meta, 'line', 0) if meta else 0
@@ -1890,6 +1963,11 @@ class MohioValidator:
             # No such shape -- a different diagnostic owns that.
             return
         fieldless = not declared
+        # A SIGNED ROUTE TAKES THE SENDER'S EXTRA FIELDS (0z33, RULED by Ron 2026-12-02). A route that
+        # verifies a signature knows who sent the payload, and the fields the sender adds stay in
+        # `request` for the handler to read, so `request.<field>` may name one the shape does not
+        # declare. The allowlist still holds on every route without a signature.
+        signed = any(str(getattr(s, 'data', '')) == 'verify_signature_decl' for s in t.iter_subtrees())
         for field, sub in self._request_field_reads(t):
             if fieldless:
                 # A FIELDLESS request contract accepts ANY field (the allowlist has nothing to check
@@ -1910,7 +1988,7 @@ class MohioValidator:
                           f"    shape: done\n"
                           f"(A warning while you build; an error under a regulated sector.)"))
                 continue
-            if field in declared or field in _REQUEST_BUILTINS:
+            if field in declared or field in _REQUEST_BUILTINS or signed:
                 continue
             self.ctx.error(
                 f"`request.{field}` is not a field of shape {shape_name}.",

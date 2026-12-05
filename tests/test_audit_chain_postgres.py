@@ -44,6 +44,7 @@ try:
     if _iso is not None:
         _iso.require_live(_probe.conn, 'postgres')
     _c = _probe.conn.cursor(); _c.execute('SELECT 1'); _probe.conn.commit()
+    _probe.release_thread_connection()
     _AVAILABLE = True
 except Exception as _e:
     _AVAILABLE = False
@@ -64,6 +65,16 @@ def check(label, cond, detail=""):
     if not cond and detail:
         print(f"          {detail}")
     _p += bool(cond); _f += (not cond)
+
+
+def _end(*dbs):
+    """End a section the way a request ends: each runtime gives its connection back to the pool.
+    Every runtime in this process leases from ONE pool per database (0d34dcda, 2026-11-17), so a
+    section that kept its connections made the eleventh runtime wait the pool out and fail ("pool
+    exhausted"). Called only AFTER a section's checks, so no check sees a release it did not make."""
+    for d in dbs:
+        if d is not None:
+            d.release_thread_connection()
 
 
 def fresh(table, n=5):
@@ -132,6 +143,7 @@ except Exception as _e:
     _blocked = 'lock' in str(_e).lower() or 'timeout' in str(_e).lower()
 check("an audit read releases its transaction (a later DROP of a read table does not block)",
       not _blocked, "the reader left an AccessShareLock held -- DROP timed out")
+_end(db, _drop_db)
 
 # ── tamper detection on Postgres ──────────────────────────────────────────────────────
 T2 = 'pgt_alter_audit_log'
@@ -139,18 +151,21 @@ it2, db2 = fresh(T2)
 tamper(db2, f"""UPDATE "{T2}" SET event='TAMPERED'
              WHERE audit_id=(SELECT audit_id FROM "{T2}" LIMIT 1)""")
 check("ALTERING a record is detected on Postgres", not it2.verify_audit_chain(db2, T2)['ok'])
+_end(db2)
 
 T3 = 'pgt_delete_audit_log'
 it3, db3 = fresh(T3)
 tamper(db3, f"""DELETE FROM "{T3}"
              WHERE audit_id=(SELECT audit_id FROM "{T3}" OFFSET 2 LIMIT 1)""")
 check("DELETING a record is detected on Postgres", not it3.verify_audit_chain(db3, T3)['ok'])
+_end(db3)
 
 # ── restart continuity: the failure the rowid seed caused silently ────────────────────
 # Postgres has no rowid. The old seed ordered by it, raised, returned None, and a fresh process
 # started a second chain from genesis -- with no break reported anywhere.
 T4 = 'pgt_restart_audit_log'
-fresh(T4, 3)
+_it4f, _db4f = fresh(T4, 3)
+_end(_db4f)                 # the first process is done before the "restart" begins
 db4 = PostgresRuntime(URL); it4 = MohioInterpreter(); it4._db = db4
 class _C4(Context):
     def get_connection(self, _x): return db4
@@ -159,6 +174,7 @@ for i in range(2):
 v4 = it4.verify_audit_chain(db4, T4)
 check("a restart continues the existing Postgres chain (does not fork at genesis)",
       v4['ok'] and v4['checked'] == 5, str(v4))
+_end(db4)
 
 
 # ── item 5: the stringified round-trip, ASSERTED rather than assumed ─────────────────
@@ -185,6 +201,7 @@ if _rows5:
           not _drift, f"columns that drifted: {_drift}")
 check("a fully-populated record verifies on Postgres",
       _it5.verify_audit_chain(_db5, T5)['ok'])
+_end(_db5)
 
 # ── item 6: paths previously unexecuted on Postgres ───────────────────────────────────
 # fork prevention AND detection. Every audit log now carries a unique index on prev_hash, so a
@@ -223,6 +240,7 @@ _db6.conn.commit()
 _v6 = _it6.verify_audit_chain(_db6, T6)
 check("a duplicated record forks the chain and is detected on Postgres",
       not _v6['ok'] and 'fork' in (_v6['reason'] or '').lower(), str(_v6))
+_end(_db6)
 
 # the incident writer -- through the REAL audit path (_audit_event), not a direct
 # _audit_chained_save. Calling the internal save directly bypasses the connection management
@@ -241,6 +259,7 @@ _it7._audit_event(T7, {'event': 'AUDIT_DEGRADED', 'agent': 'some_log',
 _v7 = _it7.verify_audit_chain(_db7, T7)
 check("the incident writer chains on Postgres",
       _v7['ok'] and _v7['checked'] == 1, str(_v7))
+_end(_db7)
 
 # the compliance writer -- same real path
 T8 = 'compliance_audit'
@@ -253,6 +272,7 @@ _it8._audit_event(T8, {'event': 'compliance', 'agent': 'purge',
                        'detail': '{"action":"purge"}'}, _C8())
 _v8 = _it8.verify_audit_chain(_db8, T8)
 check("the compliance writer chains on Postgres", _v8['ok'] and _v8['checked'] == 1, str(_v8))
+_end(_db8)
 
 # end-to-end: a real program, the decision-audit writer, against Postgres
 from lark import Lark as _Lark
@@ -280,9 +300,11 @@ _t9 = _tf(_Pp.parse(_PROG), _PROG)
 _it9.run_declarations(_t9)         # processes `connect`, establishing the audit sink
 _it9.run(_t9)
 # Verify on a fresh connection: the program's own connection is the one `connect` opened.
-_v9 = MohioInterpreter().verify_audit_chain(PostgresRuntime(URL), T9)
+_ver9 = PostgresRuntime(URL)
+_v9 = MohioInterpreter().verify_audit_chain(_ver9, T9)
 check("a real program's decision audit chains and verifies on Postgres",
       _v9['ok'] and _v9['checked'] >= 1, str(_v9))
+_end(_db9, _ver9, getattr(_it9, '_db', None))
 
 # ── SAFEGUARD on Postgres: a chain written under the OLD (v1) encoding still verifies ──────
 # The empty/missing normalisation (mohio-audit-2) changes the hash of any record that stored an
@@ -311,13 +333,16 @@ for _i in range(3):
     _c10.execute(f'INSERT INTO "{T10}" ({_ins}) VALUES ({_vh})', [_r[c] for c in _cols10])
     _prev10 = _r['entry_hash']
 _db10.conn.commit()
-_v10 = MohioInterpreter().verify_audit_chain(PostgresRuntime(URL), T10)
+_ver10 = PostgresRuntime(URL)
+_v10 = MohioInterpreter().verify_audit_chain(_ver10, T10)
 check("a v1 chain (incl. an empty-string cell) still verifies on Postgres after the change",
       _v10['ok'] and _v10['checked'] == 3, str(_v10))
 _c10b = PostgresRuntime(URL)
 tamper(_c10b, f"UPDATE \"{T10}\" SET event='X' WHERE audit_id='leg0000000000002'")
+_ver10b = PostgresRuntime(URL)
 check("tampering with a v1 record is still detected on Postgres after the change",
-      not MohioInterpreter().verify_audit_chain(PostgresRuntime(URL), T10)['ok'])
+      not MohioInterpreter().verify_audit_chain(_ver10b, T10)['ok'])
+_end(_db10, _ver10, _c10b, _ver10b)
 
 # LEAVE THE SHARED DATABASE CLEAN. Several tables above are tampered with on purpose, and the
 # database is the shared test container: a later battery that verifies the whole database (the

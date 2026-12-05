@@ -322,8 +322,9 @@ regulated sector both are required, a missing record is a check error, and an ex
 error at check AND at startup, never mid-request, so an app cannot start on a secret past its
 interval. Verified messages, on `verify signature using env.WEBHOOK_SECRET`:
 
-    x `/w` uses the secret env.WEBHOOK_SECRET under a regulated sector, so its rotation date must be
-      recorded, and env.WEBHOOK_SECRET_ROTATED is not set. ...
+    x `/w` uses the secret env.WEBHOOK_SECRET under a regulated sector, so when it was last rotated and
+      how often it must rotate are both recorded, and neither env.WEBHOOK_SECRET_ROTATED nor
+      env.WEBHOOK_SECRET_ROTATION is set. Set both: ...
     x `/w` uses the secret env.WEBHOOK_SECRET, which is PAST its rotation interval (rotated
       2020-01-01, interval 90 days). Under a regulated sector an app cannot start on an expired
       secret. ...

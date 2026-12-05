@@ -27,12 +27,10 @@ import ast
 import json
 import os
 import shutil
-import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.error
 import urllib.request
 
@@ -319,15 +317,14 @@ SRV = os.path.join(TMP, "served")
 os.makedirs(SRV)
 with open(os.path.join(SRV, "app.mho"), "w", encoding="utf-8", newline="\n") as fh:
     fh.write(APP)
-_sock = socket.socket()
-_sock.bind(("127.0.0.1", 0))
-PORT = _sock.getsockname()[1]
-_sock.close()
 SDB = os.path.join(SRV, "app.db")
-_log = open(os.path.join(SRV, "serve.log"), "w", encoding="utf-8")   # drained to a file, never a PIPE
-proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "mio.py"), "serve", os.path.join(SRV, "app.mho"),
-                         "--port", str(PORT), "--host", "127.0.0.1"], cwd=SRV,
-                        env=dict(ENV, DATABASE_URL=SDB), stdout=_log, stderr=subprocess.STDOUT)
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import _serve_port  # noqa: E402
+# The server binds its own port (--port 0) and writes to a file, never a PIPE.
+proc, PORT = _serve_port.start_serve([sys.executable, os.path.join(ROOT, "mio.py"), "serve",
+                                      os.path.join(SRV, "app.mho"), "--host", "127.0.0.1"],
+                                     env=dict(ENV, DATABASE_URL=SDB), cwd=SRV,
+                                     log_path=os.path.join(SRV, "serve.log"))
 
 
 def call(method, path, body=None):
@@ -342,14 +339,7 @@ def call(method, path, body=None):
 
 
 try:
-    up = False
-    for _ in range(240):
-        time.sleep(0.5)
-        if proc.poll() is not None:
-            break
-        if "Listening" in open(os.path.join(SRV, "serve.log"), encoding="utf-8", errors="replace").read():
-            up = True
-            break
+    up = PORT != 0 and proc.poll() is None   # its banner named a port and it is still running
     check("the app serves", up, open(os.path.join(SRV, "serve.log"), encoding="utf-8", errors="replace").read()[-600:])
     if up:
         SSN = "123-45-6789"
@@ -386,9 +376,8 @@ finally:
                    capture_output=True)
     try:
         proc.wait(timeout=30)
-    except Exception:
+    except Exception:  # SILENT-OK: the tree was already killed above; a slow exit is not a finding
         pass
-    _log.close()
 
 print("\nstructural: every bare binding keyed by a loop variable is a marked request field, or listed")
 print("=" * 78)

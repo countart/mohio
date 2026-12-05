@@ -177,7 +177,7 @@ body to anyone who asks.
 **`private:` is the former spelling of `unlisted:`, and still works.** It is a deprecated alias: a journey or
 page that writes `private:` checks clean but warns -- `private: is now unlisted:; note neither restricts access
 - use authorize: or hidden: to gate` -- and behaves exactly as `unlisted:` (served, unlisted, not gated). Write
-`unlisted:` in new code; the rename lands in 6.0.4.
+`unlisted:` in new code; the rename shipped in 6.0.4.3.
 
 **The gate runs before the page renders.** Every journey's gate fires before any handler dispatches, so a page
 under `authorize:` returns 403 with its body never reached -- a handler cannot leak its content ahead of the
@@ -275,6 +275,17 @@ line 2 of app/journey.mho. A page may match or tighten an `[important]` journey 
 
 At or above the floor the page checks clean. `[important]` is also valid on a `timezone` line (the journey's
 zone wins); on a `sector:` line it is refused, as is any label other than `[important]` in that slot.
+
+#### What reaches view-source
+
+A page's `.mho` source is never served -- a direct request for the file is a plain 404, exactly as for
+`journey.mho`. Nothing you WRITE in a page -- a classification tag, a value, a `connect`, a `hold` -- is
+delivered as source. Only what the page RENDERS reaches the browser: a tag and a plain declaration are
+server-side and never appear, and a value appears only where the page renders it with `{{ }}`. Verified: a
+page that declares `note "SECRET-VALUE"` and renders only `<p>hello</p>` delivers no trace of the value; the
+same value shown with `{{ note }}` appears in the body, because rendering is what puts it there. So the rule
+is the ordinary one -- never RENDER a secret into the page body; a value a page never renders is as safe on
+the page as in the journey.
 
 ---
 

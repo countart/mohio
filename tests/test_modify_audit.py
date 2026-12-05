@@ -123,7 +123,7 @@ check("durable evidence exists for the modify", len(envelopes) == 1, envelopes)
 check("the evidence carries no written value",
       bool(envelopes) and "111-11-1111" not in envelopes[0]["entry_json"], envelopes)
 owed = rows("select e.envelope_id from mohio_audit_envelope e "
-            "left join mohio_audit_envelope_ack a on a.envelope_id = e.envelope_id "
+            "left join mohio_audit_envelope_receipt a on a.envelope_id = e.envelope_id "
             "where a.envelope_id is null")
 check("nothing is owed after an ordinary run", owed == [], owed)
 
@@ -135,7 +135,7 @@ before_records = len(rows("select 1 from data_audit_log"))
 rc, out = run(["run", PATH], {"MOHIO_AUDIT_DATABASE_URL": unreachable})
 after_records = len(rows("select 1 from data_audit_log"))
 owed = rows("select e.envelope_id from mohio_audit_envelope e "
-            "left join mohio_audit_envelope_ack a on a.envelope_id = e.envelope_id "
+            "left join mohio_audit_envelope_receipt a on a.envelope_id = e.envelope_id "
             "where a.envelope_id is null")
 check("the record did not reach the trail", after_records == before_records,
       "before=%d after=%d" % (before_records, after_records))
@@ -148,7 +148,7 @@ check("the relay delivers what was owed",
       "rc=%s out=%s" % (rc, out[-400:]))
 check("nothing is owed afterwards",
       rows("select e.envelope_id from mohio_audit_envelope e "
-           "left join mohio_audit_envelope_ack a on a.envelope_id = e.envelope_id "
+           "left join mohio_audit_envelope_receipt a on a.envelope_id = e.envelope_id "
            "where a.envelope_id is null") == [], owed)
 
 print()

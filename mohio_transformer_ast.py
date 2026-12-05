@@ -78,8 +78,7 @@ from mohio_ast import (
     SectorDecl, FrameworkDecl, ConnectDecl, ShapeDecl, ShapeField, ShapeFieldModifier,
     TaskDecl, TaskParam, HoldDecl, LockDecl, ReleaseStmt, VarStateStmt, ComplianceDecl, SecurityDecl,
     JourneyDecl, JourneyMeta, SagaDecl, StepBlock, MioconnectDecl, IncludeDecl, RequireRoleDecl, GrantRoleDecl,
-    RateLimitDecl, TimespanDecl, TimespanAnchor, TimespanPrecision,
-    TimespanTimezone, TimespanRecurring, TimespanExclude,
+    RateLimitDecl, TimespanDecl, TimespanAnchor,
     # Closers
     Closer, PurposeBlock,
     # Routing blocks
@@ -91,6 +90,7 @@ from mohio_ast import (
     EachBlock, RepeatBlock, WhileBlock, SectionBlock,
     # Data operations
     RetrieveBlock, FindBlock, SaveBlock, UpdateBlock, UpdateWhereEmpty, RemoveBlock,
+    UpdateGuard, UpdateDecrease, UpdateWhereOther, WhenNothingChanged,
     FieldValue, MatchClause, WhereClause, AndClause, ReturnClause,
     OrderClause, LimitClause, CacheClause,
     # Result handlers
@@ -266,6 +266,38 @@ class CloserStack:
 # HELPERS
 # --------------------------------------------------------------
 
+def _timespan_bound_text(v):
+    """A timespan bound as the developer wrote it, for a message: a bare date, or a value's own text."""
+    if getattr(v, 'date', None):
+        return str(v.date) + ('T' + str(v.time) if getattr(v, 'time', None) else '')
+    if getattr(v, 'parts', None):                    # a bare date here arrives as a dotted name
+        return '.'.join(str(p) for p in v.parts)
+    if hasattr(v, 'value'):
+        return str(v.value)
+    return _token_str(v) if isinstance(v, Token) else str(v)
+
+
+def _timespan_bound_order_key(v, end):
+    """A literal timespan bound as text that sorts in time order, or None when it is known only at run (`now`,
+    `today`). A date-only LOW bound is its first moment and a date-only HIGH bound its last, so one day written
+    twice (`between 2026-01-31 and 2026-01-31`) is in order. Times are fixed width (`09:00`, `09:00:30`)."""
+    date = getattr(v, 'date', None)
+    if not date:
+        return None
+    time = getattr(v, 'time', None)
+    return f"{date}T{time or ('00:00' if end == 'low' else '99:99')}"
+
+
+# Timespan body words the grammar accepts and nothing runs yet (T1-TIMESPAN-BODY-WORDS-NOT-BUILT): the word,
+# and what a developer writing it expected, for the refusal.
+_TIMESPAN_WORDS_NOT_BUILT = {
+    'timezone': "a zone of the timespan's own",
+    'precision': 'a grain to round the window to',
+    'every': 'a repeat on chosen days',
+    'exclude': 'the days it names to leave out',
+}
+
+
 def _line(tree_or_token) -> int:
     """Extract line number from a Lark tree or token, return 0 if unavailable."""
     if isinstance(tree_or_token, Token):
@@ -296,6 +328,22 @@ def _refuse_duplicate_headers(owner, entries, example):
                 f"        {example}",
                 line=line or 0)
         seen[key] = (hname, written, line)
+
+
+class _AiOpt(tuple):
+    """An AI block option, ('ai_opt', KEY, value), that also knows the line it was written on, so a
+    repeated option can be refused by line. Still a 3-tuple everywhere it is read."""
+    line = 0
+
+
+def _ai_opt(children, key, val):
+    opt = _AiOpt(('ai_opt', key, val))
+    for c in children or []:
+        ln = _line(c) if isinstance(c, Token) else (getattr(c, 'line', 0) or 0)
+        if ln:
+            opt.line = ln
+            break
+    return opt
 
 
 def _refuse_repeated_line(owner, entries):
@@ -622,6 +670,131 @@ def _flatten_match(item):
     if type(item).__name__ in _MATCH_NODE_NAMES:
         return [item]
     return []
+
+
+_LIMITS_FORMS = (
+    (r'max\s+requests\s+\d+(\.\d+)?\s+per\s+second', 'max requests N per second'),
+    (r'max\s+steps\s+\d+', 'max steps N'),
+    (r'max\s+tokens\s+\d+', 'max tokens N'),
+    (r'max\s+calls\s+\d+', 'max calls N'),
+    (r'cost\s+ceiling\s+\d+(\.\d+)?', 'cost ceiling N'),
+    (r'timeout\s+\d+(\.\d+)?\s+\w+', 'timeout N <unit>'),
+)
+
+
+_SHAPE_FIELD_BETWEEN = _re_codes.compile(
+    r'^\s+([A-Za-z_]\w*)\s+as\s+([A-Za-z_][\w.]*)\b.*?\bbetween\s+(\S+)\s+and\s+(\S+)')
+
+
+def _shape_field_between(lines, closer_line):
+    """(line, field, type, low, high) for the first field of the shape closed at `closer_line` that writes
+    `between A and B`, or None. Read from the source lines between the shape's opener and its closer."""
+    if not closer_line or closer_line > len(lines):
+        return None
+    indent = len(lines[closer_line - 1]) - len(lines[closer_line - 1].lstrip())
+    for i in range(closer_line - 2, -1, -1):
+        text = lines[i]
+        if text.strip() and len(text) - len(text.lstrip()) <= indent:
+            if not _re_codes.match(r'\s*shape\s+\w', text):
+                return None
+            for j in range(i + 1, closer_line - 1):
+                m = _SHAPE_FIELD_BETWEEN.match(lines[j])
+                if m:
+                    return (j + 1,) + m.groups()
+            return None
+    return None
+
+
+def limits_line_not_taken(source):
+    """(line, message) for the first line inside a `limits` block that is none of the forms it takes, or None
+    (T1-LIMITS-UNKNOWN-WORD-MESSAGE). Such a line breaks the block, so the parser stops on `limits: done` and
+    names the closer; this names the line. The forms are `limits_body` in mohio.lark."""
+    import re as _re
+    inside, depth_indent = False, None
+    for n, raw in enumerate((source or '').splitlines(), 1):
+        code = raw.split('//', 1)[0].rstrip()
+        text = code.strip()
+        if not text:
+            continue
+        if text == 'limits':
+            inside, depth_indent = True, len(code) - len(code.lstrip())
+            continue
+        if not inside:
+            continue
+        if text == 'limits: done' or (len(code) - len(code.lstrip())) <= depth_indent:
+            inside = False
+            continue
+        if not any(_re.fullmatch(p, text) for p, _ in _LIMITS_FORMS):
+            forms = ', '.join(f for _, f in _LIMITS_FORMS)
+            return n, (f"Line {n}: `{text}` is not a line `limits` takes, so the block ends there and the "
+                       f"error lands on its closer.\n    `limits` takes: {forms}.\n"
+                       f"    For a spending cap, for example:  cost ceiling 0.50")
+    return None
+
+
+def _refuse_adjust_outside_update(children, verb):
+    """`balance.decrease 30` / `balance.increase 5` written inside a save or an upsert (reported by Ron
+    2026-11-21). The grammar takes the line there only so it can be refused here, at transform, where check,
+    run and serve all meet it: before, a save gave a raw parse error and an upsert misparsed into a dead
+    store and a closer mismatch. A save makes a new row, so there is no stored value to add to, and an upsert
+    refuses too (RULED by Ron 2026-11-23, 0z14): a new row's value is written on insert, not added to."""
+    adj = next((c for c in children if isinstance(c, UpdateDecrease)), None)
+    if adj is None:
+        return
+    src = next((c for c in children if isinstance(c, (DbRef, DottedName))), None)
+    if isinstance(src, DottedName):
+        table = src.parts[-1] if len(src.parts) >= 2 and src.parts[0] == 'db' else None
+    else:
+        table = getattr(src, 'table', None)
+    # A placeholder in a teaching example, never a value written anywhere: a block with no db source names
+    # none, and the example still shows the update form to write.
+    table = table or '<table>'
+    if any(isinstance(c, Token) and c.type == 'UPSERT' for c in children):
+        verb = 'upsert'
+    spelled = f"{adj.field}.{adj.op}"
+    amount = _adjust_amount_text(adj.value)
+    sign = 'adds to' if adj.op == 'increase' else 'subtracts from'
+    why = ("a save writes a new row, so there is no stored value to change"
+           if verb == 'save' else
+           f"{'an' if verb[:1] in 'aeiou' else 'a'} {verb} may create the row, whose value is written, not added to")
+    raise MohioCompileError(
+        f"Line {adj.line}: `{spelled}` {sign} the value already stored in `{adj.field}`, and {why}.\n"
+        f"Change a stored row with an update:\n"
+        f"    update db.{table}\n        match id to <the row's id>\n        {spelled} {amount}\n    update: done\n"
+        f"Or write the value itself:  {adj.field} <value>",
+        line=adj.line, code='adjust_outside_update')
+
+
+def _refuse_verb_first_adjust(name, value, line, where):
+    """`decrease balance by 50` / `increase balance by 50`, the spoken spelling of `balance.decrease 50`
+    (found by the langref sweep, INCREASE-DECREASE-CONTEXT-SWEEP 2026-11-22). It checked clean and read as
+    a line named `decrease` holding `balance by 50`, which is `balance` repeated 50 times: inside an update,
+    a save or an upsert it wrote a column named `decrease` (a shapeless table takes every column its writes
+    name, HC-122) and left `balance` as it was; on its own line it made a variable named `decrease`. Both
+    silent. Refused here, at transform, wherever a field line or a plain line is built."""
+    if str(name) not in ('decrease', 'increase') or type(value).__name__ != 'StringOpExpr' \
+            or getattr(value, 'operation', None) != 'by' or type(value.operand).__name__ != 'DottedName':
+        return
+    from mohio_pretokenizer import unmark
+    target = unmark('.'.join(str(p) for p in value.operand.parts))
+    amount = _adjust_amount_text(value.arg)
+    sign = 'subtracts' if name == 'decrease' else 'adds'
+    raise MohioCompileError(
+        f"Line {line}: `{name} {target} by {amount}` reads as a "
+        f"{'field' if where == 'field' else 'value'} named `{name}` holding `{target}` repeated {amount} times, "
+        f"so `{target}` would not change. Mohio {sign} with the dotted form, the name first:\n"
+        f"    {target}.{name} {amount}",
+        line=line, code='adjust_verb_first')
+
+
+def _adjust_amount_text(value):
+    """How the amount of `.decrease` / `.increase` reads in a message: a literal or a name as written."""
+    if isinstance(value, Literal):
+        return str(value.value)
+    if isinstance(value, DottedName):
+        from mohio_pretokenizer import unmark
+        return unmark('.'.join(str(p) for p in value.parts))
+    return '<amount>'
 
 
 def _take_match(items, verb, allow_blocks=()):
@@ -1098,6 +1271,21 @@ class MohioTransformer(Transformer):
                         "likely non-canonical. Valid comparisons: is above / is more than, "
                         "is below / is less than, is between A and B, contains, starts.with, "
                         "is empty, is not.")
+            elif bn == 'shape' and _shape_field_between(getattr(self, '_source_lines', None) or [], ln):
+                # `between` ON A SHAPE FIELD (found 2026-11-27): a word a `where` and a `when` take, written where
+                # a field's bounds go. The field line does not parse, and the closer was blamed instead.
+                _bl, _bname, _btype, _blo, _bhi = _shape_field_between(self._source_lines, ln)
+                raise MohioCompileError(
+                    f"Line {_bl}: `between` is not a rule a shape field takes, so the shape around it could not "
+                    f"be read. A shape bounds a field with `min` and `max`, or with `range`:\n"
+                    f"    {_bname} as {_btype} min {_blo} max {_bhi}\n"
+                    f"    {_bname} as {_btype} range {_blo} {_bhi}\n"
+                    f"  On a text field `min` and `max` count its characters. `between A and B` is the "
+                    f"comparison a `where` or a `when` asks.", line=_bl, code='shape_field_between')
+            elif bn == 'limits' and limits_line_not_taken('\n'.join(getattr(self, '_source_lines', None) or [])):
+                raise MohioCompileError(
+                    limits_line_not_taken('\n'.join(self._source_lines))[1],
+                    line=limits_line_not_taken('\n'.join(self._source_lines))[0])
             elif bn == 'operation':
                 # `operation` exists only inside a connector (RULED by Ron 2026-10-29), so one written
                 # on its own is not a malformed body: it is in the wrong place, and the fix is the home.
@@ -1384,7 +1572,7 @@ class MohioTransformer(Transformer):
         for scope, members in [("this shape", loose)] + [(f"table `{t}`", tb.fields) for t, tb in tables.items()]:
             first = {}
             for f in members:
-                written = getattr(f, '_written_name', None) or str(getattr(f, 'name', '') or '')
+                written = str(getattr(f, 'name', '') or '')
                 if written in first:
                     raise MohioCompileError(
                         f"Line {getattr(f, 'line', 0) or '?'}: {scope} declares the field `{written}` twice, on "
@@ -1536,6 +1724,15 @@ class MohioTransformer(Transformer):
                 + f"belongs on the shape that declares the field, not on the write. If both "
                 + f"are genuinely fields, put them on separate lines.",
                 line=ln)
+
+    def _refuse_repeated_field(self, fields, verb):
+        """ONE FIELD, ONE LINE, in a write or a call (the last-wins sweep, 2026-11-17). Measured through
+        `mio run`: a `save`, `update`, `save or update` or `upsert` naming one field twice stored the
+        last value, and a `call` naming one argument twice passed the last, each without a word. A
+        write's `match` is not a field line, so matching a field and setting it is unaffected."""
+        _refuse_repeated_line(f"this `{verb}`",
+                              [(str(getattr(f, 'name', '') or ''), getattr(f, 'line', 0) or 0)
+                               for f in fields if str(getattr(f, 'name', '') or '')])
 
     def _flatten_result_handlers(self, body: list) -> list:
         """Replace a `result_handlers` wrapper in an AI block's body with its handlers.
@@ -2069,10 +2266,73 @@ class MohioTransformer(Transformer):
         and its own method below, so nothing has to be inferred from a count.
         """
         name_tokens, type_name, mods = self._shape_field_parts(children)
-        f = self._make_shape_field(name_tokens[0] if name_tokens else None, type_name, mods, False)
-        # The whole written name, so `mfa.verified` and `mfa.at` are two fields to the duplicate check.
-        f._written_name = ".".join(str(t) for t in name_tokens)
-        return f
+        # A DOTTED NAME IS REFUSED (0z32, RULED by Ron 2026-12-01). It declared a field named by its
+        # first part and dropped the rest without a word, so a request sending `mfa.verified` never
+        # reached it. What a dotted name should mean is not designed; until it is, it is refused.
+        if len(name_tokens) > 1:
+            self._refuse_dotted_field(name_tokens, type_name)
+        # `color.allowed red, blue` with no field of its own declared an EMPTY field and dropped the
+        # values (0z32, the sibling). The values belong on the field's own line.
+        if any(isinstance(c, Token) and c.type == 'ALLOWED' for c in children):
+            self._refuse_allowed_without_field(name_tokens, children)
+        field = str(name_tokens[0]) if name_tokens else ''
+        for m in mods:
+            if getattr(m, '_status_line', None) and field != 'status':
+                vals = ", ".join(str(v) for v in (m.value or []))
+                raise MohioCompileError(
+                    f"Line {m._status_line}: `status.allowed` gives allowed values to the field `status`, but the "
+                    f"field it follows is `{field}`, so the values would land on `{field}` without a word. Write "
+                    f"the values on the field they belong to, after its type:\n"
+                    f"        status as text allowed {vals}",
+                    line=m._status_line, code='shape_status_allowed_misplaced')
+        return self._make_shape_field(name_tokens[0] if name_tokens else None, type_name, mods, False)
+
+    def _refuse_dotted_field(self, name_tokens, type_name):
+        written = ".".join(str(t) for t in name_tokens)
+        joined = str(name_tokens[0]) + "".join(str(t)[:1].upper() + str(t)[1:] for t in name_tokens[1:])
+        line = _line(name_tokens[0]) or 0
+        raise MohioCompileError(
+            f"Line {line or '?'}: the shape field `{written}` has a dot in its name. A shape field name is one "
+            f"word, and a dot does not declare a nested field: this line would declare a field named "
+            f"`{name_tokens[0]}` and drop `.{'.'.join(str(t) for t in name_tokens[1:])}` without a word. Name "
+            f"the field as one word:\n"
+            f"        {joined} as {type_name or 'text'}",
+            line=line, code='shape_field_dotted_name')
+
+    def _refuse_allowed_without_field(self, name_tokens, children):
+        name = str(name_tokens[0]) if name_tokens else 'field'
+        tree = _first_tree(children, 'allowed_list')
+        vals = ", ".join(str(t) for t in (tree.children if tree is not None else []) if isinstance(t, Token))
+        line = _line(name_tokens[0]) if name_tokens else 0
+        raise MohioCompileError(
+            f"Line {line or '?'}: `{name}.allowed {vals}` declares no field. A field takes its allowed values on "
+            f"its own line, after its type, and this line would declare an empty `{name}` and drop the values "
+            f"without a word. Write:\n"
+            f"        {name} as text allowed {vals}",
+            line=line or 0, code='shape_allowed_without_field')
+
+    def field_status_allowed_mod(self, children):
+        """`status.allowed a, b` on the line under a `status` field: that field's allowed values.
+
+        Its own name, so the field above can tell it from a bare `allowed` (the `status.` is dropped
+        from the tree). `shape_field` refuses it under any field not named `status`, and a bare `as`
+        as its first value is a dotted field name in disguise (`status.allowed as boolean`), which it
+        never meant."""
+        tree = _first_tree(children, 'allowed_list')
+        toks = [t for t in (tree.children if tree is not None else []) if isinstance(t, Token)]
+        kw = next((c for c in children if isinstance(c, Token) and c.type == 'ALLOWED'), None)
+        line = _line(kw) or 0
+        if toks and toks[0].type == 'NAME' and str(toks[0]) == 'as':
+            raise MohioCompileError(
+                f"Line {line or '?'}: the shape field `status.allowed` has a dot in its name. A shape field name "
+                f"is one word, and `status.allowed` is the line that gives a `status` field its allowed values, "
+                f"so this line would hand the word `as` to the field above as an allowed value. Name the field "
+                f"as one word:\n"
+                f"        statusAllowed as <type>",
+                line=line, code='shape_field_dotted_name')
+        mod = self.shape_field_mod(children)
+        mod._status_line = line
+        return mod
 
     def shape_field_group(self, children):
         """Several fields sharing everything written after them.
@@ -2088,6 +2348,18 @@ class MohioTransformer(Transformer):
         is exactly the same downstream as the same fields written on separate lines.
         """
         name_tokens, type_name, mods = self._shape_field_parts(children)
+        # The `status.allowed` line names ONE field; under a group it would copy the values onto every
+        # name in it (0z32's sibling, refused rather than guessed).
+        for m in mods:
+            if getattr(m, '_status_line', None):
+                names = ", ".join(str(t) for t in name_tokens)
+                vals = ", ".join(str(v) for v in (m.value or []))
+                raise MohioCompileError(
+                    f"Line {m._status_line}: `status.allowed` gives allowed values to one field, `status`, but the "
+                    f"line above it declares {names} together, so the values would land on every one of them "
+                    f"without a word. Declare `status` on its own line, with its values after its type:\n"
+                    f"        status as text allowed {vals}",
+                    line=m._status_line, code='shape_status_allowed_misplaced')
         return [self._make_shape_field(t, type_name, mods, True) for t in name_tokens]
 
     def field_pad_left(self, children):
@@ -2271,6 +2543,10 @@ class MohioTransformer(Transformer):
                 params.append(c)
             elif isinstance(c, list) and c and all(isinstance(p, TaskParam) for p in c):
                 params.extend(c)
+        # AN INPUT IS TAKEN ONCE (the last-wins sweep, 2026-11-17): `take a` twice checked clean, and
+        # with two different types one of them was simply not the one the task used.
+        _refuse_repeated_line(f"task `{name}`",
+                              [(f"take {p.name}", getattr(p, 'line', 0) or open_line) for p in params])
         type_node = _first_tree(children, 'type_name')
         return_type = _token_str(type_node) if type_node else None
         # v3.8: canonical task closer is 'task: done' not 'taskName: done'
@@ -2324,7 +2600,7 @@ class MohioTransformer(Transformer):
             if _tav:
                 raise MohioCompileError(_tav, line=_line(name_tok))
         value = next((c for c in children if not isinstance(c, Token)), None)
-        return FieldValue(name=name, value=value)
+        return FieldValue(name=name, value=value, line=_line(name_tok) if name_tok else 0)
 
     def task_param(self, children):
         """name [as type] [required|optional|default <value>] -- one task parameter.
@@ -2405,6 +2681,10 @@ class MohioTransformer(Transformer):
         for c in children:
             if isinstance(c, list):
                 params.extend(c)
+        _take = next((c for c in children if isinstance(c, Token)), None)
+        for p in params:
+            if not getattr(p, 'line', 0):
+                p.line = _line(_take) if _take is not None else 0
         return params
 
     def retired_typed_decl(self, children):
@@ -2724,7 +3004,8 @@ class MohioTransformer(Transformer):
             raise MohioCompileError(
                 f"Line {line}: `verify signature ... within ...` needs a positive freshness window, "
                 f"for example `within 5 minutes`.")
-        return VerifySignatureDecl(secret_env=secret.key, header=header, within_seconds=within_seconds)
+        return VerifySignatureDecl(secret_env=secret.key, header=header, within_seconds=within_seconds,
+                                   line=line)
 
     def grant_role_decl(self, children):
         # GRANT ROLE value_expr (FOR NAME value_expr)? -- the value nodes are the non-token
@@ -2783,9 +3064,31 @@ class MohioTransformer(Transformer):
         name_token = next((c for c in children if isinstance(c, Token)
                            and c.type == 'NAME'), None)
         open_line = _line(name_token)
-        body = [c for c in children
-                if not isinstance(c, Token) and not isinstance(c, Closer)]
+        body = []
+        for c in children:
+            if isinstance(c, list):                  # `between` is two anchors, its low end and its high end
+                body.extend(c)
+            elif not isinstance(c, Token) and not isinstance(c, Closer):
+                body.append(c)
         self._validate_closer('timespan', children, open_line)
+        _anchors = [a for a in body if isinstance(a, TimespanAnchor)]
+        # `between` answers both bounds, so a `start`, `end` or `until` beside it is a second answer for one.
+        _bw = next((a for a in _anchors if a.anchor_type == 'between'), None)
+        _beside = next((a for a in _anchors if a.anchor_type in ('start', 'end', 'until')), None)
+        if _bw is not None and _beside is not None:
+            raise MohioCompileError(
+                f"Line {_beside.line or open_line}: timespan `{name_token}` has a `between` on line "
+                f"{_bw.line or '?'}, which gives it both its ends, and a `{_beside.anchor_type}` on line "
+                f"{_beside.line or '?'}, a second answer for one of them; one would be ignored without a word. "
+                f"Keep the `between` line, or write `start` and `end` (or `until`) instead.",
+                line=_beside.line or open_line, code='timespan_bound_twice')
+        # ONE START, ONE END (the last-wins sweep, 2026-11-17): the window read every anchor in turn
+        # and kept the last, so a second `start`, or an `end` beside an `until` (the same bound),
+        # moved the window without a word. A `between`'s high end is counted with its low end.
+        _refuse_repeated_line(f"timespan `{name_token}`",
+                              [("end" if a.anchor_type in ('end', 'until') else a.anchor_type,
+                                getattr(a, 'line', 0) or open_line)
+                               for a in _anchors if a.anchor_type != 'through'])
         return TimespanDecl(
             name=str(name_token) if name_token else "",
             body=body,
@@ -2858,24 +3161,46 @@ class MohioTransformer(Transformer):
                                        'TIMEZONE', 'EVERY', 'EXCLUDE', 'BETWEEN')), "")
         values = [c for c in children if not isinstance(c, Token)]
         keyword_lower = keyword.lower()
+        _kw_tok = next((c for c in children if isinstance(c, Token) and c.type == keyword), None)
+        _ln = _line(_kw_tok) if _kw_tok is not None else 0
+        # A WORD THAT WAS ACCEPTED AND IGNORED REFUSES AS NOT BUILT (found 2026-11-20 building `between`):
+        # each of these made a node nothing reads, so `exclude weekends` checked clean and kept the weekend
+        # rows. Each needs its own design before it can mean something.
+        if keyword_lower in _TIMESPAN_WORDS_NOT_BUILT:
+            raise MohioCompileError(  # T1-TIMESPAN-BODY-WORDS-NOT-BUILT
+                f"Line {_ln}: `{keyword_lower}` in a timespan is not built in this release. It used to be "
+                f"accepted and ignored, so {_TIMESPAN_WORDS_NOT_BUILT[keyword_lower]} was never applied. "
+                f"Remove the line; the window's `start` and `end` (or `between`) still run.",
+                line=_ln, code='timespan_word_not_built')
+        # A zone written after a time is the same unbuilt design, a window in a zone of its own: the zone was
+        # dropped with nothing said. A timespan reads the app zone, the journey's `timezone`.
+        for _v in values:
+            if type(_v).__name__ == 'DatetimeExpr' and getattr(_v, 'timezone', None):
+                raise MohioCompileError(  # T1-TIMESPAN-BODY-WORDS-NOT-BUILT
+                    f"Line {_ln}: a zone after a time in a timespan (`at {_v.time} {_v.timezone}`) is not built "
+                    f"in this release, and the zone was dropped with nothing said. A timespan reads the app "
+                    f"zone, the journey's `timezone`. Write the time alone: `at {_v.time}`.",
+                    line=_ln, code='timespan_word_not_built')
+        # `between A and B` IS BOTH ENDS, INCLUDED (RULED by Ron 2026-11-20, uniform with `is between`): a
+        # date-only B covers its whole day, a B with a time covers that moment. It used to reach the
+        # `return Node()` below and vanish. Its low end is marked `between` and its high end `through`, so
+        # the declaration can name `between` when a `start` or an `end` beside it answers the same bound.
+        if keyword_lower == 'between':
+            _lo, _hi = _timespan_bound_order_key(values[0], 'low'), _timespan_bound_order_key(values[1], 'high')
+            if _lo and _hi and _hi < _lo:
+                _lo_t, _hi_t = _timespan_bound_text(values[0]), _timespan_bound_text(values[1])
+                raise MohioCompileError(
+                    f"Line {_ln}: `between {_lo_t} and {_hi_t}` ends before it starts, so the window would "
+                    f"hold nothing. Write the earlier one first:\n"
+                    f"        between {_hi_t} and {_lo_t}", line=_ln, code='between_bounds_reversed')
+            return [TimespanAnchor(anchor_type='between', datetime_expr=values[0], line=_ln),
+                    TimespanAnchor(anchor_type='through', datetime_expr=values[1], line=_ln)]
         if keyword_lower in ('start', 'end', 'until'):
+            _kw = next((c for c in children if isinstance(c, Token)
+                        and c.type in ('START', 'END', 'UNTIL')), None)
             return TimespanAnchor(anchor_type=keyword_lower,
-                                  datetime_expr=values[0] if values else None)
-        elif keyword_lower == 'precision':
-            name = next((str(c) for c in children
-                         if isinstance(c, Token) and c.type == 'NAME'), "")
-            return TimespanPrecision(precision=name)
-        elif keyword_lower == 'timezone':
-            tz = next((str(c).strip('"') for c in children
-                       if isinstance(c, Token)
-                       and c.type in ('STRING', 'NAME')), "")
-            return TimespanTimezone(timezone=tz)
-        elif keyword_lower == 'every':
-            pattern = _token_str(values[0]) if values else ""
-            return TimespanRecurring(pattern=pattern)
-        elif keyword_lower == 'exclude':
-            return TimespanExclude(exclude_type=str(values[0]) if values else "")
-
+                                  datetime_expr=values[0] if values else None,
+                                  line=_line(_kw) if _kw is not None else 0)
         # A TIMESPAN ANCHORED TO A TIME OF DAY IS DECLARED AND NOT BUILT, and it used to
         # reach the `return Node()` below and vanish. `_START value_expr _AT TIME_LIT` and
         # its `_END` twin are grammar forms whose keyword terminals are FILTERED, so the
@@ -2930,6 +3255,7 @@ class MohioTransformer(Transformer):
                 [c for c in children if not isinstance(c, Token)]
             )
             self._refuse_path_on_listener_with_handlers(body, path, shape_name, open_line)
+            self._refuse_repeated_route_clause(body)
             # A STANDALONE HANDLER, exactly the node the old `new sh.X` produced (RULED 2026-10-07:
             # `listen for sh.X` replaces it with the same behaviour). It joins the per-handler
             # registry like any other top-level handler; wrapping it in a ListenBlock made each one
@@ -3146,6 +3472,24 @@ class MohioTransformer(Transformer):
                 if not isinstance(c, Token)
                 and type(c).__name__ not in ('Closer', 'DurationExpr')]
         return ClientIdle(ms=ms, body=body, line=open_line)
+
+    def client_listen_key(self, children):
+        """`listen for key.press "escape"` (page-wide) or `... on #sel` (keys pressed inside that
+        element). The key name is kept as written; mohio_mioscript resolves it and refuses one that is
+        not a key, at check and at run alike."""
+        from mohio_ast import ClientListener
+        open_token = next((c for c in children
+                           if isinstance(c, Token) and c.type == 'LISTEN'), None)
+        open_line = _line(open_token)
+        self._validate_closer('listen', children, open_line)
+        toks = [c for c in children if isinstance(c, Token)]
+        event = next(str(t) for t in toks if t.type in ('KEY_HOLD', 'KEY_RELEASE', 'KEY_PRESS'))
+        named = [t for t in toks if t.type in ('STRING', 'SELECTOR')]
+        key = _unquote(str(named[0]))
+        selector = _seltext(named[1]) if len(named) > 1 else ''
+        body = [c for c in children
+                if not isinstance(c, Token) and type(c).__name__ != 'Closer']
+        return ClientListener(event=event, selector=selector, body=body, key=key, line=open_line)
 
     def client_listen_change(self, children):
         from mohio_ast import ClientListener
@@ -3644,9 +3988,18 @@ class MohioTransformer(Transformer):
         body = self._body_without_closer(
             [c for c in children if not isinstance(c, Token)]
         )
+        self._refuse_repeated_route_clause(body)
         return RequestBlock(shape=shape_name,
                             path=str(path_token) if path_token else None,
                             body=body, line=open_line)
+
+    def _refuse_repeated_route_clause(self, body):
+        """A route verifies its signature ONCE (the last-wins sweep, 2026-11-17). The run reads the
+        first `verify signature` line of a route and nothing after it, so a second one, a different
+        secret or a tighter `within`, was ignored without a word."""
+        from mohio_ast import VerifySignatureDecl
+        _refuse_repeated_line("this route", [("verify signature", getattr(b, 'line', 0) or 0)
+                                             for b in (body or []) if isinstance(b, VerifySignatureDecl)])
 
     def change_block(self, children):
         sh_token = next((c for c in children
@@ -3841,6 +4194,10 @@ class MohioTransformer(Transformer):
                 if not isinstance(c, Token)
                 and not isinstance(c, Closer)
                 and c is not None]
+        # ONE TIMEZONE, ONE TENANCY (the last-wins sweep, 2026-11-17): a journey kept the last of each.
+        _refuse_repeated_line(f"journey `{name}`",
+                              [(b.kind, getattr(b, 'line', 0) or open_line) for b in body
+                               if isinstance(b, JourneyMeta) and b.kind in ('timezone', 'serves')])
         return JourneyDecl(name=name, body=body, line=open_line)
 
     def _reject_quoted_path(self, children, construct):
@@ -3994,6 +4351,26 @@ class MohioTransformer(Transformer):
         # this reduces to "otherwise requires a when" here specifically -- not a special case,
         # the same shared check, just nothing else it could possibly find in this block shape.
         self._validate_lone_otherwise(whens + ([otherwise] if otherwise else []), _line(open_token))
+        # THE SAME `when` TWICE (the last-wins sweep, 2026-11-17): a `check` answers from the first
+        # arm that matches, so a second arm testing exactly what the first tests can never run.
+        # Compared by the arm's own written line, so only a repeat a reader would call the same
+        # test is refused.
+        _seen_when = {}
+        for w in whens:
+            key = getattr(w, '_written_test', None)
+            if not key:
+                continue
+            wl = getattr(w, 'line', 0) or 0
+            # Two arms from ONE line are one line read as two (`when x is.in colors`), which the split
+            # check refuses with its own message; a repeat is two lines.
+            if key in _seen_when and _seen_when[key] != wl:
+                raise MohioCompileError(
+                    f"Line {wl or '?'}: `{key}` is written twice in this `check`, on line "
+                    f"{_seen_when[key] or '?'} and line {wl or '?'}. A `check` answers from the first "
+                    f"arm that matches, so the arm on line {wl or '?'} can never run. Keep one, or "
+                    f"change one test so the two ask different things.",
+                    line=wl or 0, code="check_when_twice")
+            _seen_when[key] = getattr(w, 'line', 0) or 0
         return CheckBlock(value=value, when_clauses=whens,
                           otherwise=otherwise, as_name=as_name, line=open_line)
 
@@ -4016,21 +4393,40 @@ class MohioTransformer(Transformer):
         non_tokens = [c for c in children if not isinstance(c, Token)]
         value = non_tokens[0] if non_tokens else None
         body  = non_tokens[1:]
-        return CheckWhen(value=value, condition=condition, body=body)
+        return self._when_with_test(CheckWhen(value=value, condition=condition, body=body), children)
+
+    def _when_with_test(self, when, children):
+        """Give an arm its line and the test it writes, as written (`when x is more than 1`), so a
+        `check` can refuse the same test twice. The text is the arm's own line up to an arrow or a
+        comment, whitespace collapsed; an arm whose test runs onto a second line carries none."""
+        tok = next((c for c in children if isinstance(c, Token)), None)
+        ln = _line(tok) if tok is not None else 0
+        when.line = ln
+        lines = getattr(self, '_source_lines', None) or []
+        if ln and ln <= len(lines):
+            raw = lines[ln - 1]
+            for cut in ('->', '//', '/*'):
+                if cut in raw:
+                    raw = raw[:raw.index(cut)]
+            text = ' '.join(raw.split())
+            first_word = text.split(' ', 1)[0].lower() if text else ''
+            if first_word in ('when', 'is', 'above', 'below', 'not', 'contains', 'is_in', 'in'):
+                when._written_test = text
+        return when
 
     def check_morethan(self, children):
         # `check x / is more than n` -- same comparison as `is above n` (>).
         non_tokens = [c for c in children if not isinstance(c, Token)]
         value = non_tokens[0] if non_tokens else None
         body  = non_tokens[1:]
-        return CheckWhen(value=value, condition='above', body=body)
+        return self._when_with_test(CheckWhen(value=value, condition='above', body=body), children)
 
     def check_lessthan(self, children):
         # `check x / is less than n` -- same comparison as `is below n` (<).
         non_tokens = [c for c in children if not isinstance(c, Token)]
         value = non_tokens[0] if non_tokens else None
         body  = non_tokens[1:]
-        return CheckWhen(value=value, condition='below', body=body)
+        return self._when_with_test(CheckWhen(value=value, condition='below', body=body), children)
 
     def check_mioql_block(self, children):
         # A1 MioQL: check exists / check count / check unique.
@@ -4797,6 +5193,7 @@ class MohioTransformer(Transformer):
         )
 
     def save_block(self, children):
+        _refuse_adjust_outside_update(children, 'save')
         open_token = next((c for c in children
                            if isinstance(c, Token) and c.type == 'SAVE'), None)
         open_line = _line(open_token)
@@ -4810,6 +5207,7 @@ class MohioTransformer(Transformer):
         # so there is no other kind of field line to collect.
         fields = [c for c in children if isinstance(c, FieldValue)]
         self._refuse_two_fields_on_one_line(fields, 'save')
+        self._refuse_repeated_field(fields, 'save')
         handlers_node = next((c for c in children
                               if _is_tree(c, 'result_handlers')), None)
         handlers = []
@@ -4992,6 +5390,83 @@ class MohioTransformer(Transformer):
         tok = next((c for c in children if isinstance(c, Token) and c.type == 'WHERE'), None)
         return UpdateWhereEmpty(field=parts[-1], line=_line(tok))
 
+    # The comparisons an `only when` guard runs in the update's own statement (T1-CAS-INEQUALITY-GUARD):
+    # the ruled vocabulary (is above / is below / is not below / is not above / is between / is / is not,
+    # their spoken aliases and the symbols in ( )), the empty tests, and the text words contains / starts
+    # with / ends with (T1-UPDATE-GUARD-MORE-FORMS, a LIKE or a $regex in the same statement). The rest of
+    # a `where`'s words (the moment forms, a list, a length) are not built in a guard yet and refuse at check.
+    # The moment words (is after, is before, is not after, is not before, is newer than, is older than) join them
+    # on a declared datetime (0z4 slice 4, 2026-11-27): the same byte-order comparison a pushed find runs.
+    _GUARD_CONDITIONS = frozenset(('is', 'is_not', '==', '!=', 'above', 'below', 'not_above', 'not_below',
+                                   'between', '>', '<', '>=', '<=', 'empty', 'not_empty',
+                                   'contains', 'starts', 'starts_with', 'ends', 'ends_with',
+                                   'before', 'after', 'older', 'newer', 'not_after', 'not_before'))
+
+    def update_only_when(self, children):
+        """`only when <comparison>` inside an update: the value guard, in the update's own WHERE."""
+        return self._update_guard(children, 'WHEN', 'only when')
+
+    def _update_guard(self, children, tok_type, word):
+        """The value guard of an update, written `only when <comparison>` or `where <comparison>` (RULED by
+        Ron 2026-11-23: `where` is the same guard, through the same allow-list and the same statement)."""
+        tok = next((c for c in children if isinstance(c, Token) and c.type == tok_type), None)
+        line = _line(tok)
+        clause = self._build_where(children, WhereClause)
+        if clause.condition not in self._GUARD_CONDITIONS:
+            words = self._source_line_text(line) or clause.condition
+            # DEFER-CHECK-MIRRORED: refused here, at transform, so check and run refuse it alike.
+            raise MohioCompileError(
+                f"Line {line}: `{words}` is a comparison an update guard does not run yet. `{word}` "
+                f"takes is above, is below, is not below, is not above, is between, is, is not, "
+                f"is empty, contains, starts with and ends with, and on a date and time is after, is "
+                f"before, is not after and is not before, and joins them to the update's own "
+                f"statement so the test and the write are "
+                f"one step. Its other words are not built in a guard yet (T1-UPDATE-GUARD-MORE-FORMS).\n"
+                f"Write the guard with one of those, for example:\n"
+                f"    {word} {(clause.field or 'balance').split('.')[-1]} is <value>", line=line,
+                code='update_guard_form_not_built')
+        return UpdateGuard(clause=clause, line=line, word=word)
+
+    def _source_line_text(self, line):
+        lines = getattr(self, '_source_lines', None) or []
+        return ' '.join(lines[line - 1].split()) if line and line <= len(lines) else ''
+
+    def save_adjust(self, children):
+        """`.decrease` / `.increase` inside a save or an upsert: passed up so the block refuses it by name."""
+        return children[0]
+
+    def update_decrease(self, children):
+        """`balance.decrease amount` inside an update: balance = balance - amount, in one statement."""
+        return self._update_adjust(children, 'decrease')
+
+    def update_increase(self, children):
+        """`balance.increase amount` (Q7, RULED 2026-11-18): balance = balance + amount, in one statement."""
+        return self._update_adjust(children, 'increase')
+
+    def _update_adjust(self, children, op):
+        tok = next((c for c in children if isinstance(c, Token)), None)
+        line = _line(tok)
+        if tok is not None and tok.type in ('UPDATE_DECREASE_UV', 'UPDATE_INCREASE_UV'):
+            from mohio_pretokenizer import unmark_dotted
+            left, _rest = unmark_dotted(str(tok))
+            field = str(left)
+        else:
+            field = str(next(c for c in children if isinstance(c, Token) and c.type == 'NAME'))
+        value = next((c for c in children if not isinstance(c, Token)), None)
+        return UpdateDecrease(field=field, value=value, line=line, op=op)
+
+    def update_where_other(self, children):
+        """`where <comparison>` in an update (RULED by Ron 2026-11-23): the value guard, the same one `only
+        when` writes, joined to the update's own statement. `match` stays the row's equality key.
+        `where <field> is empty` keeps its own rule (update_where_empty), which also picks the row."""
+        return self._update_guard(children, 'WHERE', 'where')
+
+    def when_nothing_changed(self, children):
+        """`when nothing changed`: the update's affected-row count was 0."""
+        tok = next((c for c in children if isinstance(c, Token) and c.type == 'WHEN'), None)
+        body = [c for c in children if not isinstance(c, Token)]
+        return WhenNothingChanged(value=None, condition='nothing_changed', body=body, line=_line(tok))
+
     def update_field(self, children):
         """v3.8 grammar: field value inside update block."""
         return self.save_field(children)
@@ -5010,7 +5485,7 @@ class MohioTransformer(Transformer):
                             if isinstance(x, FieldValue))
             elif type(c).__name__ in _MATCH_NODE_NAMES:
                 body.extend(_take_match([c], 'update'))
-            elif isinstance(c, (FieldValue, UpdateWhereEmpty)):
+            elif isinstance(c, (FieldValue, UpdateWhereEmpty, UpdateGuard, UpdateDecrease)):
                 body.append(c)
         # SIBLING of the save case: `update` collects the same FieldValue nodes from the same
         # newline-blind grammar, so `set st "ZZZ" allowed "c"` splits the same way and writes
@@ -5018,6 +5493,18 @@ class MohioTransformer(Transformer):
         # found separately.
         self._refuse_two_fields_on_one_line(
             [c for c in body if isinstance(c, FieldValue)], 'update')
+        self._refuse_repeated_field([c for c in body if isinstance(c, FieldValue)], 'update')
+        # A field written AND decreased in one update, or decreased twice, has two answers for one
+        # column in one statement; refused, naming the line, rather than one silently winning.
+        _set = {str(c.name) for c in body if isinstance(c, FieldValue)}
+        _seen = set()
+        for d in (c for c in body if isinstance(c, UpdateDecrease)):
+            if d.field in _set or d.field in _seen:
+                raise MohioCompileError(
+                    f"Line {d.line}: `{d.field}` is changed twice in this update ({'written and ' + d.op + 'd' if d.field in _set else 'adjusted twice'}), "
+                    f"and one statement can give a column only one new value. Keep one line for it, "
+                    f"for example:\n    {d.field}.{d.op} amount", line=d.line, code='update_field_twice')
+            _seen.add(d.field)
         handlers_node = next((c for c in children
                               if _is_tree(c, 'result_handlers')), None)
         handlers = []
@@ -5423,6 +5910,21 @@ class MohioTransformer(Transformer):
         # since_anchor now just wraps a single dt_point result.
         return children[0] if children else TimeExpr(base='now()')
 
+    def from_anchor(self, children):
+        return children[0] if children else TimeExpr(base='now()')
+
+    def dt_value(self, children):
+        """A moment held in a value (Q3, RULED 2026-11-18): `when due is after start`. The name is
+        evaluated at the comparison, where a date is the whole day as written in place. A bare `now`,
+        `today` or `yesterday` here is the anchor word, so the two readings of it agree."""
+        d = children[0] if children else None
+        parts = [str(p) for p in (getattr(d, 'parts', None) or [])]
+        if len(parts) == 1 and parts[0].lower() == 'now':
+            return TimeExpr(base='now()')
+        if len(parts) == 1 and parts[0].lower() in ('today', 'yesterday'):
+            return TimeExpr(base=parts[0].lower())
+        return d
+
     def time_constant(self, children):
         """A calendar time_constant token (TODAY/YESTERDAY/LAST_WEEK/THIS_MONTH/...) -> a
         calendar TimePeriod, used by `is.in <period>`. (Section 2, 2026-08-01: before this,
@@ -5704,8 +6206,10 @@ class MohioTransformer(Transformer):
                                      if isinstance(t, Token)) or type_name
             elif isinstance(c, dict):
                 modifiers.append(c)
+        _first = next((c for c in children if isinstance(c, Token)), None)
         return MiovalidateRule(field_name=field_name,
-                               type_name=type_name, modifiers=modifiers)
+                               type_name=type_name, modifiers=modifiers,
+                               line=_line(_first) if _first is not None else 0)
 
     def miovalidate_mod(self, children):
         toks = [c for c in children if isinstance(c, Token)]
@@ -5982,15 +6486,18 @@ class MohioTransformer(Transformer):
                     f'    The form is:  confidence above 0.99')
 
         self._refuse_when_on_ai_block('ai.decide', body, open_line)
+        self._refuse_repeated_ai_clause('ai.decide', body, open_line)
+        self._refuse_weigh_shapes('ai.decide', body)
 
         has_not_confident = any(isinstance(b, NotConfidentBlock) for b in body)
         if not has_not_confident:
+            # The same finding, and the same code, as the check-time validator's: check reports it once
+            # (T2-NOT-CONFIDENT-DOUBLE-MESSAGE); run and serve, which stop at this layer, still meet it.
             raise MohioCompileError(
-                f'ai.decide "{name}" is missing a "not confident" block.\n'
-                f'Every ai.decide must define what happens when confidence '
-                f'falls below threshold.\n'
-                f'Add a "not confident" block inside this ai.decide.',
-                line=open_line
+                f"ai.decide '{name}' is missing a 'not confident' block.\n"
+                f"Every ai.decide must define what happens when confidence falls below threshold.\n"
+                f"Add 'not confident' inside 'ai.decide {name}'.",
+                line=open_line, code='ai_decide_no_not_confident'
             )
 
         return AiDecideBlock(
@@ -5999,6 +6506,36 @@ class MohioTransformer(Transformer):
             context=ai_opts['context'], temperature=ai_opts['temperature'],
             model=ai_opts['model'],
         )
+
+    def _refuse_weigh_shapes(self, verb, body):
+        """`weigh txn.card mask.all except last 4` was read as a variable named `weigh` holding the masked
+        value, so the block weighed nothing on that line, and it checked clean (found 2026-11-22 testing
+        T1-AI-AUDIT-DOTTED-WEIGH-LABEL). (A second `weigh` line, found the same day, is additive: the run
+        reads every one, `_collect_weigh_inputs`.)"""
+        for b in body or []:
+            if type(b).__name__ == 'Assignment' and str(getattr(b, 'name', '')) == 'weigh':
+                raise MohioCompileError(
+                    f"Line {getattr(b, 'line', 0) or '?'}: this line was read as a variable named `weigh`, "
+                    f"not as an input to this `{verb}`, so the block weighs nothing on it. A value that is "
+                    f"changed first (masked, for example) is named on its own line above the block, and "
+                    f"the name is weighed:\n    card_last4 txn.card mask.all except last 4\n"
+                    f"    ...\n        weigh card_last4",
+                    line=getattr(b, 'line', 0) or 0, code='ai_weigh_not_an_input')
+
+    def _refuse_repeated_ai_clause(self, verb, body, open_line):
+        """ONE GATE, ONE FALLBACK, ONE TRAIL (the last-wins sweep, 2026-11-17). The run reads the first
+        `confidence above`, `not confident`, `on.failure`, `on.success` and `ai.audit to` of the
+        block, so a second one of any (a stricter gate, another fallback, a second trail) checked
+        clean and was ignored."""
+        from mohio_ast import AiAuditStmt
+        names = ((ConfidenceCheck, "confidence above"), (NotConfidentBlock, "not confident"),
+                 (OnFailure, "on.failure"), (OnSuccess, "on.success"), (AiAuditStmt, "ai.audit to"))
+        entries = []
+        for b in body or []:
+            for cls, written in names:
+                if isinstance(b, cls):
+                    entries.append((written, getattr(b, 'line', 0) or 0))
+        _refuse_repeated_line(f"this `{verb}`", entries)
 
     def ai_compare_block(self, children):
         # ai.compare <name> ... ai.compare: done
@@ -6044,6 +6581,7 @@ class MohioTransformer(Transformer):
         body = self._body_without_closer(remaining)
         self._refuse_decorative_confidence(verb, body, open_line, gate_only=True)
         self._refuse_when_on_ai_block(verb, body, open_line)
+        self._refuse_weigh_shapes(verb, body)
 
         return node_cls(
             name=name, return_type=return_type, body=body, line=open_line,
@@ -6150,6 +6688,13 @@ class MohioTransformer(Transformer):
             # After bottom-up transform, ai_opt_* returns ('ai_opt', KEY, val) tuples
             return isinstance(child, tuple) and len(child) == 3 and child[0] == 'ai_opt'
 
+        _opt_seen = []
+        for child in children:
+            if _is_ai_opt(child):
+                _opt_seen.append((str(child[1]).replace('_', ' '), getattr(child, 'line', 0) or 0))
+        # ONE OF EACH (the last-wins sweep, 2026-11-17): each option below is assigned in turn, so a
+        # second `goal` or `model` replaced the first without a word.
+        _refuse_repeated_line("this AI block", _opt_seen)
         for child in children:
             if _is_ai_opt(child):
                 _, key, val = child
@@ -6201,7 +6746,7 @@ class MohioTransformer(Transformer):
         """
         val = self._opt_val(children)
         if val:
-            return ('ai_opt', keyword, val)
+            return _ai_opt(children, keyword, val)
         node = next((c for c in children if not isinstance(c, Token)), None)
         if node is not None and type(node).__name__ != 'Literal':
             raise MohioCompileError(
@@ -6214,7 +6759,7 @@ class MohioTransformer(Transformer):
                 "    Or interpolate it into the text deliberately: " + keyword +
                 " \"Handle {{ ticket.title }}\".",
                 line=getattr(node, 'line', None))
-        return ('ai_opt', keyword, val)
+        return _ai_opt(children, keyword, val)
 
     def ai_opt_goal(self, children):
         return self._instruction_opt(children, 'goal')
@@ -6237,14 +6782,14 @@ class MohioTransformer(Transformer):
         """
         val = self._opt_val(children)
         if val:
-            return ('ai_opt', 'context', val)
+            return _ai_opt(children, 'context', val)
         node = next((c for c in children if not isinstance(c, Token)), None)
-        return ('ai_opt', 'context', node if node is not None else "")
+        return _ai_opt(children, 'context', node if node is not None else "")
     def ai_opt_temperature(self, children):
         val = self._opt_val(children)
         # A temperature that is not a number used to become 1.0 with nothing said.
         try:
-            return ('ai_opt', 'temperature', float(val))
+            return _ai_opt(children, 'temperature', float(val))
         except (TypeError, ValueError):
             raise MohioCompileError(
                 f"`temperature {val}` needs a number. Write one, as in `temperature 0.2`.",
@@ -6255,10 +6800,10 @@ class MohioTransformer(Transformer):
         # larger one the author never wrote.
         tok = next((c for c in children if isinstance(c, Token) and c.type == 'NUMBER'), None)
         if tok is not None:
-            return ('ai_opt', 'max_tokens', _whole_number(tok, 'max tokens', 'max tokens 500'))
-        return ('ai_opt', 'max_tokens', int(val))
+            return _ai_opt(children, 'max_tokens', _whole_number(tok, 'max tokens', 'max tokens 500'))
+        return _ai_opt(children, 'max_tokens', int(val))
     def ai_opt_model(self, children):
-        return ('ai_opt', 'model', self._opt_val(children).strip('"'))
+        return _ai_opt(children, 'model', self._opt_val(children).strip('"'))
 
     def ai_decide_body(self, children):
         return children[0] if children else None
@@ -7165,6 +7710,40 @@ class MohioTransformer(Transformer):
                         if not isinstance(c, Token) and c is not dotted]
         args = arg_children[0] if arg_children else None
         params = arg_children[1:] if len(arg_children) > 1 else []
+        # `balance.decrease 30` / `balance.increase 5` ON THEIR OWN LINE (reported by Ron 2026-11-21). The
+        # grammar reads any word.word as a service call, so this checked clean and refused at run as a call
+        # to a service named `balance`. No service has a decrease or increase, so the line is the value's own
+        # verb: it RESTATES the variable, `balance (balance - 30)`, and keeps every rule a restatement has
+        # (held, locked, text, a declared type, another currency), at check and at run alike.
+        if dotted and len(dotted.parts) >= 2 and dotted.parts[-1] in ('decrease', 'increase'):
+            line = getattr(dotted, '_src_line', 0) or getattr(args, 'line', 0) or 0
+            spelled = '.'.join(dotted.parts)
+            # No amount on the line. A statement does not end at the line break, so `balance.decrease` with
+            # nothing after it took the NEXT line as a parameter (`show balance`), and `balance.decrease by 30`
+            # took `by 30` the same way; both reached the evaluator as a compiler gap.
+            if args is None or params or (isinstance(args, Tree) and args.data == 'service_param'):
+                lead = args.children[0] if isinstance(args, Tree) and args.children else None
+                said = (f" `{lead}` is not part of it: the amount follows the verb directly"
+                        if isinstance(lead, Token) and str(lead) in ('by', 'to', 'of') else
+                        " The amount goes on the same line, straight after the verb")
+                raise MohioCompileError(
+                    f"Line {line}: `{spelled}` needs the amount to {dotted.parts[-1]} by.{said}, "
+                    f"for example:\n    {spelled} 30", line=line, code='adjust_without_amount')
+            amount = _adjust_amount_text(args)
+            if len(dotted.parts) > 2:
+                owner, fname = '.'.join(dotted.parts[:-2]), dotted.parts[-2]
+                raise MohioCompileError(
+                    f"Line {line}: `{spelled} {amount}` would change the field `{fname}` of `{owner}` in "
+                    f"memory, and Mohio has no form that changes a field of a record in place.\n"
+                    f"To change the stored value, change it in the database:\n"
+                    f"    update db.<table>\n        match id to {owner}.id\n"
+                    f"        {fname}.{dotted.parts[-1]} {amount}\n    update: done\n"
+                    f"Or give the number its own name and change that:  {fname} {owner}.{fname}",
+                    line=line, code='adjust_record_field')
+            name = dotted.parts[0]
+            op = '-' if dotted.parts[-1] == 'decrease' else '+'
+            return Assignment(name=name, value=MathExpr(left=DottedName(parts=[name], line=line), op=op,
+                                                        right=args, line=line), line=line)
         return ServiceCallStmt(service=service, method=method,
                                args=args, params=params)
 
@@ -7174,9 +7753,12 @@ class MohioTransformer(Transformer):
         # head and produced parts=['index'] -- the service name vanished, and the not-built check
         # never saw a service to complain about. Same allowlist-drops-what-it-does-not-recognize
         # bug as everywhere else.
-        parts = [str(c) for c in children
-                 if isinstance(c, Token) and c.type in ('NAME', 'MIO_SERVICE_ROOT')]
-        return DottedName(parts=parts)
+        toks = [c for c in children if isinstance(c, Token) and c.type in ('NAME', 'MIO_SERVICE_ROOT')]
+        dn = DottedName(parts=[str(c) for c in toks])
+        # The line, for a refusal that names it (`balance.decrease`). Kept off the dataclass fields, so two
+        # DottedNames still compare by their parts alone.
+        dn._src_line = _line(toks[0]) if toks else 0
+        return dn
 
     def inline_action(self, children):
         return children[0] if children else None
@@ -7377,6 +7959,7 @@ class MohioTransformer(Transformer):
         # sitting loose in the children is the tail and nothing else.
         _rename_tok = next((c for c in children
                             if isinstance(c, Token) and c.type == 'STRING'), None)
+        _refuse_verb_first_adjust(name, value, _line(name_token), None)
         node = Assignment(
             name=name,
             type_name=type_name,
@@ -7587,7 +8170,10 @@ class MohioTransformer(Transformer):
                      'LAST_QUARTER', 'LAST_YEAR', 'THIS_WEEK', 'THIS_MONTH',
                      'THIS_QUARTER', 'THIS_YEAR'):
                 return TimeExpr(base=v, line=_line(child))
-            # NAME or anything else -- wrap as dotted name
+            # NAME or anything else -- wrap as dotted name. A bare DATE_LIT lands here too, ON PURPOSE (RULED
+            # by Ron 2026-10-11): as a value a date is written as text, in double quotes, and a bare one is
+            # refused with that teaching (_unknown_name_message); it is a date only where a date is compared
+            # (`is after 2020-01-15`) and in a timespan.
             return DottedName(parts=[v], line=_line(child))
         return child
 
@@ -8257,6 +8843,12 @@ class MohioTransformer(Transformer):
         from lark import Token
         max_steps = 0; max_tokens = 0; cost_ceiling = 0.0; timeout = None
         max_calls = 0; max_requests = 0
+        # ONE CEILING OF EACH KIND (the last-wins sweep, 2026-11-17): each line below assigns its
+        # ceiling, so a second `max tokens` replaced the first without a word.
+        _refuse_repeated_line("this `limits` block", [
+            (str(c.data).replace('limits_', '').replace('_', ' '),
+             next((t.line for t in c.children if isinstance(t, Token)), 0))
+            for c in children if hasattr(c, 'data') and str(c.data).startswith('limits_')])
         for child in children:
             if not hasattr(child, 'data'): continue
             rule = str(child.data)
@@ -8376,6 +8968,7 @@ class MohioTransformer(Transformer):
 
     # -- upsert / save or update (Zork critical) ------------------------------
     def save_or_update_block(self, children):
+        _refuse_adjust_outside_update(children, 'save or update')   # names `upsert` when written so
         from mohio_ast import SaveOrUpdateBlock, FieldValue
         from lark import Token
         source      = None
@@ -8460,6 +9053,9 @@ class MohioTransformer(Transformer):
         # list, carried through so upsert emits a composite ON CONFLICT. Formerly a multi-field
         # match silently dropped to None here (only a single MatchClause was kept).
         match_obj = matches[0] if len(matches) == 1 else (matches if matches else None)
+        _verb = 'upsert' if any(isinstance(c, Token) and c.type == 'UPSERT' for c in children) \
+            else 'save or update'
+        self._refuse_repeated_field(fields, _verb)
 
         return SaveOrUpdateBlock(
             source   = source,
@@ -9211,6 +9807,7 @@ class MohioTransformer(Transformer):
                 and not hasattr(args[0], 'children')):
             inline_arg = args[0]
             args = []
+        self._refuse_repeated_field([a for a in args if isinstance(a, FieldValue)], 'call')
         return RunBlock(
             task_name=str(name_tok) if name_tok else "",
             args=args,
@@ -9343,6 +9940,7 @@ class MohioTransformer(Transformer):
         name_tok = next((c for c in children
                          if isinstance(c, Token) and c.type == 'NAME'), None)
         ai_opts, remaining = self._extract_ai_opts(children)
+        self._refuse_weigh_shapes('ai.resolve', remaining)
         tiers = {t[1]: t[2] for t in remaining
                  if isinstance(t, tuple) and len(t) == 3 and t[0] == '__tier__'}
         return AiResolveBlock(
@@ -9508,6 +10106,15 @@ class MohioTransformer(Transformer):
         from mohio_ast import LanguagesBlock
         current = deploy = ""
         supported, planned, maps = [], [], []
+        # ONE CURRENT LANGUAGE, ONE DEPLOY LANGUAGE (the last-wins sweep, 2026-11-17): each was kept
+        # from its last line. `supported` and `planned` add up and stay repeatable.
+        _one = []
+        for c in children:
+            if hasattr(c, 'data') and c.data == 'languages_body':
+                _t = next((x for x in c.children if isinstance(x, Token)), None)
+                if _t is not None and _t.type in ('CURRENT_KW', 'PRIMARY_KW', 'DEPLOY_KW'):
+                    _one.append(('deploy' if _t.type == 'DEPLOY_KW' else 'current', _line(_t)))
+        _refuse_repeated_line("this `languages` block", _one)
         for c in children:
             if isinstance(c, Closer):
                 continue
@@ -10338,6 +10945,10 @@ class MohioTransformer(Transformer):
         from mohio_ast import MiofileDecl
         zones = [c for c in children if isinstance(c, dict) and 'kind' in c]
         line = next((getattr(c, 'line', 0) for c in children if isinstance(c, Token)), 0)
+        # ONE AREA PER NAME (the last-wins sweep, 2026-11-17): two areas `as media` both registered,
+        # and the name reached only the last one.
+        _refuse_repeated_line("this `miofile` block",
+                              [(f"as {z['name']}", z.get('line', 0) or line) for z in zones if z.get('name')])
         return MiofileDecl(zones=zones, line=line)
 
     def miofile_decl_body(self, children):
@@ -10352,9 +10963,14 @@ class MohioTransformer(Transformer):
         # A cloud area's connection settings, kept beside its policies rather than mixed in with
         # them: they answer different questions, and only one of the two governs what may be
         # stored.
-        settings = {c['setting']: c for c in children
-                    if isinstance(c, dict) and 'setting' in c}
-        return {'kind': kind, 'name': (names[0] if names else None),
+        _settings = [c for c in children if isinstance(c, dict) and 'setting' in c]
+        _area_line = next((_line(c) for c in children if isinstance(c, Token)), 0)
+        # ONE OF EACH SETTING (the last-wins sweep, 2026-11-17): the dict kept the last `bucket`.
+        _refuse_repeated_line(f"the `{names[0] if names else kind}` area",
+                              [(s['setting'], _line(s['value']) if isinstance(s.get('value'), Token) else _area_line)
+                               for s in _settings])
+        settings = {c['setting']: c for c in _settings}
+        return {'kind': kind, 'name': (names[0] if names else None), 'line': _area_line,
                 'path': (paths[0] if paths else None), 'policies': policies,
                 'settings': settings}
 
@@ -10726,6 +11342,7 @@ class MohioTransformer(Transformer):
                 f"...` or `{parts[-1] if parts else 'name'} <value>`.",
                 line=getattr(field_name, 'line', None))
         value = non_tokens[0] if non_tokens else None
+        _refuse_verb_first_adjust(str(name_tok), value, _line(name_tok), 'field')
         return FieldValue(name=str(name_tok), value=value)
 
 

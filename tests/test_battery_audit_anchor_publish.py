@@ -27,7 +27,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +36,8 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import _serve_port  # noqa: E402
 os.chdir(ROOT)
 
 from cryptography.hazmat.primitives import serialization  # noqa: E402
@@ -324,31 +325,27 @@ build(SDB, 2)
 page = os.path.join(tmp, "site")
 os.makedirs(page)
 open(os.path.join(page, "index.mho"), "w", encoding="utf-8", newline="\n").write('give back [200] "ok"\n')
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
 OUT = os.path.join(tmp, "timer-anchors.json")
 log_path = os.path.join(tmp, "serve.log")
 senv = dict(BASE_ENV, DATABASE_URL=SDB, MOHIO_AUDIT_ANCHOR_KEY=KEY_PEM, MOHIO_AUDIT_ANCHOR_INTERVAL="0.02",
             MOHIO_AUDIT_ANCHOR_OUT=OUT)
-with open(log_path, "w", encoding="utf-8") as lf:
-    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "mio.py"), "serve", page, "--port", str(port),
-                             "--host", "127.0.0.1"], cwd=tmp, env=senv, stdout=lf, stderr=subprocess.STDOUT)
-    try:
-        deadline = time.time() + 240
-        n = 0
-        while time.time() < deadline:
-            time.sleep(1)
-            try:
-                n = len(json.load(open(OUT, encoding="utf-8")).get(LOG, []))
-            except (OSError, ValueError):
-                n = 0
-            if n >= 2 or proc.poll() is not None:
-                break
-    finally:
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True) if os.name == "nt" \
-            else proc.kill()
-        proc.wait(timeout=60)
+proc, _port = _serve_port.start_serve([sys.executable, os.path.join(ROOT, "mio.py"), "serve", page,
+                                       "--host", "127.0.0.1"], env=senv, cwd=tmp, log_path=log_path)
+try:
+    deadline = time.time() + 240
+    n = 0
+    while time.time() < deadline:
+        time.sleep(1)
+        try:
+            n = len(json.load(open(OUT, encoding="utf-8")).get(LOG, []))
+        except (OSError, ValueError):  # SILENT-OK: not written yet; the deadline bounds it and n >= 2 is checked
+            n = 0
+        if n >= 2 or proc.poll() is not None:
+            break
+finally:
+    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True) if os.name == "nt" \
+        else proc.kill()
+    proc.wait(timeout=60)
 slog = open(log_path, encoding="utf-8", errors="replace").read()
 check("the timer published at least twice while the server ran", n >= 2, slog[-1500:])
 check("the server said the timer is on, naming the interval and the key id",
@@ -363,7 +360,7 @@ for label, extra, want in [
         ("an in-memory database", {"DATABASE_URL": ":memory:"}, "in-memory database")]:
     e = dict(senv)
     e.update(extra)
-    r = subprocess.run([sys.executable, os.path.join(ROOT, "mio.py"), "serve", page, "--port", str(port),
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "mio.py"), "serve", page, "--port", "0",
                         "--host", "127.0.0.1"], cwd=tmp, env=e, capture_output=True, text=True, timeout=300)
     text = (r.stdout or "") + (r.stderr or "")
     check(f"timer with {label}: the server refuses to start, saying why", r.returncode != 0 and want in text

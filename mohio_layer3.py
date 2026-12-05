@@ -187,6 +187,8 @@ if __name__ == "__main__":
         raw = mohio_data.GRAMMAR_PATH.read_text(encoding="utf-8")
         g = "\n".join(l for l in raw.splitlines() if not l.strip().startswith("//"))
         P = Lark(g, parser="earley", ambiguity="resolve", propagate_positions=True)
+        import mohio_earley
+        mohio_earley.install(P)
         a = repr(transform(P.parse(out_svo + "\n"), out_svo))
         b = repr(transform(P.parse(out_sov + "\n"), out_sov))
         print("AST identical      :", a == b)

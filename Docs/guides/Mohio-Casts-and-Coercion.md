@@ -115,6 +115,17 @@ The same dotted modifier covers the rest of the family. All are verified.
 | `as.days` / `as.hours` / `as.minutes` / `as.seconds` / `as.weeks` | elapsed time from an ISO datetime | `(created_at) as.days` |
 | `as.json` | JSON text | `(data) as.json` |
 
+**`as.bool` on text accepts only a true/false word.** A text value converts to a boolean only when it
+reads `true`, `false`, `yes`, `no`, `on`, `off`, `1` or `0` (any case). Any other text refuses, naming
+the value, rather than coming out `true`. Earlier every non-empty text was `true`, so even `"false"` and
+`"maybe"` came out `true`; now they refuse:
+
+```
+status is the text "maybe", which is not true or false, so as.bool has no answer. Text converts when it is true, false, yes, no, on, off, 1 or 0; check the value first, for example `check status / when status is "yes"`.
+```
+
+And `as.text` on a true/false now gives the Mohio words `true` / `false`, not the host form `True`.
+
 `as.csv`, `as.pdf`, and `as.html` are reserved and **fail loud** ("not yet
 implemented") rather than pretending to work — serialize in application logic for
 now.

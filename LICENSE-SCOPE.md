@@ -1,10 +1,10 @@
 # LICENSE-SCOPE.md
 
-Release: 6.0.4.3
-Source-control tag: v6.0.4.3
-First public distribution date: 2026-11-16
+Release: 6.0.5.6
+Source-control tag: v6.0.5.6
+First public distribution date: 2026-12-05
 License: Business Source License 1.1
-Change Date: 2030-11-16
+Change Date: 2030-12-05
 Change License: AGPL-3.0-or-later - match LICENSE
 
 ---
@@ -15,7 +15,7 @@ Only files listed in this section are part of the Mohio Public Core Licensed Wor
 
 ### Compiler, parser, and language core
 - `mohio_data/mohio.lark`
-- `mohio_data/__init__.py` — resolves the installed location of the grammar, sector, and langmap files this package ships (mechanism, not content; added by the packaging relocation, commit `4d39d83`/`07d984c`).
+- `mohio_data/__init__.py` -- resolves the installed location of the grammar, sector, and langmap files this package ships (mechanism, not content; added by the packaging relocation, commit `4d39d83`/`07d984c`).
 - `mohio_pretokenizer.py`
 - `mohio_transformer.py`
 - `mohio_transformer_ast.py`
@@ -47,6 +47,14 @@ Only files listed in this section are part of the Mohio Public Core Licensed Wor
   directory, and nothing outside the root (added in 6.0.4.1).
 - `mohio_dc.py`: answers a syntax-tree class's dataclass fields once and keeps the answer, so the
   compiler's tree walks stop repeating the same lookup (added in 6.0.4.1).
+- `mohio_earley.py`: the Earley core Mohio parses with, Lark 1.3.1's own with its predictor and
+  completer memoized, giving the same parse trees faster; on any other Lark version the stock core
+  runs (added in 6.0.5.5).
+- `mohio_expect_lexer.py`: the word-cutter, which cuts the next word from only the terminals the
+  parser can take at that point, with every same-span reading kept, so the trees are the ones the
+  dynamic lexer gives (added in 6.0.5.5).
+- `mohio_check_cache.py`: keeps each page's `mio check` verdict and reuses it on the next check of
+  the folder only when nothing that verdict was built from has changed (added in 6.0.5.5).
 - `mohio_decisions.py`: the deliberate-decision registry. Records why a behaviour that looks like a defect is not one, in a form a verification pass can read, so a settled decision is not re-filed as a bug.
 
 ### Datasource / metasource (mechanism)
@@ -73,9 +81,12 @@ their own database and their own bucket.
   is independent across iterations, which is what any batching decision must rest on.
 - `mohio_capability.py`: what each datasource CAN do, as a profile rather than a branch, so a
   plan asks whether a source returns generated ids from a batch rather than which engine it is.
+- `mohio_planguard.py`: which physical plans are legal for each write, computed at load from the
+  three files above, with the reason for every plan it leaves out. Off unless
+  `MOHIO_WRITE_PLANNER=on` (added in 6.0.5.5).
 
 Rationale: the same mechanism-is-free reasoning as the metasource block above. These are engine-agnostic
-mechanism, run by a licensee against their own data, not a managed or hosted service. All three
+mechanism, run by a licensee against their own data, not a managed or hosted service. All four
 are in the package's module list and therefore ship in any install; licensing them here is what
 keeps the artifact and this file in agreement.
 
@@ -90,6 +101,12 @@ keeps the artifact and this file in agreement.
 - `mohio_reconcile.py`: the durable-work reconciler. An outbound call whose outcome is unknown is
   resolved to what the service says happened, by the lookup the connector names, never guessed and
   never sent again (added in 6.0.2).
+- `mohio_abi.py`: the invocation surface a host that packages and runs a Mohio app branches on: one
+  exit code per failure kind and one `MOHIO_FAILURE` line on stderr (added in 6.0.5.5).
+- `mohio_app_manifest.py`: reads an app folder's `mio.app.json` and checks it against its schema and
+  against the app's own code, for `mio check <dir>` (added in 6.0.5.5).
+- `mohio_local_auth.py`: the local-owner gate of a packaged app, so `mio serve --packaged` answers
+  only requests that carry the launch token its own host gave it (added in 6.0.5.5).
 
 ### Command-line tooling
 - `mio.py`
@@ -97,10 +114,10 @@ keeps the artifact and this file in agreement.
 - `mohio_test_grammar.py`
 
 ### AI primitives (public surface)
-- `mohio_ai.py` — public core. `ai.decide`/`ai.audit`/`ai.agent`/`ai.compare`/`ai.respond`/`ai.connect` are language primitives, not managed convenience services. Model-routing/cost-optimization *services* remain excluded under `mioai.*` (commercial); this file governs only the primitive mechanism.
+- `mohio_ai.py` -- public core. `ai.decide`/`ai.audit`/`ai.agent`/`ai.compare`/`ai.respond`/`ai.connect` are language primitives, not managed convenience services. Model-routing/cost-optimization *services* remain excluded under `mioai.*` (commercial); this file governs only the primitive mechanism.
 
 ### Compliance mechanism (public surface)
-- `mohio_audit_grades.py` — public core. `required_grade()` and `classify_sink()` are the compiler-enforced "declare frameworks, determine the required audit grade, fail closed" mechanism, not managed fulfillment. DC-08 and DC-09's Normative Control Tests depend on this module; excluding it would make licensee-runnable compliance tests unrunnable.
+- `mohio_audit_grades.py` -- public core. `required_grade()` and `classify_sink()` are the compiler-enforced "declare frameworks, determine the required audit grade, fail closed" mechanism, not managed fulfillment. DC-08 and DC-09's Normative Control Tests depend on this module; excluding it would make licensee-runnable compliance tests unrunnable.
 
 ### Client-side language
 - `mohio_mioscript.py`
@@ -117,7 +134,7 @@ keeps the artifact and this file in agreement.
 Rationale: consistent with the free-to-use model, the *loader* is mechanism and is public; *certified/official profiles* are commercial and excluded below.
 
 ### Editor tooling
-- `mohio-vscode/` — VS Code extension (syntax highlighting, snippets, language config). Public, free, adoption tooling. Explicitly separate from the `tools/`/`scripts/` exclusion below; do not treat as internal build tooling.
+- `mohio-vscode/` -- VS Code extension (syntax highlighting, snippets, language config). Public, free, adoption tooling. Explicitly separate from the `tools/`/`scripts/` exclusion below; do not treat as internal build tooling.
 
 ### Packaged data (mechanism, not content)
 - `mohio_data/providers.json` -- the built-in AI provider routing table (name, API format, base
@@ -127,6 +144,14 @@ Rationale: consistent with the free-to-use model, the *loader* is mechanism and 
   (added in 6.0.0).
 - `mohio_data/diagnostics.json` -- the diagnostic-code registry: each stable warning and error code with
   its type, class, whether it may be suppressed, message and fix (added in 6.0.2).
+- `mohio_data/mio.app.schema.json` -- the published schema an app folder's `mio.app.json` is checked
+  against (added in 6.0.5.5).
+- `mohio_data/runtime_inventory.json` -- what must ship beside the interpreter for a packaged app to
+  run, generated from `pyproject.toml` (added in 6.0.5.5).
+- `mohio_data/key_names.json` -- the key names MioScript key events accept: friendly aliases and the
+  standard browser key names (added in 6.0.5.5).
+- `mohio_data/bridgemap/dotted_words.toml` -- the rules the word-cutter uses to read a dotted word the
+  same way the grammar does (added in 6.0.5.5).
 
 ### Brand assets (distributed, not licensed)
 Every file in `assets/brand/`, each first shipped in 6.0.3:
@@ -230,7 +255,7 @@ the same controls from the side; a licensee determines compliance from the norma
 - `tests/test_not_found.py`
 - `tests/test_dead_store_warning.py`
 
-**Shipped test helpers** (3 files). Not tests: small, credential-free modules the control tests
+**Shipped test helpers** (4 files). Not tests: small, credential-free modules the control tests
 above import, shipped so each of those tests runs on a licensee's own machine.
 
 - `tests/_aad_assert.py` -- checks a stored protected value is sealed AND bound to its table, column
@@ -238,6 +263,8 @@ above import, shipped so each of those tests runs on a licensee's own machine.
 - `tests/_guard_token.py` -- issues a form guard token for a test client's own session.
 - `tests/_failure_detail.py` -- reads what a served failure said, from the server log under the
   reference the client was given.
+- `tests/_serve_port.py` -- starts a served app on a port the server picks itself and reads the port
+  from its banner, so a control test never races another process for a port (added in 6.0.5.6).
 
 **Rationale, and this one matters:** the LICENSE defines a Compliance-Reduced Build by reference to
 Normative Control Tests. If a licensee cannot run those tests, they cannot determine whether their
@@ -258,7 +285,7 @@ this one holds two. Naming the compliance set means a new internal battery canno
 Work by being written in the same directory.
 
 Verified before this list was written: all 43 files exist, and the only other files under `tests/`
-they import are the three shipped helpers named above; none reads any other file under `tests/`, so
+they import are the four shipped helpers named above; none reads any other file under `tests/`, so
 each runs against a tree carrying only the licensed set. The live-database legs of
 `test_audit_chain_postgres.py`, `test_battery_audit_separate_connection.py` and
 `test_battery_bulk_save_and_batch_audit.py` run against the licensee's own engine through their
@@ -278,7 +305,7 @@ its own carve-out, since nothing under `tests/` is covered unless it is named.
   Naming the folders inverts it: what is not named is not licensed, so a new internal document
   cannot become Licensed Work by being written in the wrong directory. Both folders were created
   for this purpose and each file in them was checked individually before the folder was named.
-- `start-here/` — licensed under BSL, same as code.
+- `start-here/` -- licensed under BSL, same as code.
 - `tools/timezone-names-reference.md` -- the generated list of every time zone name Mohio accepts,
   written from `mohio_timezones.py` so it can never disagree with `mio check` (added in 6.0.0). Named
   individually because it is a reference for licensees; the rest of `tools/`, including the script
@@ -287,11 +314,11 @@ its own carve-out, since nothing under `tests/` is covered unless it is named.
 
 #### `Docs/archive/` and everything else under `Docs/`
 
-`Docs/archive/` is internal development history — retired build logs and investigation records
+`Docs/archive/` is internal development history -- retired build logs and investigation records
 (`BUILD-LOG.md`, `BUILD-LOG-PROD.md`, `RECONCILIATION-2026-08-07.md` and similar) kept for our own
 reference, not authored as user-facing documentation and not part of the distributed Licensed Work.
 Unlike the private docs below, these files ARE git-tracked and DO ship in a clone or archive built
-from this repository — the exclusion here is a scope decision, not a distribution mechanism, and is
+from this repository -- the exclusion here is a scope decision, not a distribution mechanism, and is
 stated explicitly for that reason rather than left to be inferred from `.gitignore`.
 
 The same now goes for every path under `Docs/` other than `Docs/manual/` and `Docs/guides/`:
@@ -310,14 +337,14 @@ to the following classes, all currently enforced by `.gitignore`:
 
 - **Private sector guides.** `Docs/sector-financial.md`, `Docs/sector-healthcare.md`. The
   certified/official sector guides, distinct from the public demo profiles below.
-- **Private langmap working docs.** `Docs/*langmap*` — currently
+- **Private langmap working docs.** `Docs/*langmap*` -- currently
   `Docs/feature-langmap-layer2-resolver-2026-06-28.md`, `Docs/fix-langmap-direction-2026-06-26.md`,
   `Docs/langmap-chat-hindi-grammar-prompt-2026-06-29.md`. Internal langmap design/debugging notes,
   distinct from the public demo langmaps below.
 - **Private services.** Any documentation of hosted platform services, managed integrations, or
-  service backends — matching the existing "Files Excluded" categories below — is excluded from
+  service backends -- matching the existing "Files Excluded" categories below -- is excluded from
   `Docs/` on the same basis, whether or not a specific file exists in this repository today.
-- **Patent-status docs.** `Docs/patent-*` — currently `Docs/patent-implementation-status.md`.
+- **Patent-status docs.** `Docs/patent-*` -- currently `Docs/patent-implementation-status.md`.
 
 **What DOES ship, named explicitly so the line is not implied:** the demonstration langmaps
 (`mohio_data/maps/en-emoji.langmap`, `mohio_data/maps/en-klingon.langmap`) and their README,
@@ -390,15 +417,15 @@ The following are not included unless expressly listed above:
 - MOHIO trademarks, logos, certification marks, compatibility marks, and brand assets
 
 ### Specifically excluded from this repository
-- `tools/` — internal build and lint tooling (`build_langref.py`, `langref_meta.json`, `silent_noop_lint.py`, `langmap_coverage.py`). Excluded.
-- `scripts/` — internal automation. Excluded.
+- `tools/` -- internal build and lint tooling (`build_langref.py`, `langref_meta.json`, `silent_noop_lint.py`, `langmap_coverage.py`). Excluded.
+- `scripts/` -- internal automation. Excluded.
 - `bucket/`, `playground/`, `dirtest/` -- scratch and work-in-progress. Excluded.
-- `seed_postgres.py`, `walkthrough_test.py` — internal utilities. Excluded.
-- `examples/asseta/` — not shippable yet. Excluded, see above.
+- `seed_postgres.py`, `walkthrough_test.py` -- internal utilities. Excluded.
+- `examples/asseta/` -- not shippable yet. Excluded, see above.
 - the local design spine and any pre-filing IP documents (gitignored, never distributed)
 - `.claude/` session configuration
 - private sector guides, private langmap working docs, private patent-status docs, and any private
-  service documentation under `Docs/` — gitignored, never distributed. Full detail and current
+  service documentation under `Docs/` -- gitignored, never distributed. Full detail and current
   file list under "Private docs excluded from the `Docs/` statement," above.
 
 ---
@@ -407,19 +434,19 @@ The following are not included unless expressly listed above:
 
 ### Designated Controls for this release
 
-- `DC-01` — **never_store enforcement.** Fields declared never-store are not persisted.
-- `DC-02` — **encryption at rest.** Fields requiring encryption are sealed on every write path.
-- `DC-03` — **key-provider seam integrity.** Key material is obtained through the provider seam, not inlined.
-- `DC-04` — **audit chain integrity.** Audit entries are hash-chained; forging or deleting an entry breaks verification.
+- `DC-01` -- **never_store enforcement.** Fields declared never-store are not persisted.
+- `DC-02` -- **encryption at rest.** Fields requiring encryption are sealed on every write path.
+- `DC-03` -- **key-provider seam integrity.** Key material is obtained through the provider seam, not inlined.
+- `DC-04` -- **audit chain integrity.** Audit entries are hash-chained; forging or deleting an entry breaks verification.
 - `DC-05`: **audit anchoring.** Chain truncation or repointing is detectable against external anchors, and an anchor whose Ed25519 signature does not hold is refused before its head is compared (signing added in 6.0.3).
-- `DC-06` — **two-role audit isolation.** A tenant connection cannot write, alter, or scrub the authoritative audit trail.
-- `DC-07` — **audit records names, never values.** Audit events record field names and context, never the sensitive values.
-- `DC-08` — **lawful-erasure recording (tombstone).** `cm.purge` fails loud on a failed delete, is atomic across clauses, and writes a tombstone only when an erasure actually occurred.
-- `DC-09` — **erasure verifier honesty.** The verifier reports UNVERIFIABLE on a read error and never returns a verdict from a failed read.
-- `DC-10` — **PHI access auditing.** Access to protected health information is audited.
-- `DC-11` — **PII purpose limitation.** Purpose limitation is enforced on personal data.
-- `DC-12` — **filter integrity.** An unrecognized query filter fails loud and never matches all rows.
-- `DC-13` — **data-change auditing.** Every data-change verb writes its audit and fails loud if the audit write fails.
+- `DC-06` -- **two-role audit isolation.** A tenant connection cannot write, alter, or scrub the authoritative audit trail.
+- `DC-07` -- **audit records names, never values.** Audit events record field names and context, never the sensitive values.
+- `DC-08` -- **lawful-erasure recording (tombstone).** `cm.purge` fails loud on a failed delete, is atomic across clauses, and writes a tombstone only when an erasure actually occurred.
+- `DC-09` -- **erasure verifier honesty.** The verifier reports UNVERIFIABLE on a read error and never returns a verdict from a failed read.
+- `DC-10` -- **PHI access auditing.** Access to protected health information is audited.
+- `DC-11` -- **PII purpose limitation.** Purpose limitation is enforced on personal data.
+- `DC-12` -- **filter integrity.** An unrecognized query filter fails loud and never matches all rows.
+- `DC-13` -- **data-change auditing.** Every data-change verb writes its audit and fails loud if the audit write fails.
 - `DC-14`: **value-bound classification.** A classified value keeps its protection through a copy, masking follows the value on every display/egress path, and a copied `[phi]`/`[pci]`/`[pii]` value is sealed at the write, not only in the column that declares it. A variable is classified by the value it holds, never by a same-named field of another table, while a request field bound as a variable keeps its field's rule (added in 6.0.3).
 - `DC-15`: **prevention-audit.** A control that refuses or reverses an action leaves an auditable trace, not only the controls that permit one. Covers purpose-limitation refusal, saga compensation, and a `cm.purge` refusal under a `cm.lock` legal hold.
 - `DC-16`: **upload protection.** An uploaded file classified `[phi]`/`[pci]` is encrypted at rest, retrieval is gated by the same server-verified access control as any other handler, and every store/read/delete/move/copy is audited with whether the content was protected.

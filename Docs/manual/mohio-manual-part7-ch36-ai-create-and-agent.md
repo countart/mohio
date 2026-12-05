@@ -141,10 +141,18 @@ $ mio check agent.mho
   v  agent.mho  9 lines . no errors
 ```
 
-The meters you can set inside `limits` are `max steps`, `max tokens`, `max calls` (external calls
-through granted tools), and `cost ceiling`. The counters live inside the interpreter, not in your
-program's variables, so nothing the agent generates can reset one or talk its way past it. Cross a
-ceiling and the agent stops and routes to its `not confident` path.
+The forms `limits` takes are `max steps N`, `max tokens N`, `max calls N` (external calls through
+granted tools), `max requests N per second`, `cost ceiling N`, and `timeout N <unit>`. The counters
+live inside the interpreter, not in your program's variables, so nothing the agent generates can reset
+one or talk its way past it. Cross a ceiling and the agent stops and routes to its `not confident` path.
+A line `limits` does not take is named at check, and the message lists these six forms:
+
+```
+  x Line 4: `max bananas 5` is not a line `limits` takes, so the block ends there and the error lands
+    on its closer.
+    `limits` takes: max requests N per second, max steps N, max tokens N, max calls N, cost ceiling N,
+    timeout N <unit>.
+```
 
 **Reading what the agent spent.** After the block, read the agent's result fields in dotted form on its name:
 `researcher.cost`, and its siblings for tokens, steps and calls. The old underscored spelling

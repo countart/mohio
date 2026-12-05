@@ -24,10 +24,22 @@ WHERE EACH ROW GOES, and the split is deliberate. A purpose refusal joins `acces
 is a role or a purpose. A saga compensation goes to `operation_audit_log`, because an
 operational reversal is not an access denial and belongs beside the operational records.
 
+A ONE-WRITE HANDLER RUNS IN THE REQUEST TRANSACTION (0v, 2026-11-26), so the violation record is held until the
+handler's outcome is known and written at the flush. The run's own copy must then carry what was written, its
+audit_id and its hashes, which is what the mutation below holds.
+
 Run: PYTHONPATH=$PWD DATABASE_URL=:memory: python tests/test_battery_prevention_audited.py
 """
 import os
 import sys
+
+CAN_FAIL = [
+    {"file": "mohio_interpreter.py",
+     "find": "                if isinstance(rec, dict):\n                    entry.update(rec)\n",
+     "replace": "                pass  # MUTATED: the run keeps the held copy, unwritten\n",
+     "note": "a record held in a transaction lands in the trail, and the run's own copy has no identity or hashes",
+     "cases": ["...and an entry hash", "...and the previous hash, which is what makes it a chain"]},
+]
 import os as _os_fd
 sys.path.insert(0, _os_fd.path.join(_os_fd.path.dirname(_os_fd.path.dirname(_os_fd.path.abspath(__file__))), "tests"))
 from _failure_detail import seen as _seen  # noqa: E402  (a served 5xx answers a reference only)

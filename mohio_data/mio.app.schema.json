@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "getmohio.com/schemas/mio.app.schema.json",
+  "title": "Mohio app manifest",
+  "description": "mio.app.json at the root of an app folder (the folder mio serve <dir> serves) describes the app to the host that packages and runs it. mio check <dir> validates it against this schema and against the app's own code. Version 1.",
+  "type": "object",
+  "required": ["manifest", "app_id", "name", "version", "entry"],
+  "additionalProperties": false,
+  "properties": {
+    "manifest": {
+      "description": "The manifest format version this file is written to. Only 1 exists.",
+      "const": 1
+    },
+    "app_id": {
+      "description": "A stable identifier for the app, kept across every version of it, for example com.example.notes.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
+    },
+    "name": {
+      "description": "The name a person sees.",
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "description": "The app's own version, major.minor.patch.",
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([.+-][A-Za-z0-9.+-]+)?$"
+    },
+    "entry": {
+      "description": "The route the host opens first, for example /.",
+      "type": "string",
+      "pattern": "^/"
+    },
+    "assets": {
+      "description": "Static files and folders shipped with the app, each a path inside the app folder.",
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "uniqueItems": true
+    },
+    "capabilities": {
+      "description": "What the app may use on the machine it runs on, and nothing else. Leave a kind out and the app may not use it. mio check refuses code that uses a kind not listed here.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "network": {
+          "description": "The hosts the app may reach, for example api.example.com.",
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[A-Za-z0-9.-]+(:[0-9]+)?$"},
+          "uniqueItems": true
+        },
+        "filesystem": {
+          "description": "The paths outside the app's own storage the app may read or write.",
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "uniqueItems": true
+        },
+        "notifications": {
+          "description": "Whether the app may show the system's own notifications.",
+          "type": "boolean"
+        },
+        "devices": {
+          "description": "The devices the app may use.",
+          "type": "array",
+          "items": {"enum": ["camera", "microphone", "location", "usb", "bluetooth", "printer"]},
+          "uniqueItems": true
+        }
+      }
+    },
+    "storage": {
+      "description": "Where the app keeps its data: a folder outside the app folder, so replacing the app with a new version never replaces its data. An absolute path, or one starting ~/.",
+      "type": "string",
+      "minLength": 1
+    },
+    "runtime": {
+      "description": "The Mohio runtime the app is qualified against.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "verified_compiler": {
+          "description": "The compiler build the app passed its check and build on. Written by the build that earns it, never by a check.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{7,40}$"
+        },
+        "language": {
+          "description": "The language version the app is written to.",
+          "type": "string",
+          "minLength": 1
+        },
+        "min": {
+          "description": "The oldest runtime release the app runs on.",
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)*$"
+        },
+        "max": {
+          "description": "The newest runtime release the app runs on.",
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)*$"
+        }
+      }
+    },
+    "targets": {
+      "description": "The systems the package is built for.",
+      "type": "array",
+      "items": {"enum": ["windows-x64", "windows-arm64", "macos-x64", "macos-arm64", "linux-x64", "linux-arm64"]},
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "updates": {
+      "description": "Where the host looks for a new version.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel"],
+      "properties": {
+        "channel": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}

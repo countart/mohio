@@ -164,15 +164,15 @@ repeat: done</pre>
 
   <section class="recipe" id="sales-by-quarter">
     <h2>Sales by quarter</h2>
-    <p class="desc">Filter records to a named date window with <code>timespan</code> &mdash; a declared [start, end) range applied inside a find.</p>
+    <p class="desc">Filter records to a named date window with <code>timespan</code>: a declared range from <code>start</code> up to, not including, <code>until</code>, applied inside a find.</p>
     <p class="run">Run it: <code>mio run cookbook/sales-by-quarter.mho</code> (uses SQLite. A plain run keeps its data in a file between runs, so add <code>--memory</code> for a clean database and exactly this output)</p>
     <p class="label">Source</p>
     <pre>connect db as sqlite from env.DATABASE_URL default "app.db"
 
-// Q1 2026: January through March (the end date is exclusive).
+// Q1 2026: January through March (`until` leaves April 1 itself out).
 timespan first_quarter
     start 2026-01-01
-    end 2026-04-01
+    until 2026-04-01
 timespan: done
 
 save to db.sales
@@ -203,7 +203,8 @@ repeat each sale in q1
     show "  {{ sale.product }}: {{ sale.amount }}"
 repeat: done</pre>
     <p class="label">Output</p>
-    <pre class="output">Q1 2026 sales (2):
+    <pre class="output">1 warning(s) -- run mio check for details
+Q1 2026 sales (2):
   notebook: 12
   desk lamp: 40</pre>
   </section>

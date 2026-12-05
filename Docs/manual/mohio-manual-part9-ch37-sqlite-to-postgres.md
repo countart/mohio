@@ -34,6 +34,15 @@ Verified by running: a file path opens SQLite, a `postgres://` value opens Postg
 the address refuses at run rather than connecting to the wrong database (see the databases section of
 `mohio-manual-part7-data-and-persistence.md`).
 
+**An address scheme Mohio does not open now refuses, it is never guessed.** An address with no `://` is a file
+path, so SQLite, as before. An address whose scheme is a real engine Mohio opens connects to it: `sqlite://`,
+`postgres://` (or `postgresql://`), `mysql://` (or `mariadb://`), `mongodb://` (or `mongodb+srv://`) or
+`oracle://`. Any other scheme refuses at the `connect`, and nothing is connected. A `db2://` address, or a
+mistyped `postgresl://`, used to fall through to SQLite and open the address as a file name, so a redeployed app
+could write to the wrong database with no error; it now refuses instead, naming the schemes Mohio opens (and, for
+a near miss like `postgresl://`, suggesting `postgres://`). The refusal names the scheme only, never the address,
+which can carry a password.
+
 **A SQLite file on a temporary host disk is NOT durable.** Many hosts give a container a disk that is wiped on
 every redeploy or restart. A SQLite file there looks fine until the first redeploy, then the database, including
 the audit trail, is gone. SQLite is right for development and for a host with a real persistent volume; for a

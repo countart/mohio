@@ -197,7 +197,15 @@ local SQLite file under `~/.mohio/data/`, which is fine on your own computer and
 wrong on a host, because most hosts throw the filesystem away on every deploy. If your data
 needs to survive a deploy, set `DATABASE_URL` to a real database the host gives you.
 
-Mohio speaks SQLite, Postgres, MySQL and MongoDB. For Postgres, install the driver too:
+Check the scheme carefully. A value with no `://` is read as a file path (SQLite). A value whose
+scheme is one Mohio opens connects to that engine: `sqlite://`, `postgres://` (or `postgresql://`),
+`mysql://` (or `mariadb://`), `mongodb://` (or `mongodb+srv://`) or `oracle://`. Any other scheme
+refuses at the `connect`, and nothing is connected. A typo like `postgresl://`, or a `db2://` address,
+used to fall through to a local SQLite file, so a deploy could run against the wrong database with no
+error; it now refuses instead and names the schemes Mohio opens. The message names the scheme only,
+not the address, which can carry a password.
+
+Mohio speaks SQLite, Postgres, MySQL, MongoDB and Oracle. For Postgres, install the driver too:
 
 ```
 pip install "mohio[postgres]"
@@ -236,6 +244,107 @@ refuses loud as `encryption.cannot_decrypt`, naming a rotated or replaced key, a
 original key or re-encrypt the stored rows. A value that is genuinely in the wrong place (a ciphertext copied
 from another row, column or table) refuses separately as `encryption.wrong_place`. If the database records no key
 check, the refusal names both possible causes and claims neither.
+
+### `MOHIO_WRITE_PLANNER`
+
+The write planner is **opt-in, and off by default.** It governs PlanGuard, which works out the set of
+physical plans that may legally carry each write in your program and, when on, picks one at run time.
+
+Leave it unset (the default) and the planner is off: no plan set is computed, nothing is selected, and
+every write runs on exactly the path it did before. Set `MOHIO_WRITE_PLANNER=on` to turn it on. With the
+planner on, PlanGuard computes the legal plan set at load, then at run time picks the cheapest plan in
+that set this build can run. Today the one plan beyond the existing path is a multi-row INSERT on
+Postgres: a loop of a single `save` inside a `transaction` becomes one `INSERT` of all the rows instead
+of one per row. Everything else stays on the existing path, and the planner says why with `verbose` for
+a `save` that names its row, has its own handlers, or reads before writing; a connection with no
+multi-row executor; a write outside an open transaction; or a table that does not exist yet.
+`repeat each` and `repeat N times` can be planned; `while` and an open `loop` have no known row count and
+stay on the existing path. The rows are prepared and checked one by one exactly as before and written
+when the loop ends, so the data written and any ids are the same either way, and a duplicate still rolls
+back. Any value other than `on` or `off` refuses at load rather than guess: a valve that read a typo as
+one setting or the other would not be a valve.
+
+### `MOHIO_EARLEY_CORE`
+
+A performance setting you can leave unset. Parsing is most of what `mio check` spends its time on, so
+Mohio parses with a faster Earley core by default (`fast`): Lark's own Earley parser with its predictor
+and completer tuned, which produces byte-for-byte the same parse trees, checked on every program by a
+tree-identity gate. It changes nothing about how your code reads or runs, only how quickly it parses
+(measured roughly two to four times faster on real apps). You do not set it to get the speed; the fast
+core is already the default.
+
+Set `MOHIO_EARLEY_CORE=stock` to fall back to Lark's own unmodified core, which gives the same trees,
+slower. That is only useful when debugging the parser itself. Any other value refuses at load naming
+itself, so a typo cannot silently run a core nobody chose.
+
+### `MOHIO_WORD_CUTTER`
+
+The companion setting to `MOHIO_EARLEY_CORE`, and like it, one you can leave unset. On the fast core
+Mohio also runs a word-cutter, a lexer-level layer that trims the tokens the parser has to consider,
+for a further speed-up with the same trees. It is `on` by default. The three values:
+
+- `on` (the default): the word-cutter on the fast core. This is what `mio` runs.
+- `off`: the fast core alone, without the word-cutter layer. Same trees, a little slower. Useful when
+  you want to tell the fast core and its lexer layer apart while debugging.
+- `stock`: Lark's own core and lexer, the same as `MOHIO_EARLEY_CORE=stock`.
+
+Any other value refuses at load naming itself, so a typo cannot silently run a layer nobody chose.
+Neither setting changes how your code reads or runs; both are only about how quickly it parses.
+
+### `MOHIO_SERVE_DOOR` -- how many requests run at once
+
+A served app admits one request at a time through a "door". The default, `process`, is one door for the whole
+process: one request runs at a time, which is the simplest thing and the right default. `page` gives each page
+of a directory app its own door, so the different pages of a `mio serve <dir>` app answer at the same time,
+while one session's requests still run one after another. A single-file app is one page, so `page` does nothing
+for it; reach for `page` when a directory app's pages are waiting on each other.
+
+```
+MOHIO_SERVE_DOOR=page
+```
+
+A value that is not `process` or `page` refuses at startup, naming the two, rather than quietly serving one
+request at a time under a misspelling.
+
+### `MOHIO_SESSION_STORE` -- where logins live, and what a fleet needs
+
+A session (who is logged in, their roles) is kept in a session store. The default, `memory`, keeps it in the
+running process: fine for one instance, but it is lost on restart and is NOT shared, so two instances behind a
+load balancer would not see each other's logins. Set `MOHIO_SESSION_STORE=postgres` to keep sessions in your
+Postgres database instead, read from a shared store that every instance sees. That is what a multi-instance
+deployment needs, and it uses the same `DATABASE_URL` connection.
+
+```
+MOHIO_SESSION_STORE=postgres
+```
+
+`postgres` requires `DATABASE_URL` to be set and refuses, naming it, if it is not. Any other value (for example
+`mysql`) refuses too, naming itself, rather than falling through to memory and losing durability without a word.
+Durable Postgres sessions are shipped today; MySQL and Oracle session stores are still open
+(`T1-SESSION-STORE-ENGINES`).
+
+### `MOHIO_DB_POOL_MAX` -- the most database connections one runtime opens
+
+A served app leases a database connection per request from a pool and returns it at the end, so the connections
+open at once are bounded by the pool, not by traffic. `MOHIO_DB_POOL_MAX` (default 10) is the ceiling one
+runtime's pool opens. A directory app runs one runtime per page, so size your database for
+(route files x `MOHIO_DB_POOL_MAX`), not one pool. The full sizing math, the Oracle specifics, and the
+pool-exhausted refusal are in `running-mohio-on-your-database.md`.
+
+### `MOHIO_STORE_PUBLIC_URL` -- the public address of your upload bucket
+
+A file uploaded to a `public/` path is reached by a plain, unsigned address (the durable-uploads chapter, ch26).
+`MOHIO_STORE_PUBLIC_URL` is the public-read base of that bucket, and the object's address is this base plus its
+key. The base is configured, never guessed, because the public host is not always the API host: on Tigris a
+public object is served at `https://<bucket>.t3.tigrisbucket.io`, on AWS at
+`https://<bucket>.s3.<region>.amazonaws.com`.
+
+```
+MOHIO_STORE_PUBLIC_URL=https://<bucket>.t3.tigrisbucket.io
+```
+
+Unset, a request for a public object's address refuses, naming the variable, rather than returning a guessed
+address that answers 403. This sits beside `MOHIO_STORE_PUBLIC_BUCKET` and `MOHIO_STORE_BUCKET` from ch26.
 
 ---
 

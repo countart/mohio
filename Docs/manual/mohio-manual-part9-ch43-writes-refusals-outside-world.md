@@ -9,31 +9,25 @@ a transfer, an email, a call to another service. The two are not the same, and t
 the whole of this chapter. Mohio can take back a database write when a request refuses. It cannot
 take back a call that has already left your machine. Every claim below was established by running.
 
-### A single write stands or falls on its own
+### Every writing handler is one transaction
 
-One write is atomic in itself: it either lands completely or not at all. But a refusal that comes
-AFTER it does not undo it. A handler that writes one row and then answers with a non-2xx keeps that
-row:
+A handler that writes, one row or many, runs in a single request transaction. It commits when the
+handler answers with a 2xx (or jumps), and it rolls back when the handler answers with a non-2xx or
+anything throws. So a write followed by a refusal leaves nothing behind, whether it wrote once or
+several times:
 
 ```mohio
 listen for sh.Order at /order
     save to db.orders
         amount 20
     save: done
-    give back [400] "refused"      // the row above is already written, and stays
+    give back [400] "refused"      // the write above rolls back; the table holds no row
 listen: done
 ```
 
-Verified by running: after this handler answers `[400]`, the row is in the table. So with a single
-write, decide BEFORE you write. Check what you need to check, refuse if you must, and only then
-save. If you cannot know until after the write, you need more than one write, which is the next
-section.
-
-### A handler that writes more than once is one transaction
-
-A handler that makes more than one write runs in a single transaction: it commits when it answers
-with a 2xx, and it rolls back when it answers with a non-2xx or when anything throws. So a handler
-that writes two rows and then refuses leaves neither behind:
+Verified by running, through a real POST: this handler answers `[400]` and the table is empty
+afterwards. A failed `require role` rolls the write back the same way. The same holds for a handler
+that writes two rows and then refuses, both roll back:
 
 ```mohio
 listen for sh.Order at /order
@@ -47,12 +41,17 @@ listen for sh.Order at /order
 listen: done
 ```
 
-Verified by running, through a real POST: the same two writes followed by a `[201]` commit together,
-and followed by a `[400]` both roll back, so the table holds neither. This is covered in full, with
-the MongoDB replica-set note and the interaction with your own `transaction` block, in the handlers
-chapter (`mohio-manual-part8-ch29-listening-for-requests.md`). The audit trail records the attempt
-either way: a rolled-back write leaves an append-only record carrying `outcome: rolled_back`, never
-silence (`mohio-manual-part9-ch38-transactions-and-audit.md`).
+The one case that still stands is a single write that fails under its OWN `on.failure` while the
+handler then answers 2xx: nothing else was written, so that answer is honest and holds. This is
+covered in full, with the interaction with your own `transaction` block, in the handlers chapter
+(`mohio-manual-part8-ch29-listening-for-requests.md`). The audit trail records the attempt either
+way: a rolled-back write leaves an append-only record carrying `outcome: rolled_back`, never silence
+(`mohio-manual-part9-ch38-transactions-and-audit.md`).
+
+**MongoDB is the exception.** MongoDB has no program transaction yet, so a single write there runs on
+its own, and a refusal after it does NOT roll it back. `mio check` warns a program that connects `as
+mongodb` when a write can be followed by a refusal, so with MongoDB you decide BEFORE you write:
+check what you need to check, refuse if you must, and only then save.
 
 ### The outside world is not part of the transaction
 
@@ -113,23 +112,27 @@ The compiler sees what each line does. `mio writes` lists each write in a file, 
 can read what a program will change before you run it (`mohio-manual-cli-reference.md`), and `mio
 check` catches a large class of mistakes at build time.
 
-**`mio check` now warns about the single-write-then-refuse shape (verified by running).** When a
-handler makes a write that no transaction covers and can then answer with a refusal, the check says
-so and teaches both fixes:
+**`mio check` warns only where a refusal can still keep a write (verified by running).** Because
+every writing handler is now auto-wrapped (above), a single write followed by a refusal rolls back on
+SQLite, Postgres, MySQL and Oracle, and is NOT warned. Two cases remain where the write is not inside
+the handler's transaction, and the check warns about each:
+
+- **On MongoDB**, which runs no request transaction yet, a write followed by a refusal keeps the row.
+  The check names both lines and teaches the fix that works there, check first:
 
 ```
-! This handler writes at line 6 and can still refuse at line 9 (`give back [400]`). The write is
-  not inside a transaction, so the refusal answers while the row is already saved.
-  Check first, then write: move the test that refuses (line 9) above the write. Or wrap the write
-  and the test in one transaction, so the refusal undoes the write:
-      transaction
-      transaction: done
+! This handler writes at line 6 and can still refuse at line 9 (`give back [403]`). This program
+  connects MongoDB, which runs no request transaction yet, so the refusal answers while the row is
+  already saved. Move the refusal above the write.
+  Check first, then write: move the test that refuses (line 9) above the write.
 ```
 
-It fires only where it should: a multi-write handler (already one auto-transaction) and a write
-wrapped in an explicit `transaction` do NOT warn, because the refusal undoes those writes. So the
-single-write rule at the top of this chapter is now the compiler's to enforce, not only yours to
-remember.
+- **A write placed outside the handler's own `transaction`**, where a refusal can still follow it, is
+  warned with both fixes: check first, or move the write into the transaction so the refusal undoes it.
+
+A multi-write handler, a write wrapped in a `transaction` that also covers the refusal, a `require
+role` before the write, a refusal in the other branch of a `check`, and a refusal in the write's own
+`on.failure` all do NOT warn, because none of them answers a refusal with a row already committed.
 
 What it does NOT warn about yet, verified by running: an outside-world call that sits among writes
 which might still roll back. That case checks clean today, so keeping an irreversible call out of a
@@ -139,7 +142,6 @@ The fuller model behind the warning is planned, not built:
 
 - outside-world calls HELD until after the request commits, through an outbox, so a call is never
   made for a request that then rolls back;
-- the request transaction starting at the FIRST write, automatically;
 - an explicit marker for a write that must SURVIVE a refusal (an audit or security record that
   should persist even when the business write rolls back);
 - a `mio check` warning for the outside-world-call-among-writes shape too.

@@ -554,20 +554,20 @@ def is_stale(stored: CapabilityProfile, fresh: CapabilityProfile) -> bool:
 # a connection). That is the wrong question wearing the right answer: it is TRUE for the three SQL
 # runtimes because a single connection commits both writes at once, and FALSE for Mongo -- but
 # Mongo excludes itself by SHAPE, not by capability. MongoDB has had multi-document ACID
-# transactions since 4.0; the real reason a Mongo write cannot use the envelope today is two-fold
-# and neither is "Mongo is not SQL":
-#   1. a Mongo transaction needs a replica set or a sharded cluster (a standalone mongod has no
-#      oplog), so the capability is a property of the DEPLOYMENT, not the backend; and
-#   2. Mohio has no Mongo envelope PATH yet -- the envelope write, the ack, the relay and the
-#      hash-chained authoritative trail are all SQL-only, and where a Mongo deployment's chain
-#      should live (a Mongo collection with app-level chaining, or a required SQL sibling sink) is
-#      an unresolved design question. Until that is built and ruled, a Mongo regulated write cannot
-#      be given the envelope guarantee.
+# transactions since 4.0, and on MongoDB the answer is a property of the DEPLOYMENT, not the backend
+# (corrected ATOM-3, 2026-11-30: this block said the Mongo envelope path did not exist, after WP-A6
+# had built it):
+#   - a replica set or a sharded cluster commits the data document and its audit envelope in ONE
+#     multi-document session transaction (WP-A6, `_regulated_write_mongo`), so it is capable;
+#   - a standalone mongod has no oplog and no multi-document transaction, so it is not: the data
+#     commits first and its record is written straight afterwards, as two commits;
+#   - a topology that cannot be read is treated as a standalone server.
+# The hash-chained authoritative trail is a separate question with its own answer: it cannot be
+# written to a MongoDB connection yet (T1-MONGO-AUDIT-TRAIL), and the trail says so itself when a
+# record meets it. The envelope is the durable evidence either way.
 #
-# So this asks the CAPABILITY question and reports it truthfully, while still returning False for
-# Mongo because the path does not exist yet -- and the reason it returns says which of the two
-# blockers applies, so a replica-set deployment is told the path is the thing missing rather than
-# the false "Mongo cannot do this."
+# So this asks the CAPABILITY question and reports it truthfully, and the reason it returns names
+# the topology that decided it, so a standalone operator is told the one change that fixes it.
 
 def _sql_two_write_capable(runtime) -> bool:
     """A SQL runtime commits two writes as one commit on its single controlled connection.
@@ -630,13 +630,14 @@ def envelope_capability(runtime):
         if atomic is False:
             return (False,
                     "this Mongo deployment is a standalone mongod, which has no oplog and cannot "
-                    "commit a multi-document transaction. Run a replica set (even a single-node "
-                    "one) for atomic multi-document writes. The Mongo envelope path also does not "
-                    "exist yet -- see WP-A6.")
+                    "commit a multi-document transaction. Run it as a replica set (a single-node "
+                    "one is enough) and the data and its audit envelope commit together in one "
+                    "session transaction (WP-A6).")
         return (False,
-                "could not determine this Mongo deployment's topology, so it is treated as unable "
-                "to commit two writes atomically. The Mongo envelope path also does not exist -- see "
-                "WP-A6.")
+                "could not read this Mongo deployment's topology (the server did not answer "
+                "`hello`), so it is treated as a standalone server, which cannot commit two writes "
+                "as one. A replica set or a sharded cluster commits the data and its audit envelope "
+                "together in one session transaction (WP-A6).")
     return (False,
             "%s does not present a way to commit two writes as one commit that Mohio knows how to "
             "use for the audit envelope." % name)

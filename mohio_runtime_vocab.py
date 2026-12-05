@@ -258,8 +258,13 @@ SQL_GROUP_PUSHABLE = frozenset({'match_any', 'no_match'})
 
 def pushdown_numeric_kind(type_name):
     """The numeric SQL-cast kind for a declared type, or None when it is not numeric (so not
-    pushable): 'int' for integer types, 'decimal' for decimal and currency types. text, datetime,
-    bool and a loose (None) field all return None and stay app-side."""
+    pushable): 'int' for integer types, 'decimal' for decimal and currency types and a declared-scale
+    decimal (`dec.2`). text, datetime, bool and a loose (None) field all return None and stay app-side.
+
+    A declared-scale decimal was None here, so `find ... where amount is above 5` on a `dec.2` column
+    filtered in the app, against the pushdown invariant (T2-FIND-PUSHDOWN-DECLARED-SCALE). The bound is
+    placed where the column stores it by `_scale_pushed_bound` (a scaled integer on SQLite, the real
+    decimal elsewhere), the same helper an update's guard uses."""
     if not type_name:
         return None
     t = str(type_name).lower()
@@ -267,9 +272,18 @@ def pushdown_numeric_kind(type_name):
         return 'int'
     if t in ('dec', 'decimal', 'number', 'num'):
         return 'decimal'
+    if t.startswith(('dec.', 'decimal.')):
+        return 'decimal'
     if t.upper() in CURRENCIES:
         return 'decimal'
     return None
+
+
+def guard_numeric_kind(type_name):
+    """The numeric SQL-cast kind an update's `only when` and `.decrease` run a declared type with
+    (T1-CAS-INEQUALITY-GUARD). The same answer a pushed `find` gets, so the guard and the find compare a
+    column one way. Shared by check and run."""
+    return pushdown_numeric_kind(type_name)
 
 
 def pushdown_text_kind(type_name):
@@ -279,3 +293,92 @@ def pushdown_text_kind(type_name):
     if not type_name:
         return None
     return 'text' if str(type_name).lower() == 'text' else None
+
+
+# THE MOMENT WORDS AN SQL ENGINE RUNS ON A DECLARED DATETIME (0z4 slice 3, RULED by Ron 2026-11-20, path (b)).
+# A declared datetime is stored in one form, `YYYY-MM-DDTHH:MM:SS.ffffffZ`, fixed width, so its text orders as its
+# moments do, and the start check refuses any row in another form. A pushed moment word is that text compared byte
+# by byte with its bound placed in the same form, with the bound's whole-day grain applied first, exactly as the
+# app-side words apply it (`_row_matches`). MongoDB is not given these yet; there they stay in the app, named.
+SQL_MOMENT_PUSHABLE = frozenset({'before', 'after', 'older', 'newer', 'since', 'from', 'not_after',
+                                 'not_before', 'between'})
+
+
+def pushdown_moment_kind(type_name):
+    """'moment' for a declared `datetime` column (pushable), None otherwise. A `date` field is not stored in the
+    one form, so it stays app-side."""
+    if not type_name:
+        return None
+    return 'moment' if str(type_name).lower() == 'datetime' else None
+
+
+# THE COMPARISON FORMS A `when` ANSWERS, by the grammar's own `wc_*` names (found 2026-11-17: `when deadline
+# is after now` checked clean and answered 500, because the `when` evaluator had no branch for it and
+# nothing at check knew). The interpreter's `_match_where_condition` answers exactly these; `mio check`
+# refuses a `when` that uses any other (scan_when_form_not_answered), and a structural test fails when
+# the grammar has a `wc_*` form in neither set, so a new form cannot check clean and refuse at run.
+WHEN_FORMS_ANSWERED = frozenset({
+    'wc_is', 'wc_not_is', 'wc_above', 'wc_below', 'wc_not_above', 'wc_not_below', 'wc_between',
+    'wc_cmp', 'wc_in_list', 'wc_not_in_list',
+    'wc_contains', 'wc_starts', 'wc_starts_with', 'wc_ends', 'wc_ends_with', 'wc_minlen', 'wc_maxlen',
+    'wc_empty', 'wc_not_empty', 'wc_is_empty', 'wc_is_not_empty',
+    'wc_after', 'wc_before', 'wc_not_after', 'wc_not_before', 'wc_older', 'wc_newer', 'wc_time_in',
+})
+# Declared in the grammar and not built in a `when`: each refuses at check, naming itself and what to
+# write today. `matches` is not built in a `where` either (WHERE_CONDITIONS_NOT_BUILT).
+WHEN_FORMS_NOT_BUILT = {
+    'wc_above_avg': ('is above average of',
+                     'Work the average out first into a value of its own, then compare with it: '
+                     '`when score is above typical`, where `typical` holds the average.'),
+    'wc_pattern': ('matches',
+                   'Test the text with `contains`, `starts.with` or `ends.with`.'),
+}
+# The `where` conditions a query does not run, by the condition name the transformer gives them.
+WHERE_CONDITIONS_NOT_BUILT = {
+    'pattern': ('matches', 'Filter the text with `contains`, `starts.with` or `ends.with`.'),
+}
+
+
+# A ROUTE PARAMETER IS WRITTEN THE WAY EVERY OTHER VALUE IS: `{{id}}`, spacing inside stripped, so `{{id}}`
+# and `{{ id }}` are one route. THE ONE MATCHER for a route template (T0-FOLDER-ROUTE-PARAM-MATCH, found
+# 2026-11-17): a page's own router and a served directory's folder-level selection both match through it,
+# so the folder cannot pass over a page whose route the page would answer (it compared literal prefixes,
+# and `/api/runs/{{id}}` never matched `/api/runs/some-id`).
+PATH_PARAM_SEG = re.compile(r'^\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}$')
+
+
+def match_path_template(template, actual):
+    """Bind a request path against a route template, or None when it does not match.
+
+    SEGMENT FOR SEGMENT, same count. A parameter stands for exactly one segment, so `/t/{{id}}/review`
+    answers `/t/42/review` and not `/t/42/extra/review`; a template that swallowed several segments would
+    make two routes overlap silently. AN EMPTY SEGMENT IS NOT A MATCH: `/t//review` would otherwise bind
+    `id` to nothing and the handler would run with a parameter that looks present and is empty."""
+    if not template or not actual:
+        return None
+    t_segs = str(template).split('/')
+    a_segs = str(actual).split('/')
+    if len(t_segs) != len(a_segs):
+        return None
+    params = {}
+    for t, a in zip(t_segs, a_segs):
+        m = PATH_PARAM_SEG.match(t.strip())
+        if m:
+            if not a:
+                return None
+            params[m.group(1)] = a
+        elif t != a:
+            return None
+    return params
+
+
+def route_shape(path):
+    """What a route answers, with each parameter's name left out: two routes of one shape answer exactly
+    the same requests, so no rule can say which of two pages owning them should answer."""
+    return tuple('{{}}' if PATH_PARAM_SEG.match(s.strip()) else s for s in str(path).split('/'))
+
+
+def route_specificity(path):
+    """Order between two routes that both match a request: a literal segment beats a parameter at the first
+    place they differ, so `/runs/new` beats `/runs/{{id}}` and `/x/b/{{y}}` beats `/x/{{id}}/a`."""
+    return tuple(0 if PATH_PARAM_SEG.match(s.strip()) else 1 for s in str(path).split('/'))

@@ -443,7 +443,10 @@ def lower_write(node, classifier=None, sector_active=False,
         names = _field_names([b for b in body if getattr(b, "name", None)])
         match_names = tuple(str(getattr(b, "field", "")) for b in body
                             if type(b).__name__ == "MatchClause")
+        # `update ... as NAME` binds the count of rows changed: the same structurally visible
+        # consumption a save's alias is, so it is recorded the same way.
         return WriteIntent(
+            result_bound_to=getattr(node, "alias", None),
             operation=Operation.UPDATE,
             target=WriteTarget(datasource=_datasource_of(getattr(node, "source", None)),
                                relation=_name_of(getattr(node, "source", None)),
@@ -462,7 +465,9 @@ def lower_write(node, classifier=None, sector_active=False,
         cond = getattr(node, "condition", None) or getattr(node, "match", None)
         conds = cond if isinstance(cond, list) else ([cond] if cond else [])
         keys = tuple(str(getattr(c, "field", "")).split(".")[-1] for c in conds)
+        # `remove ... as NAME` binds the count of rows removed: a consumed result, as above.
         return WriteIntent(
+            result_bound_to=getattr(node, "alias", None),
             operation=Operation.DELETE,
             target=WriteTarget(datasource=_datasource_of(getattr(node, "source", None)),
                                relation=_name_of(getattr(node, "source", None)),
@@ -565,7 +570,12 @@ def lower_program(program, classifier=None):
     write after it regulated, and the walk is what knows the order.
     """
     out = []
-    state = {"sector": False}
+    # A SECTOR GOVERNS EVERY WRITE, wherever its line sits: `sector:` is a declaration and runs
+    # before any statement, so a write written ABOVE the line is audited at runtime too. Reading it
+    # in walk order reported such a write as not regulated, which `mio writes` then showed a
+    # compliance reviewer. The walk still notices a sector it meets, for a sector-shaped node the
+    # whole-program question does not name.
+    state = {"sector": program_activates_sector(program)}
 
     def walk(node, txn, conditional=False):
         if node is None:
@@ -665,6 +675,36 @@ def classify_program(program):
     return StaticClassification(names)
 
 
+def scan_program(program):
+    """The whole-program facts a planner reads, in ONE walk: the static classification (exactly what
+    `classify_program` builds), whether a sector is active (exactly what `program_activates_sector`
+    answers), and the set of node kinds present, for a caller's own presence questions. Five
+    separate walks of a large program cost a planner more than everything else it does."""
+    names = set()
+    kinds = set()
+    serves_multiple = False
+    for node in _walk_all(program):
+        kind = type(node).__name__
+        kinds.add(kind)
+        if kind == "JourneyMeta" and getattr(node, "kind", "") == "serves" \
+                and getattr(node, "value", "") == "multiple tenants":
+            serves_multiple = True
+        if kind != "ShapeDecl":
+            continue
+        for f in getattr(node, "fields", None) or []:
+            fname = getattr(f, "name", None)
+            if not fname:
+                continue
+            for mod in getattr(f, "modifiers", None) or []:
+                if getattr(mod, "modifier_type", None) == "tag" and \
+                        str(getattr(mod, "value", "")).lower() in REGULATED_TAGS:
+                    names.add(str(fname))
+    return {"classifier": StaticClassification(names),
+            "sector": bool(kinds & {"SectorDecl", "SectorDeclaration", "SectorStmt"}),
+            "kinds": frozenset(kinds),
+            "serves_multiple_tenants": serves_multiple}
+
+
 def program_activates_sector(program):
     """Does the program activate a compliance sector? A sector makes every data write audited."""
     for node in _walk_all(program):
@@ -686,7 +726,9 @@ def _walk_all(node, _seen=None):
         for n in node:
             yield from _walk_all(n, _seen)
         return
-    if not hasattr(node, "__dict__"):
+    # A value is not a node, even a SourceLine (an int that carries its file): see the same guard
+    # in mohio_write_effects._iter_nodes, where walking one as a node made every loop DEPENDENT.
+    if isinstance(node, (int, float, str, bytes)) or not hasattr(node, "__dict__"):
         return
     if id(node) in _seen:
         return

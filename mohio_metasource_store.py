@@ -483,6 +483,10 @@ class S3ObjectStore(ObjectStore):
         return re.findall(r"<Key>([^<]*)</Key>", body.decode("utf-8", "replace"))
 
 
+# The infix of a body written aside before it is published (LocalObjectStore._aside).
+_ASIDE_MARK = ".aside-"
+
+
 class LocalObjectStore(ObjectStore):
     """The same interface over a directory, for a single-host deployment with no bucket.
 
@@ -531,12 +535,18 @@ class LocalObjectStore(ObjectStore):
         # property, because a PUT is atomic at the server; the local one claims to coordinate
         # processes on one machine and needs it to be true here too.
         path = self._path(key)
-        tmp = f"{path}.tmp{os.getpid()}.{threading.get_ident()}"
+        tmp = self._aside(path)
         # EGRESS-EXEMPT: upload object store transport; uploads are governed by the upload path (tagged content sealed at rest, read only through a checking handler)
         with open(tmp, "wb") as f:
             f.write(body)
         _wait_for_sharing(lambda: os.replace(tmp, path), f"move {key} into place at {path}")
         return self._etag(body)
+
+    @staticmethod
+    def _aside(path: str) -> str:
+        """Where a body is written before it is published under `path`: beside it, named for this
+        process and thread, so two writers never share one, and `list` never reports one."""
+        return f"{path}{_ASIDE_MARK}{os.getpid()}.{threading.get_ident()}"
 
     def put_if_absent(self, key: str, body: bytes) -> Optional[str]:
         # SAFE FALLBACK, and the one place in this file where an exception is an ANSWER rather
@@ -545,15 +555,23 @@ class LocalObjectStore(ObjectStore):
         # for it. The catch is the specific FileExistsError, not a bare except, so a permission
         # error or a full disk still raises. Raising instead would be the wrong behaviour, not a
         # louder one: it would turn losing a race into a crash on every instance but the winner.
+        #
+        # WRITTEN ASIDE, THEN LINKED INTO PLACE. O_EXCL created the object EMPTY and the body
+        # followed, so a reader arriving between the two read an empty lock and refused it as
+        # unreadable JSON (measured 2026-12-03 on the engine run: one of eight invocations sharing
+        # a regen lock). A hard link publishes the whole body at once and fails when the name is
+        # taken, which is the create-if-absent guarantee O_EXCL gave, on POSIX and on NTFS alike.
         path = self._path(key)
+        tmp = self._aside(path)
+        # EGRESS-EXEMPT: upload object store transport; uploads are governed by the upload path (tagged content sealed at rest, read only through a checking handler)
+        with open(tmp, "wb") as f:
+            f.write(body)
         try:
-            fd = _wait_for_sharing(lambda: os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY),
-                                   f"create {path}")
+            _wait_for_sharing(lambda: os.link(tmp, path), f"create {path}")
         except FileExistsError:
             return None
-        # EGRESS-EXEMPT: upload object store transport; uploads are governed by the upload path (tagged content sealed at rest, read only through a checking handler)
-        with os.fdopen(fd, "wb") as f:
-            f.write(body)
+        finally:
+            _wait_for_sharing(lambda: os.remove(tmp), f"remove {tmp}")
         return self._etag(body)
 
     def put_if_match(self, key: str, body: bytes, etag: str) -> Optional[str]:
@@ -574,9 +592,13 @@ class LocalObjectStore(ObjectStore):
             current, current_etag = self.get(key)
             if current is None or current_etag != etag:
                 return None
+            # Written aside and moved into place, as `put` does: opening the live object "wb"
+            # emptied it before the new body landed, so a reader in that window read nothing.
+            tmp = self._aside(path)
             # EGRESS-EXEMPT: upload object store transport; uploads are governed by the upload path (tagged content sealed at rest, read only through a checking handler)
-            with open(path, "wb") as f:
+            with open(tmp, "wb") as f:
                 f.write(body)
+            _wait_for_sharing(lambda: os.replace(tmp, path), f"swap {key} into place at {path}")
             return self._etag(body)
         finally:
             _wait_for_sharing(lambda: os.remove(guard), f"release the swap guard {guard}")
@@ -603,7 +625,8 @@ class LocalObjectStore(ObjectStore):
         for base, _dirs, files in os.walk(self.root):
             for name in files:
                 rel = os.path.relpath(os.path.join(base, name), self.root).replace("\\", "/")
-                if rel.startswith(prefix) and not rel.endswith(".swap"):
+                # A swap guard and a body still being written aside are not objects.
+                if rel.startswith(prefix) and not rel.endswith(".swap") and _ASIDE_MARK not in name:
                     found.append(rel)
         return sorted(found)
 

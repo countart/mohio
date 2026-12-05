@@ -54,6 +54,8 @@ _DENY_STATIC_EXT = {
     ".cache", ".pkl", ".pickle",                          # build artifacts
     ".verdict",                                           # a kept serve verdict: the pickled, assembled
     #                                                       program, every literal in it (mohio_verdict_cache)
+    ".checkcache",                                        # a kept check verdict: the page's source and its
+    #                                                       findings (mohio_check_cache)
     # SQLite writes its live data to sidecar files. `.db` was refused while the
     # write-ahead log sitting next to it -- holding everything written recently --
     # was served on request.
@@ -249,6 +251,19 @@ def _inside_file_area(candidate):
 # SERVER STATE
 # ══════════════════════════════════════════════════════════════
 
+def _declared_page_key(target):
+    return "/" + str(target).strip().lstrip("/").rstrip("/")
+
+
+def _declared_status_interp(server, status):
+    """The interpreter a declared status PAGE renders on (the door it takes), or None for a message or
+    no declaration."""
+    entry = (getattr(server, "status_responses", None) or {}).get(int(status))
+    if not entry or entry[0] == "message":
+        return None
+    return (getattr(server, "sibling_interps", None) or {}).get(_declared_page_key(entry[1]))
+
+
 def _declared_status_response(server, status):
     """Answer a status from the app's `map route` declaration, or None to keep the default.
 
@@ -276,7 +291,7 @@ def _declared_status_response(server, status):
     # declared status -- the page is an ordinary page, the status is the route's business.
     programs = getattr(server, "sibling_programs", None) or {}
     interps = getattr(server, "sibling_interps", None) or {}
-    key = "/" + str(target).strip().lstrip("/").rstrip("/")
+    key = _declared_page_key(target)
     prog = programs.get(key)
     interp = interps.get(key)
     if prog is None or interp is None:
@@ -617,6 +632,14 @@ def log_timestamp():
         "+00:00", "Z")
 
 
+def _host_records():
+    from mohio_abi import FAILURE_LINE, LISTENING_LINE
+    return (FAILURE_LINE + " ", LISTENING_LINE + " ")
+
+
+_HOST_RECORDS = _host_records()
+
+
 class _StampedStream:
     """A stream whose every line starts with the time it was written (unit D, RULED 2026-10-12).
 
@@ -636,7 +659,9 @@ class _StampedStream:
         with self._lock:
             out = []
             for piece in str(text).splitlines(keepends=True):
-                if self._at_start and piece.strip():
+                # A record for the host (MOHIO_PACKAGED_LISTENING, MOHIO_FAILURE: mohio_abi) is matched
+                # from the start of its line, so it is written exactly as it is, never stamped.
+                if self._at_start and piece.strip() and not piece.startswith(_HOST_RECORDS):
                     out.append(log_timestamp() + " ")
                 out.append(piece)
                 self._at_start = piece.endswith("\n")
@@ -687,9 +712,24 @@ def _failure_reference(interp=None):
 # Stopped at a limit: the caller is told what happened and what was kept, with no driver text, instead of the
 # generic failure body. The refusal's name -> the `error` the caller reads.
 _STOPPED_AT_A_LIMIT = {'run_timeout': 'request_timeout', 'db_statement_timeout': 'statement_timeout'}
+# Busy, send it again (RULED by Ron 2026-11-28): two requests met on the same data and the database stopped one. The
+# caller reads Mohio's own plain message, never the database's words, which go to the log under the reference.
+_SAID_PLAINLY = {'db_busy': 'busy'}
 
 _RECENT_FAILURES = {}
 _RECENT_FAILURES_MAX = 500
+# Every page's requests write here, so the write and the trim hold this lock: a trim racing another trim
+# pops a reference the other has just removed (tests/process_state_table.txt).
+_RECENT_FAILURES_LOCK = threading.Lock()
+
+
+def _note_failure(reference, detail):
+    """Keep a failure's detail by its reference, the oldest dropped past the bound. Every writer comes here;
+    two wrote the map directly and skipped the bound, so it grew without one on those paths."""
+    with _RECENT_FAILURES_LOCK:
+        _RECENT_FAILURES[str(reference)] = detail
+        while len(_RECENT_FAILURES) > _RECENT_FAILURES_MAX:
+            _RECENT_FAILURES.pop(next(iter(_RECENT_FAILURES)))
 
 
 def _log_failure(reference, status, detail, hint=""):
@@ -699,9 +739,7 @@ def _log_failure(reference, status, detail, hint=""):
     hint = str(hint or "").strip()      # a blank hint printed an empty `hint:` line
     if hint:
         print(f"    hint: {hint}", flush=True)
-    _RECENT_FAILURES[str(reference)] = str(detail) + (f"\n    hint: {hint}" if hint else "")
-    while len(_RECENT_FAILURES) > _RECENT_FAILURES_MAX:
-        _RECENT_FAILURES.pop(next(iter(_RECENT_FAILURES)))
+    _note_failure(reference, str(detail) + (f"\n    hint: {hint}" if hint else ""))
 
 
 def failure_detail(reference):
@@ -918,8 +956,11 @@ class MohioServer:
                 # The message carries no program line or developer hint; those are logged.
                 return {"status": 504, "body": {"error": _STOPPED_AT_A_LIMIT[info.get("code")], "message": info.get("message"),
                                                 "reference": info.get("trace")}}
+            if info.get("code") in _SAID_PLAINLY:
+                return {"status": info["status"], "body": {"error": _SAID_PLAINLY[info.get("code")],
+                                                           "message": info.get("message"), "reference": info.get("trace")}}
             if int(info["status"]) >= 500:
-                _RECENT_FAILURES[str(info["trace"])] = f"{info.get('code')}: {info.get('message')}"
+                _note_failure(info["trace"], f"{info.get('code')}: {info.get('message')}")
                 return {"status": info["status"], "body": client_failure_body(info["trace"])}
             return {"status": info["status"], "body": client_refusal_body(info)}
 
@@ -948,6 +989,12 @@ class MohioServer:
                 _log_failure(_ref, 504, result.get('body'), result.get('hint') or "")
                 return {"status": 504, "body": {"error": _STOPPED_AT_A_LIMIT[result.get('code')],
                                                 "message": result.get('message'), "reference": _ref}}
+            if result.get('_mohio_runtime_error') and result.get('code') in _SAID_PLAINLY:
+                _ref = getattr(self.interp, '_request_id', None) or _failure_reference(self.interp)
+                _log_failure(_ref, result.get('status'), result.get('body'), result.get('hint') or "")
+                return {"status": int(result.get('status') or 503),
+                        "body": {"error": _SAID_PLAINLY[result.get('code')], "message": result.get('message'),
+                                 "reference": _ref}}
             if result.get('_mohio_runtime_error') and int(result.get('status') or 0) >= 500:
                 _ref = _failure_reference(self.interp)
                 _log_failure(_ref, result.get('status'), result.get('body'), result.get('hint') or "")
@@ -1411,6 +1458,68 @@ class _TimedOut(Exception):
 # a thread while a POST ran on the loop, two handlers at once on one interpreter. Every entry into the
 # interpreter now goes through _with_timeout, which runs it in a worker thread under this lock.
 _DISPATCH_LOCK = threading.Lock()
+
+# THE DOOR'S SCOPE (T1-SERVE-PER-INTERPRETER-DOOR, RULED by Ron 2026-11-21, 0z12 option a), set by
+# MOHIO_SERVE_DOOR when the app starts. `process`, the default, is the lock above: one request at a time in
+# the whole process, as before. `page`: one request at a time per interpreter, so the pages of a served
+# directory answer at once (each page has its own interpreter, and what they share is held by
+# tests/process_state_table.txt), and one session's requests still run one after another across pages.
+_SERVE_DOOR_SCOPES = ("process", "page")
+_SERVE_DOOR = "process"
+_PAGE_DOORS = {}                   # id(interpreter) -> its door
+_PAGE_DOORS_LOCK = threading.Lock()
+_SESSION_DOORS = {}                # session id -> [its lock, how many requests hold or wait for it]
+_SESSION_DOORS_LOCK = threading.Lock()
+
+
+def _read_serve_door():
+    """MOHIO_SERVE_DOOR, read when the app starts. A value that is not a scope refuses: a misspelt `page`
+    would otherwise serve one request at a time with nothing said."""
+    global _SERVE_DOOR
+    raw = os.environ.get("MOHIO_SERVE_DOOR", "process").strip().lower()   # unset is the default; empty refuses
+    if raw not in _SERVE_DOOR_SCOPES:
+        raise RuntimeError(
+            f"MOHIO_SERVE_DOOR is '{raw}', which is not a door scope, so the server cannot tell how many "
+            f"requests may run at once. Use `process` (one request at a time, the default) or `page` (one "
+            f"at a time on each page of a directory):\n    MOHIO_SERVE_DOOR=page")
+    _SERVE_DOOR = raw
+
+
+def _door_lock(interp):
+    """The lock a request takes to run on `interp`: the process's, or under `page` that interpreter's own."""
+    if _SERVE_DOOR != "page" or interp is None:
+        return _DISPATCH_LOCK
+    with _PAGE_DOORS_LOCK:
+        lock = _PAGE_DOORS.get(id(interp))
+        if lock is None:
+            lock = _PAGE_DOORS[id(interp)] = threading.Lock()
+        return lock
+
+
+def _session_enter(session_id, timeout):
+    """Take this session's lock, waiting at most `timeout` seconds (None: no limit). True when taken. One
+    session's requests change its context as they run (holds, roles, bound request fields), so two of them
+    on two pages at once would race on it; this keeps them in order and leaves other sessions concurrent."""
+    with _SESSION_DOORS_LOCK:
+        entry = _SESSION_DOORS.setdefault(session_id, [threading.Lock(), 0])
+        entry[1] += 1
+    got = entry[0].acquire() if timeout is None else entry[0].acquire(timeout=max(0.0, timeout))
+    if not got:
+        _session_leave(session_id, held=False)
+    return got
+
+
+def _session_leave(session_id, held=True):
+    with _SESSION_DOORS_LOCK:
+        entry = _SESSION_DOORS[session_id]
+        if held:
+            entry[0].release()
+        entry[1] -= 1
+        if entry[1] == 0:
+            _SESSION_DOORS.pop(session_id, None)
+
+
+_NEVER_RAN = object()   # the door gave up before the request started: it waited past its deadline
 # THIS REQUEST'S OWN RECORD for the log line: the id its run minted and what the door did with it.
 # The log used to read the interpreter's LAST request id, so a request that never reached the program
 # (a health check, a static file, a request abandoned in the queue) was logged under whichever request
@@ -1423,7 +1532,7 @@ _REQUEST_RECORD = _contextvars.ContextVar("mohio_request_record", default=None)
 _TIMEOUT_GRACE_S = 1.0
 
 
-async def _with_timeout(fn, *args, **kwargs):
+async def _with_timeout(fn, *args, _door_interp=None, **kwargs):
     """THE ONE DOOR into the interpreter for a served request. Runs `fn` in a worker thread, under the
     process-wide dispatch lock, with the request's own deadline: MOHIO_REQUEST_TIMEOUT counted from
     when the request ARRIVED (0 = no limit).
@@ -1437,6 +1546,10 @@ async def _with_timeout(fn, *args, **kwargs):
     * A handler still inside one blocked call past the deadline plus a short grace raises
       _TimedOut('still_running'): the caller is told it is still waiting on that call and will do
       nothing further, never that it "was stopped".
+    * `_door_interp` is the interpreter `fn` runs on. Under MOHIO_SERVE_DOOR=page the lock is that
+      interpreter's own, and a request carrying a session also takes the session's lock, waiting no
+      longer than its own deadline (in that order, door then session, so no two requests wait on each
+      other). One that waited past its deadline for its session never ran, and says so.
     """
     import asyncio
     import time as _t
@@ -1446,23 +1559,44 @@ async def _with_timeout(fn, *args, **kwargs):
     ticket = {"abandoned": False, "started": False}
     record = _REQUEST_RECORD.get()
 
+    door = _door_lock(_door_interp)
+    session_id = kwargs.get("session_id") if _SERVE_DOOR == "page" else None
+
     def work():
-        with _DISPATCH_LOCK:
+        with door:
             if ticket["abandoned"]:
                 return None                 # answered 504 already; it must not run now
-            ticket["started"] = True
-            set_request_deadline(deadline_at, timeout, record)
+            if session_id:
+                left = None if deadline_at is None else deadline_at - _t.monotonic()
+                if not _session_enter(session_id, left):
+                    return _NEVER_RAN       # its session's other request held it past this one's deadline
+                if ticket["abandoned"]:
+                    _session_leave(session_id)
+                    return None             # answered 504 while it waited for its session
             try:
-                return fn(*args, **kwargs)
+                ticket["started"] = True
+                set_request_deadline(deadline_at, timeout, record)
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    set_request_deadline(None)
             finally:
-                set_request_deadline(None)
+                if session_id:
+                    _session_leave(session_id)
+
+    def answer(result):
+        if result is _NEVER_RAN:
+            if record is not None:
+                record["outcome"] = "never ran: timed out waiting behind another request of its session"
+            raise _TimedOut("never_ran")
+        return result
 
     loop = asyncio.get_running_loop()
     fut = loop.run_in_executor(None, work)
     if timeout is None:
-        return await fut
+        return answer(await fut)
     try:
-        return await asyncio.wait_for(asyncio.shield(fut), timeout=max(0.0, deadline_at - _t.monotonic()))
+        return answer(await asyncio.wait_for(asyncio.shield(fut), timeout=max(0.0, deadline_at - _t.monotonic())))
     except asyncio.TimeoutError:
         ticket["abandoned"] = True
         if not ticket["started"]:
@@ -1470,7 +1604,7 @@ async def _with_timeout(fn, *args, **kwargs):
                 record["outcome"] = "never ran: timed out waiting behind another request"
             raise _TimedOut("never_ran")
         try:
-            return await asyncio.wait_for(asyncio.shield(fut), timeout=_TIMEOUT_GRACE_S)
+            return answer(await asyncio.wait_for(asyncio.shield(fut), timeout=_TIMEOUT_GRACE_S))
         except asyncio.TimeoutError:
             if record is not None:
                 record["outcome"] = "still running past its deadline"
@@ -1680,12 +1814,14 @@ def _start_outbound_reconcile_loop(interp):
     return stop
 
 
-def create_app(server: MohioServer):
+def create_app(server: MohioServer, own_drain=True):
+    _read_serve_door()     # MOHIO_SERVE_DOOR, refused here when it is not a scope, before anything listens
     # Root static serving at THIS app's directory (see _static_roots).
     if getattr(server, 'app_dir', None) is not None:
         _APP_DIR[0] = server.app_dir
-    # Owed audit records drain on an interval while the app serves (day 2, item 2).
-    server._owed_drain_stop = _start_owed_drain_loop(getattr(server, 'interp', None))
+    # Owed audit records drain on an interval while the app serves (day 2, item 2). A served folder starts
+    # ONE drain per database instead (create_multi_app, T1-SERVE-DIRECTORY-ONE-RELAY-PER-DATABASE).
+    server._owed_drain_stop = _start_owed_drain_loop(getattr(server, 'interp', None)) if own_drain else None
     # Calls whose outcome is unknown are looked up at start and on an interval (the reconciler).
     server._reconcile_stop = _start_outbound_reconcile_loop(getattr(server, 'interp', None))
     try:
@@ -1841,7 +1977,7 @@ def create_app(server: MohioServer):
             "headers": {k.lower(): v for k, v in request.headers.items()},
         }
         try:
-            result = await _with_timeout(server.dispatch, req, session_id=session_id, raw_request=raw_request)
+            result = await _with_timeout(server.dispatch, req, _door_interp=server.interp, session_id=session_id, raw_request=raw_request)
         except _TimedOut as _to:
             return _timeout_response(_to)
 
@@ -1899,6 +2035,9 @@ def create_app(server: MohioServer):
         _download = result.get("download")
         _inline = result.get("inline")
         if _download or _inline is not None:
+            # A file is served as the type it was given, never as what a browser guesses from its
+            # bytes (MIO-IMG-001 Phase 1): nosniff stops an uploaded file being read as a script.
+            response_headers["X-Content-Type-Options"] = "nosniff"
             if _download:
                 response_headers["Content-Disposition"] = content_disposition("attachment", _download, "download")
             elif _inline:
@@ -1970,7 +2109,7 @@ def create_app(server: MohioServer):
             if k not in req:
                 req[k] = v
         try:
-            result = await _with_timeout(server.dispatch, req, session_id=session_id)
+            result = await _with_timeout(server.dispatch, req, _door_interp=server.interp, session_id=session_id)
         except _TimedOut as _to:
             # Written from the outcome (Option B): "was stopped" was said here while the handler
             # carried on to its end, outbound calls included (measured: a call landed 3 s after it).
@@ -1996,9 +2135,18 @@ def create_app(server: MohioServer):
             log_runtime_error(info, verbose=server.verbose)
             print(f"  [serve /] root route raised: {e}")
             if int(info["status"]) >= 500:
-                _RECENT_FAILURES[str(info["trace"])] = f"{info.get('code')}: {info.get('message')}"
+                _note_failure(info["trace"], f"{info.get('code')}: {info.get('message')}")
                 return JSONResponse(client_failure_body(info["trace"]), status_code=info["status"])
             return JSONResponse(client_refusal_body(info), status_code=info["status"])
+        if isinstance(result, dict) and result.get('_hidden'):
+            # A HIDDEN PAGE AT `/` (a page file served alone, gated at its folder URL) is never served
+            # by the root's convention, index or placeholder fallbacks: it answers the empty 404 an
+            # unrouted GET answers, and its page is not run (2026-11-18).
+            try:
+                _declared = await _with_timeout(_declared_status_response, server, 404, _door_interp=_declared_status_interp(server, 404))
+            except _TimedOut as _to:
+                return _timeout_response(_to)
+            return _declared if _declared is not None else Response(status_code=404, headers=CORS_HEADERS)
         if isinstance(result, dict):
             status = result.get("status", 200)
             body = result.get("body")
@@ -2037,7 +2185,7 @@ def create_app(server: MohioServer):
         # `mohio_answered` marks a give-back the program made on purpose, while an unmarked 500
         # is the convention path reporting its own failure and still falls through.
         try:
-            _conv_root = await _with_timeout(_convention_body, server, "/",
+            _conv_root = await _with_timeout(_convention_body, server, _door_interp=server.interp, url_path="/",
                                              session_id=_page_session(req, session_id), http_request=request)
         except _TimedOut as _to:
             return _timeout_response(_to)
@@ -2181,7 +2329,9 @@ def create_app(server: MohioServer):
                     # the BROWSER cache and revalidate (the returning-visitor case above, via the ETag
                     # 304), but does not hand a tenant's file to a shared cache. Public CDN caching of a
                     # genuinely public asset is then a deliberate choice at the edge, not a default.
-                    headers = {**CORS_HEADERS,
+                    # nosniff: a static file is the type its extension maps to, never a browser's
+                    # guess from its bytes (MIO-IMG-001 Phase 1).
+                    headers = {**CORS_HEADERS, "X-Content-Type-Options": "nosniff",
                                "Cache-Control": "private, max-age=60, must-revalidate"}
                     etag = _etag_for(candidate)
                     if etag:
@@ -2272,7 +2422,7 @@ def create_app(server: MohioServer):
             "headers": {k.lower(): v for k, v in request.headers.items()},
         }
         try:
-            result = await _with_timeout(server.dispatch, req, session_id=session_id, raw_request=raw_request)
+            result = await _with_timeout(server.dispatch, req, _door_interp=server.interp, session_id=session_id, raw_request=raw_request)
         except _TimedOut as _to:
             return _timeout_response(_to)
         status = result.get("status") if isinstance(result, dict) else 200
@@ -2306,12 +2456,19 @@ def create_app(server: MohioServer):
             # 404 on purpose: answering endpoint calls with no page routing is the entire
             # point of that value, so inventing a page for it would be wrong. A declared but
             # not-yet-built framework fails LOUD rather than quietly serving a web page.
-            try:
-                _conv = await _with_timeout(_convention_body, server, full_path,
-                                            session_id=_page_session(req, session_id),
-                                            http_request=request, allow=_allow)
-            except _TimedOut as _to:
-                return _timeout_response(_to)
+            # A HIDDEN PATH IS NEVER SERVED BY CONVENTION, and its page is not run at all (2026-11-18). In a
+            # served folder the hidden page's own app answers its paths; run by convention, its journey's
+            # path-less deny-by-default stopped it, but with a 21-byte "not_found" body and a session cookie,
+            # which is the enumeration oracle again (measured without this guard).
+            if isinstance(result, dict) and result.get('_hidden'):
+                _conv = None
+            else:
+                try:
+                    _conv = await _with_timeout(_convention_body, server, _door_interp=server.interp, url_path=full_path,
+                                                session_id=_page_session(req, session_id),
+                                                http_request=request, allow=_allow)
+                except _TimedOut as _to:
+                    return _timeout_response(_to)
             if _conv is not None:
                 return _conv
             if _allow:
@@ -2319,7 +2476,7 @@ def create_app(server: MohioServer):
                 return JSONResponse(status_code=405, headers={**CORS_HEADERS, "Allow": str(_allow)},
                                     content=(body if isinstance(body, dict) else {"message": str(body)}))
             try:
-                _declared = await _with_timeout(_declared_status_response, server, 404)
+                _declared = await _with_timeout(_declared_status_response, server, 404, _door_interp=_declared_status_interp(server, 404))
             except _TimedOut as _to:
                 return _timeout_response(_to)
             if _declared is not None:
@@ -2358,6 +2515,7 @@ def create_app(server: MohioServer):
         _download = result.get("download") if isinstance(result, dict) else None
         _inline = result.get("inline") if isinstance(result, dict) else None
         if _download or _inline is not None:
+            response_headers["X-Content-Type-Options"] = "nosniff"   # as the POST path, MIO-IMG-001
             if _download:
                 response_headers["Content-Disposition"] = content_disposition("attachment", _download, "download")
             elif _inline:
@@ -2509,15 +2667,53 @@ def create_multi_app(programs, interps, verbose=False, app_dir=None, redirects=N
         _srv.status_responses = dict(status_responses or {})
         _srv.sibling_programs = programs
         _srv.sibling_interps = interps
-        apps[url] = create_app(_srv)
+        apps[url] = create_app(_srv, own_drain=False)
+    # ONE OWED-RECORD DRAIN PER DATABASE (T1-SERVE-DIRECTORY-ONE-RELAY-PER-DATABASE, 2026-11-18). Every page
+    # ran a drain of its own on the same interval: N passes over one database's owed envelopes per tick, each
+    # leasing a connection, so at MOHIO_DB_POOL_MAX=6 a 12-page app rested at 2 connections and peaked at 7.
+    # The owed envelopes, the backlog's refusal and count, and an outage belong to the database (the
+    # interpreter's _owed_state and _audit_outage_key), so one page's drain delivers and judges for all of
+    # them. Grouped by that same key; a page with no database starts none, as before.
+    _drains = {}
+    for _it in dict.fromkeys(id(i) for i in interps.values()):
+        _interp = next(i for i in interps.values() if id(i) == _it)
+        if getattr(_interp, '_db', None) is None or not hasattr(_interp, '_audit_outage_key'):
+            continue
+        _drains.setdefault(_interp._audit_outage_key(), _interp)
+    for _interp in _drains.values():
+        _start_owed_drain_loop(_interp)
     if not apps:
         raise ValueError("create_multi_app: no programs to serve")
 
+    # THE PAGES' OWN ROUTE TEMPLATES, matched through the one matcher a page's router uses
+    # (T0-FOLDER-ROUTE-PARAM-MATCH, 2026-11-17). This compared every key as a literal prefix, so a page
+    # at `/api/runs/{{id}}` was listed and never reached: `/api/runs/some-id` fell to the index app and
+    # answered 404. Two pages whose routes have one shape answer the same requests and nothing could say
+    # which, so that refuses here, as `mio serve` and `mio check` refuse it naming the files.
+    from mohio_runtime_vocab import match_path_template, route_shape, route_specificity
+    _patterns = []
+    _shapes = {}
+    for _u, _a in apps.items():
+        if '{{' not in _u:
+            continue
+        _owner = _shapes.setdefault(route_shape(_u), (_u, _a))
+        if _owner[1] is not _a:
+            raise ValueError(f"create_multi_app: the routes {_owner[0]} and {_u} answer the same requests "
+                             f"from two pages, so neither can be chosen")
+        _patterns.append((route_specificity(_u), _u, _a))
+
     def _match(path):
-        # Exact page wins; then the longest URL prefix (nested pages); then the
-        # index app ('/') as the catch-all for assets, health, and unknown paths.
+        # Exact page wins; then the most specific route template that matches, a literal segment
+        # beating a parameter at the first place two differ; then the longest URL prefix (nested
+        # pages); then the index app ('/') as the catch-all for assets, health, and unknown paths.
         if path in apps:
             return apps[path]
+        _p = path[:-1] if len(path) > 1 and path.endswith('/') else path   # as the page router reads it
+        if _p in apps:
+            return apps[_p]
+        _hits = [(spec, a) for spec, u, a in _patterns if match_path_template(u, _p) is not None]
+        if _hits:
+            return max(_hits, key=lambda h: h[0])[1]
         best, best_len = None, -1
         for url, a in apps.items():
             if url == "/":

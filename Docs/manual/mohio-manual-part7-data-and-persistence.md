@@ -146,6 +146,17 @@ and a read before the first row is a clean empty, not a missing-table error, as 
 somewhere. A table a shape describes (`<name> as table` with typed fields) gets real typed columns instead; see
 the typed-storage note in `mohio-manual-part9-ch37-sqlite-to-postgres.md`.
 
+**`mio check` warns when an `update` adds a column no `save` writes.** Because a shapeless table takes every
+column its writes name, a typo in an `update` field (`balnce 5` for `balance 5`) would quietly create a `balnce`
+column and leave `balance` alone, with no error. So `mio check` WARNS when an `update` writes a field that no
+`save` in the program writes to that same shapeless table: it names the field, says the table will get a new
+column by that name, lists the columns that are written, and suggests declaring a shape if you want the columns
+fixed. It is a WARNING, not a refusal -- the column is still created, so a deliberate new column is not blocked.
+The warning fires only for a shapeless table the program also `save`s to -- a table reached only by `update` takes
+its columns from somewhere this file cannot see, and a `save all` table takes its fields from data rather than
+named lines, so neither is judged. A table a shape describes already refuses an undeclared field at check, so this
+warning is the shapeless-table counterpart of that refusal.
+
 ### `save`, `update`, `remove`, `retrieve` -- already verified, see MioQL guide
 
 `Docs/guides/mioql-user-guide.md` covers these four with real, run examples: `save` (write a row),
@@ -211,8 +222,76 @@ show ("count: " & rows.count)
 count: 1
 ```
 
-The second `save` is skipped -- a row with `name "Alpha"` already exists. Name one or more fields
-after `unless`; the check runs before the write, not as a database-level constraint.
+The second `save` writes nothing, because a row with `name "Alpha"` is already there. Name one or more
+fields after `unless`; together they are the table's key.
+
+#### The database holds the key
+
+The key is a UNIQUE index on the table, and the database enforces it. Mohio creates the table with that
+index at its first save. The write itself is the database's own guarded insert, never a look in the app
+followed by a write, so two saves of one key that arrive at the same moment, from two requests or two
+servers, still store it once. A key of several fields is one composite UNIQUE across all of them:
+`unless ref, slot exists` treats `R1, S1` and `R1, S2` as two different keys.
+
+#### Whether the save created the row: `when nothing changed`
+
+A save that finds its row already there succeeds, just like one that put the row in. It hands on the
+stored row and runs `on.success`. That is right when a caller may send the same request twice, such as a
+retry. A strict create is different: a registration or a booking must tell the second caller that the
+row was already there, and must not repeat what only a new row should cause. `when nothing changed` is
+that answer, the same arm an `update` uses when it changed no row:
+
+```mohio
+shape Booking
+    ref as text
+    slot as text
+shape: done
+
+listen for sh.Booking at /book
+    save to db.bookings unless ref, slot exists
+        ref request.ref
+        slot request.slot
+        when nothing changed
+            give back [409] "Already booked"
+    save: done
+    save to db.booking_events
+        ref request.ref
+        kind "booking-created"
+    save: done
+    give back [201] "Booked"
+listen: done
+```
+
+The first booking answers 201 and writes one `booking-created` event. The same booking again answers 409,
+and the event is not written, because `give back` ends the handler before it. Twelve requests for one
+key at the same moment, to one server or split across three, answer one 201 and eleven 409, and leave one
+booking and one event: the database decides the winner. An `otherwise` after the arm runs only when this
+save put the row in. With no `when nothing changed` arm, a save that finds its row is the success it
+always was. `when nothing changed` on a plain `save` (no `unless`) refuses at check, because a plain save
+always writes.
+
+On MongoDB, a handler that makes more than one write refuses until the MongoDB program transaction is
+built (`T1-MONGO-PROGRAM-TRANSACTION`). The save with its arm works there on its own.
+
+#### A table that already exists without its key
+
+A table can exist without the UNIQUE index. It may predate the `unless` line, or have been made by
+another tool. In development, `mio run` and `mio serve` add the index at start when no key repeats,
+and refuse, naming the repeated values, when one does. A deployed app never changes a table's schema
+on its own. It refuses to start, naming the reviewed step:
+
+```
+mio migrate add-unique ref,slot on bookings app.mho
+```
+
+That command adds only the key the program declares for the table. When a key repeats, it changes
+nothing and names the repeats, for example `(R1, S1) in 2 rows`. Remove or merge those rows, then run
+it again. Once the key is in place, running it again says there is nothing to do. Each addition writes
+one audit record naming the table and the key.
+
+On PostgreSQL the index is built with a plain `CREATE UNIQUE INDEX`, which holds back writes to the
+table until the build finishes. Mohio does not build it `CONCURRENTLY`. On a large table, run the step
+when the table is quiet.
 
 ### `save or update` -- write it, or change it if it's already there
 
@@ -246,6 +325,99 @@ Nobody-yet -- brand-new
 `match` decides which row, the same way it does for a plain `update`. If a row matches, its named
 fields change; if none matches, a new row is written instead -- verified both ways above: `Alpha`
 was updated in place, `Nobody-yet` was inserted fresh.
+
+### `.decrease` / `.increase` -- change a number by an amount
+
+`balance.decrease 30` subtracts 30 from `balance`, and `balance.increase 5` adds 5. It is shorthand for
+restating the value against itself: `balance.decrease 30` means `balance (balance - 30)`. It works in two
+places.
+
+**On its own line, as a plain variable.** The amount changes the value in place:
+
+```mohio
+balance 100
+balance.decrease 30
+balance.increase 5
+```
+
+`balance` is 70 after the first line and 75 after the second. The change keeps every rule the value
+already carries: a `lock`ed value refuses (*"a lock is permanent"*); a `hold` refuses until you `release`
+it (*"cannot be changed until it is released"*); a value declared `as int` refuses a change that would
+leave a fraction (*"declared as int, but Decimal('8.5') is Decimal"*); and an amount refuses a change in a
+different currency (*"Cannot do math across currencies (USD - EUR)"*), because Mohio does not convert.
+
+**Inside an `update`, to change the stored row.** The database does the arithmetic in the update's own
+statement, so the new value is computed from whatever is stored at that moment, not from a value read
+earlier:
+
+```mohio
+update db.accounts
+    match id to "a1"
+    balance.decrease 30
+update: done
+```
+
+**It refuses where there is no stored value to change, and names `update`.** A `save` writes a NEW row, so
+there is nothing to subtract from: *"`balance.decrease` subtracts from the value already stored in
+`balance`, and a save writes a new row, so there is no stored value to change. Change a stored row with an
+update."* An `upsert` refuses the same way (adjusting a value on upsert is not built yet,
+`T1-UPSERT-ADJUST-VERBS`); the fix the message gives is the same -- write the change as an `update`.
+
+### `update ... only when` -- change a row only while a condition still holds (compare-and-set)
+
+A plain `update` finds a row by `match` and writes it. `only when` adds a GUARD: the row changes only
+while a comparison on its own current values still holds, and the test and the write are one atomic step.
+This is the compare-and-set a balance needs, so two requests racing to spend the same money cannot both
+win.
+
+Keep `match` and `only when` separate in your head. **`match` is strictly equality** -- it is the row
+SELECTOR (`match id to X`), never a comparison. The value guard is `only when`, and it takes the same
+natural-language comparison a `where` clause takes:
+
+- `is above` / `is below` -- strictly greater / strictly less
+- `is not below` / `is not above` -- greater-or-equal / less-or-equal (inclusive)
+- `is between X and Y`
+- `is` / `is not` -- equal / not equal
+
+`when nothing changed` is the branch that runs when the guard changed no row -- the comparison did not
+hold, or another request got there first. Here a payment endpoint answers 409:
+
+```mohio
+connect db from env.DATABASE_URL
+shape Store
+    accounts as table
+        id as text required unique
+        balance as int
+shape: done
+shape Pay
+    amount as int required
+shape: done
+listen for sh.Pay at /pay
+    update db.accounts
+        match id to "a1"
+        only when balance is not below request.amount
+        balance.decrease request.amount
+        when nothing changed
+            give back [409] "insufficient funds"
+    update: done
+    give back [200] "paid"
+listen: done
+```
+
+Served, with the account starting at `balance 100`:
+
+```
+$ curl -X POST .../pay -d {"amount":30}     # balance 100
+{"message": "paid"}                 200      # balance is now 70
+$ curl -X POST .../pay -d {"amount":500}    # balance 70
+{"message": "insufficient funds"}   409      # guard failed, nothing changed
+```
+
+The guard compiles into the UPDATE's own WHERE: the database decides whether the row still qualifies, in
+the same statement that writes it. There is no app-side re-read, no check-then-write window, and so no
+lost update -- the race the compare-and-set exists to close. Stack more than one `only when` line and they
+are AND-ed. (A real payment endpoint also authenticates the caller, with `require role` or a signature,
+Chapter 31; that is left out here to keep the compare-and-set in focus.)
 
 ### `remove.all` -- clear an entire table
 

@@ -1,0 +1,532 @@
+# dotted_words.toml -- bridgemap lexer rules for dotted words in Mohio
+#
+# A "dotted word" is any run like  status.allowed  remove.html  env.DATABASE_URL  ai.decide.
+# The grammar has three kinds of terminal that can claim such a run, and they disagree:
+#
+#   1. fixed dotted keywords    "remove.html", "on.success", "modify.in"   (190 of them)
+#   2. prefix references        env.X, secret.X, sh.X, db.x, result.x ...  (one word, always)
+#   3. generic dotted patterns  DOTTED_CLOSER, MAP_STAGE_PATH              (match ANY a.b.c)
+#
+# Lark's dynamic lexer keeps every reading alive and lets the parser drop the wrong ones.
+# A fast word-cutter has to commit, so it needs these rules to commit the same way.
+#
+# How the word-cutter reads this file (expect_lexer.py):
+#   - It only ever tries terminals the parser says it can accept at this spot.
+#   - [[guard]]   a terminal is only a candidate if the listed terminals come right after it.
+#   - [[prefix]]  a terminal that starts with a fixed prefix owns the whole dotted run.
+#   - fixed_keywords (generated)  whole keyword when expected; else the run is split.
+#   - [policy]    what happens to a dotted run nobody claims.
+#   - [[watch]]   generic patterns with no proven guard yet; longest match, counted in STATS.
+#
+# check_dotted_rules.py fails (for CI) if this file and mohio.lark drift apart.
+# gen_dotted_rules.py rebuilds the block between the GENERATED markers.
+
+[meta]
+version = 1
+grammar = "mohio_data/mohio.lark"
+owner = "bridgemap"
+
+[policy]
+# A dotted run that no expected terminal claims as a whole is cut at the dots:
+#   status.allowed  ->  NAME "status"  DOT  ALLOWED/NAME "allowed"
+# This is what the dynamic lexer ends up choosing in every case we have seen.
+unclaimed_dotted_run = "split"
+
+# ---------------------------------------------------------------------------------------------
+# GUARDS -- a terminal is only a candidate when the grammar's required next words follow it.
+# Each guard must be PROVEN from the grammar: check_dotted_rules.py confirms that every use of
+# the terminal in every rule is followed by exactly `followed_by`.
+# ---------------------------------------------------------------------------------------------
+
+[[guard]]
+terminal = "DOTTED_CLOSER"
+followed_by = ["COLON", "DONE"]
+evidence = 'closer: DOTTED_CLOSER ":" DONE   (its only use in the grammar)'
+why = """
+DOTTED_CLOSER's regex matches any a.b.c run and it is expected at every statement start,
+because any statement position could be a block closer. Without this guard it swallowed
+status.allowed, remove.html, amount.sum, agent.memory and miogscreen.remove_background,
+and the parse failed one word later. These were the 6 harness misses."""
+examples_claimed = ["ai.decide: done", "shape: done", "summarize  :  done", "apply: done"]
+examples_refused = ["status.allowed active", "remove.html raw_input", "amount.sum",
+                    "agent.memory", "miogscreen.remove_background", "mfa.verified as boolean"]
+
+# ---------------------------------------------------------------------------------------------
+# PREFIXES -- the run starts with a reserved word plus a dot; the whole run is one word.
+# check_dotted_rules.py confirms each terminal's regex really starts with that literal prefix.
+# ---------------------------------------------------------------------------------------------
+
+[[prefix]]
+terminal = "ENV_REF"
+starts_with = ["env."]
+examples = ["env.DATABASE_URL"]
+
+[[prefix]]
+terminal = "SECRET_REF"
+starts_with = ["secret."]
+examples = ["secret.STRIPE_KEY"]
+
+[[prefix]]
+terminal = "SH_REF"
+starts_with = ["sh."]
+examples = ["sh.Visit"]
+
+[[prefix]]
+terminal = "DB_REF"
+starts_with = ["db."]
+examples = ["db.orders", "db.notes.body"]
+note = "Only when the parser expects DB_REF. A database named db can still be read as NAME."
+
+[[prefix]]
+terminal = "MIOAI_REF"
+starts_with = ["mioai."]
+
+[[prefix]]
+terminal = "RESULT_REF"
+starts_with = ["result."]
+
+[[prefix]]
+terminal = "USERVAR_DOTTED"
+starts_with = ["__USERVAR__"]
+note = "Marked by mohio_pretokenizer before parsing; never split."
+
+[[prefix]]
+terminal = "RETRIEVE_MOD"
+starts_with = ["retrieve."]
+
+[[prefix]]
+terminal = "RERUN_N"
+starts_with = ["rerun."]
+examples = ["rerun.3"]
+
+[[prefix]]
+terminal = "RANDOM_N"
+starts_with = ["random."]
+
+[[prefix]]
+terminal = "SEC_DOTTED_ANY"
+starts_with = ["sec."]
+note = "Its regex already demands end of line after it, so it is self-guarded."
+
+[[prefix]]
+terminal = "AS_STRING"
+starts_with = ["as."]
+
+[[prefix]]
+terminal = "AS_BOOLEAN"
+starts_with = ["as."]
+
+[[prefix]]
+terminal = "AS_DECIMAL"
+starts_with = ["as."]
+
+[[prefix]]
+terminal = "PARA_MARK"
+starts_with = ["as.", "para"]
+
+[[prefix]]
+terminal = "MAP_FMT_DOT"
+starts_with = ["as."]
+
+[[prefix]]
+terminal = "MAP_IN_DOT"
+starts_with = ["in."]
+
+[[prefix]]
+terminal = "NO_SYMBOL"
+starts_with = ["no."]
+
+[[prefix]]
+terminal = "MATCH_MOD"
+starts_with = ["match."]
+
+[[prefix]]
+terminal = "TYPE_NAME"
+starts_with = ["decimal.", "dec.", "text.long"]
+examples = ["decimal.2", "dec.2.pad", "text.long"]
+note = "Only decimal.N, dec.N(.pad) and text.long contain a dot; plain type names do not."
+
+# ---------------------------------------------------------------------------------------------
+# WATCH -- generic dotted patterns with no guard the grammar can prove yet.
+# The word-cutter uses longest match for them and counts every time one wins over a split.
+# ---------------------------------------------------------------------------------------------
+
+[[watch]]
+terminal = "MAP_STAGE_PATH"
+why = """
+Matches any a.b(.c) run inside map/flow/grab statements. Its uses are followed by many
+different things, so no single follow-guard is provable. On the tested corpus, longest match
+gives the same trees as the dynamic lexer (Paydata.order, order.total)."""
+next_step = "Classify by the symbol table: a known map or stage name owns the run; anything else is split."
+
+# ---------------------------------------------------------------------------------------------
+# NOT DOTTED WORDS -- terminals whose regex allows a dot but which are literals, not words.
+# ---------------------------------------------------------------------------------------------
+
+[not_a_word]
+terminals = ["STRING", "NUMBER", "PERCENT_LIT", "DIMENSION", "PATH_LIT", "REL_PATH", "FILENAME"]
+raw_line_rule = "Anonymous terminals whose regex ends in [^\\n]+ or [^\\n]* are raw-line text and are skipped."
+
+# ---------------------------------------------------------------------------------------------
+# CASES -- whole-program checks. check_dotted_rules.py --parse runs each through the dynamic
+# lexer and the word-cutter (no fallback) and requires identical trees.
+# ---------------------------------------------------------------------------------------------
+
+[[case]]
+name = "shape_dotted_field"
+source = """
+shape Member
+    status.allowed active, inactive, suspended
+    mfa.verified as boolean default false
+shape: done
+"""
+
+[[case]]
+name = "modify_every"
+source = """
+modify every portrait in portrait_file
+    apply miogscreen.remove_background
+    apply: done
+    modify.in greenscreen/output
+modify: done
+"""
+
+[[case]]
+name = "remove_html"
+source = "remove.html raw_input\n"
+
+[[case]]
+name = "remove_special"
+source = "remove.special raw_input\n"
+
+[[case]]
+name = "find_by_group_with_summarize"
+source = """
+connect db as sqlite from env.DATABASE_URL
+find totals by status in db.orders
+    summarize
+        total amount.sum
+    summarize: done
+find: done
+"""
+
+[[case]]
+name = "error_recall_phase3"
+source = """
+recall from agent.memory
+    similar to "fraud patterns"
+    limit 5
+recall: done
+"""
+
+[[case]]
+name = "check_keyword_prefix_word_end"
+# banking/api/payment-preflight.mho:129 -- `check count` must not cut `countryControl`
+source = """
+check countryControl
+    when countryControl is empty
+        give back [409] "Destination is not cleared"
+    otherwise
+check: done
+"""
+
+# BEGIN GENERATED
+# Rebuilt by gen_dotted_rules.py. Do not hand-edit inside this block.
+
+[generated]
+grammar_sha256_16 = "14646414c5335af5"
+fixed_dotted_keyword_count = 193
+
+# Every fixed dotted keyword in the grammar (string terminals such as "remove.html").
+# Rule: when the parser expects one here and the text spells it exactly, the whole
+# keyword is one word. When it is not expected, the text is split at the dots.
+fixed_keywords = [
+  { text = "ai.agent", terminal = "AI_AGENT", priority = 3 },
+  { text = "ai.audit", terminal = "AI_AUDIT", priority = 3 },
+  { text = "ai.compare", terminal = "AI_COMPARE", priority = 3 },
+  { text = "ai.connect", terminal = "AI_CONNECT", priority = 3 },
+  { text = "ai.create", terminal = "AI_CREATE", priority = 3 },
+  { text = "ai.decide", terminal = "AI_DECIDE", priority = 3 },
+  { text = "ai.explain", terminal = "AI_EXPLAIN", priority = 3 },
+  { text = "ai.override", terminal = "AI_OVERRIDE", priority = 3 },
+  { text = "ai.rank", terminal = "AI_RANK", priority = 3 },
+  { text = "ai.resolve", terminal = "AI_RESOLVE", priority = 3 },
+  { text = "ai.respond", terminal = "AI_RESPOND", priority = 3 },
+  { text = "apply.in", terminal = "APPLY_IN", priority = 3 },
+  { text = "as.", terminal = "__ANON_31", priority = 0 },
+  { text = "as.absolute", terminal = "AS_ABSOLUTE", priority = 3 },
+  { text = "as.csv", terminal = "AS_CSV", priority = 3 },
+  { text = "as.days", terminal = "AS_DAYS", priority = 3 },
+  { text = "as.hours", terminal = "AS_HOURS", priority = 3 },
+  { text = "as.html", terminal = "AS_HTML", priority = 3 },
+  { text = "as.int", terminal = "AS_INT", priority = 3 },
+  { text = "as.json", terminal = "AS_JSON", priority = 3 },
+  { text = "as.lc", terminal = "AS_LC", priority = 3 },
+  { text = "as.lowercase", terminal = "AS_LOWERCASE", priority = 3 },
+  { text = "as.minutes", terminal = "AS_MINUTES", priority = 3 },
+  { text = "as.number", terminal = "AS_NUMBER", priority = 3 },
+  { text = "as.pdf", terminal = "AS_PDF", priority = 3 },
+  { text = "as.seconds", terminal = "AS_SECONDS", priority = 3 },
+  { text = "as.sentence", terminal = "AS_SENTENCE", priority = 3 },
+  { text = "as.title", terminal = "AS_TITLE", priority = 3 },
+  { text = "as.uc", terminal = "AS_UC", priority = 3 },
+  { text = "as.uppercase", terminal = "AS_UPPERCASE", priority = 3 },
+  { text = "as.weeks", terminal = "AS_WEEKS", priority = 3 },
+  { text = "as.xlsx", terminal = "AS_XLSX", priority = 3 },
+  { text = "case.no", terminal = "CASE_NO", priority = 2 },
+  { text = "case.yes", terminal = "CASE_YES", priority = 2 },
+  { text = "cm.expire", terminal = "CM_EXPIRE", priority = 3 },
+  { text = "cm.lock", terminal = "CM_LOCK", priority = 3 },
+  { text = "cm.notify", terminal = "CM_NOTIFY", priority = 3 },
+  { text = "cm.purge", terminal = "CM_PURGE", priority = 3 },
+  { text = "cm.report", terminal = "CM_REPORT", priority = 3 },
+  { text = "cm.retain", terminal = "CM_RETAIN", priority = 3 },
+  { text = "db.", terminal = "__ANON_26", priority = 0 },
+  { text = "db.*", terminal = "__ANON_33", priority = 0 },
+  { text = "divide.by", terminal = "__ANON_14", priority = 0 },
+  { text = "do.once", terminal = "DO_ONCE", priority = 3 },
+  { text = "encrypt.both", terminal = "__ANON_27", priority = 0 },
+  { text = "ends.with", terminal = "ENDS_WITH", priority = 3 },
+  { text = "for.purpose", terminal = "FOR_PURPOSE", priority = 3 },
+  { text = "ignore.case", terminal = "IGNORE_CASE", priority = 2 },
+  { text = "in.", terminal = "__ANON_17", priority = 0 },
+  { text = "in.USD", terminal = "IN_USD", priority = 3 },
+  { text = "in.timezone", terminal = "IN_TIMEZONE", priority = 3 },
+  { text = "is.empty", terminal = "IS_EMPTY", priority = 3 },
+  { text = "is.in", terminal = "IS_IN", priority = 3 },
+  { text = "is.not", terminal = "IS_NOT", priority = 3 },
+  { text = "keep.whitespace", terminal = "KEEP_WHITESPACE", priority = 2 },
+  { text = "key.hold", terminal = "KEY_HOLD", priority = 3 },
+  { text = "key.press", terminal = "KEY_PRESS", priority = 3 },
+  { text = "key.release", terminal = "KEY_RELEASE", priority = 3 },
+  { text = "log.access", terminal = "__ANON_29", priority = 0 },
+  { text = "mask.all", terminal = "MASK_ALL", priority = 3 },
+  { text = "match.case", terminal = "MATCH_CASE", priority = 2 },
+  { text = "mioauth.apikey", terminal = "MIOAUTH_APIKEY", priority = 3 },
+  { text = "mioauth.login", terminal = "MIOAUTH_LOGIN", priority = 3 },
+  { text = "mioauth.logout", terminal = "MIOAUTH_LOGOUT", priority = 3 },
+  { text = "mioauth.refresh", terminal = "MIOAUTH_REFRESH", priority = 3 },
+  { text = "mioauth.token.create", terminal = "MIOAUTH_TOKEN_CREATE", priority = 3 },
+  { text = "mioauth.token.revoke", terminal = "MIOAUTH_TOKEN_REVOKE", priority = 3 },
+  { text = "mioauth.verify", terminal = "MIOAUTH_VERIFY", priority = 3 },
+  { text = "miocache.delete", terminal = "MIOCACHE_DELETE", priority = 3 },
+  { text = "miocache.exists", terminal = "MIOCACHE_EXISTS", priority = 3 },
+  { text = "miocache.flush", terminal = "MIOCACHE_FLUSH", priority = 3 },
+  { text = "miocache.get", terminal = "MIOCACHE_GET", priority = 3 },
+  { text = "miocache.set", terminal = "MIOCACHE_SET", priority = 3 },
+  { text = "miocookie.delete", terminal = "MIOCOOKIE_DELETE", priority = 3 },
+  { text = "miocookie.exists", terminal = "MIOCOOKIE_EXISTS", priority = 3 },
+  { text = "miocookie.get", terminal = "MIOCOOKIE_GET", priority = 3 },
+  { text = "miocookie.set", terminal = "MIOCOOKIE_SET", priority = 3 },
+  { text = "miodata.csv", terminal = "MIODATA_CSV", priority = 3 },
+  { text = "miodata.json", terminal = "MIODATA_JSON", priority = 3 },
+  { text = "miodata.validate", terminal = "MIODATA_VALIDATE", priority = 3 },
+  { text = "miodata.xml", terminal = "MIODATA_XML", priority = 3 },
+  { text = "miodata.yaml", terminal = "MIODATA_YAML", priority = 3 },
+  { text = "miofile.copy", terminal = "MIOFILE_COPY", priority = 3 },
+  { text = "miofile.delete", terminal = "MIOFILE_DELETE", priority = 3 },
+  { text = "miofile.exists", terminal = "MIOFILE_EXISTS", priority = 3 },
+  { text = "miofile.list", terminal = "MIOFILE_LIST", priority = 3 },
+  { text = "miofile.move", terminal = "MIOFILE_MOVE", priority = 3 },
+  { text = "miofile.read", terminal = "MIOFILE_READ", priority = 3 },
+  { text = "miofile.write", terminal = "MIOFILE_WRITE", priority = 3 },
+  { text = "miograph.endpoint", terminal = "MIOGRAPH_ENDPOINT", priority = 3 },
+  { text = "miograph.find", terminal = "MIOGRAPH_FIND", priority = 3 },
+  { text = "miohttp.delete", terminal = "MIOHTTP_DELETE", priority = 3 },
+  { text = "miohttp.get", terminal = "MIOHTTP_GET", priority = 3 },
+  { text = "miohttp.patch", terminal = "MIOHTTP_PATCH", priority = 3 },
+  { text = "miohttp.post", terminal = "MIOHTTP_POST", priority = 3 },
+  { text = "miohttp.put", terminal = "MIOHTTP_PUT", priority = 3 },
+  { text = "mioimage.compress", terminal = "MIOIMAGE_COMPRESS", priority = 3 },
+  { text = "mioimage.convert", terminal = "MIOIMAGE_CONVERT", priority = 3 },
+  { text = "mioimage.crop", terminal = "MIOIMAGE_CROP", priority = 3 },
+  { text = "mioimage.resize", terminal = "MIOIMAGE_RESIZE", priority = 3 },
+  { text = "mioimage.watermark", terminal = "MIOIMAGE_WATERMARK", priority = 3 },
+  { text = "miolog.alert", terminal = "MIOLOG_ALERT", priority = 3 },
+  { text = "miolog.error", terminal = "MIOLOG_ERROR", priority = 3 },
+  { text = "miolog.info", terminal = "MIOLOG_INFO", priority = 3 },
+  { text = "miolog.metric", terminal = "MIOLOG_METRIC", priority = 3 },
+  { text = "miolog.warn", terminal = "MIOLOG_WARN", priority = 3 },
+  { text = "miomail.queue", terminal = "MIOMAIL_QUEUE", priority = 3 },
+  { text = "miomail.send", terminal = "MIOMAIL_SEND", priority = 3 },
+  { text = "miomail.template", terminal = "MIOMAIL_TEMPLATE", priority = 3 },
+  { text = "miomail.with", terminal = "MIOMAIL_WITH", priority = 3 },
+  { text = "mioprint.send", terminal = "MIOPRINT_SEND", priority = 3 },
+  { text = "miopublish.guaranteed", terminal = "MIOPUBLISH", priority = 3 },
+  { text = "miopush.broadcast", terminal = "MIOPUSH_BROADCAST", priority = 3 },
+  { text = "miopush.send", terminal = "MIOPUSH_SEND", priority = 3 },
+  { text = "mioresponse.content-type", terminal = "MIORESPONSE_CONTENT_TYPE", priority = 3 },
+  { text = "mioresponse.header", terminal = "MIORESPONSE_HEADER", priority = 3 },
+  { text = "mioresponse.status", terminal = "MIORESPONSE_STATUS", priority = 3 },
+  { text = "mioschedule.at", terminal = "MIOSCHEDULE_AT", priority = 3 },
+  { text = "mioschedule.cancel", terminal = "MIOSCHEDULE_CANCEL", priority = 3 },
+  { text = "mioschedule.every", terminal = "MIOSCHEDULE_EVERY", priority = 3 },
+  { text = "mioschedule.in", terminal = "MIOSCHEDULE_IN", priority = 3 },
+  { text = "miosecurity.report", terminal = "MIOSECURITY_REPORT", priority = 3 },
+  { text = "miosecurity.scan", terminal = "MIOSECURITY_SCAN", priority = 3 },
+  { text = "miostream.close", terminal = "MIOSTREAM_CLOSE", priority = 3 },
+  { text = "miostream.open", terminal = "MIOSTREAM_OPEN", priority = 3 },
+  { text = "miostream.send", terminal = "MIOSTREAM_SEND", priority = 3 },
+  { text = "miosys.java", terminal = "MIOSYS_JAVA", priority = 3 },
+  { text = "miosys.run", terminal = "MIOSYS_RUN", priority = 3 },
+  { text = "miotest.unit", terminal = "MIOTEST_UNIT", priority = 3 },
+  { text = "miotest.unit.ai", terminal = "MIOTEST_UNIT_AI", priority = 3 },
+  { text = "miotranslate.page", terminal = "MIOTRANSLATE_PAGE", priority = 3 },
+  { text = "miotranslate.text", terminal = "MIOTRANSLATE_TEXT", priority = 3 },
+  { text = "miovault.delete", terminal = "MIOVAULT_DELETE", priority = 3 },
+  { text = "miovault.get", terminal = "MIOVAULT_GET", priority = 3 },
+  { text = "miovault.set", terminal = "MIOVAULT_SET", priority = 3 },
+  { text = "modify.as", terminal = "MODIFY_AS", priority = 3 },
+  { text = "modify.in", terminal = "MODIFY_IN", priority = 3 },
+  { text = "multiply.by", terminal = "__ANON_15", priority = 0 },
+  { text = "nav.back", terminal = "NAV_BACK", priority = 3 },
+  { text = "nav.forward", terminal = "NAV_FORWARD", priority = 3 },
+  { text = "nav.root", terminal = "NAV_ROOT", priority = 3 },
+  { text = "no.match", terminal = "NO_MATCH", priority = 2 },
+  { text = "not.empty", terminal = "NOT_EMPTY", priority = 3 },
+  { text = "not.found", terminal = "NOT_FOUND", priority = 3 },
+  { text = "on.close", terminal = "ON_CLOSE", priority = 3 },
+  { text = "on.complete", terminal = "ON_COMPLETE", priority = 3 },
+  { text = "on.error", terminal = "ON_ERROR", priority = 3 },
+  { text = "on.exceeded", terminal = "__ANON_24", priority = 0 },
+  { text = "on.failure", terminal = "ON_FAILURE", priority = 3 },
+  { text = "on.idle", terminal = "ON_IDLE", priority = 3 },
+  { text = "on.open", terminal = "ON_OPEN", priority = 3 },
+  { text = "on.pause", terminal = "ON_PAUSE", priority = 3 },
+  { text = "on.success", terminal = "ON_SUCCESS", priority = 3 },
+  { text = "order.down", terminal = "ORDER_DOWN", priority = 3 },
+  { text = "order.up", terminal = "ORDER_UP", priority = 3 },
+  { text = "order.{{ direction }}", terminal = "__ANON_25", priority = 0 },
+  { text = "pad.left", terminal = "PAD_LEFT", priority = 3 },
+  { text = "pad.right", terminal = "PAD_RIGHT", priority = 3 },
+  { text = "random.color", terminal = "RANDOM_COLOR", priority = 3 },
+  { text = "random.hex", terminal = "RANDOM_HEX", priority = 3 },
+  { text = "random.number", terminal = "RANDOM_NUMBER", priority = 3 },
+  { text = "random.token", terminal = "RANDOM_TOKEN", priority = 3 },
+  { text = "random.uuid", terminal = "RANDOM_UUID", priority = 3 },
+  { text = "release.lock", terminal = "RELEASE_LOCK", priority = 3 },
+  { text = "release.now", terminal = "RELEASE_NOW", priority = 3 },
+  { text = "remove.all", terminal = "REMOVE_ALL", priority = 3 },
+  { text = "remove.html", terminal = "REMOVE_HTML", priority = 3 },
+  { text = "remove.special", terminal = "REMOVE_SPECIAL", priority = 3 },
+  { text = "remove.ws", terminal = "REMOVE_WS", priority = 3 },
+  { text = "rerun.after", terminal = "RERUN_AFTER", priority = 3 },
+  { text = "rerun.max", terminal = "RERUN_MAX", priority = 3 },
+  { text = "rerun.until", terminal = "RERUN_UNTIL", priority = 3 },
+  { text = "round.down", terminal = "ROUND_DOWN", priority = 3 },
+  { text = "round.to", terminal = "ROUND_TO", priority = 3 },
+  { text = "round.up", terminal = "ROUND_UP", priority = 3 },
+  { text = "sec.audit", terminal = "SEC_AUDIT", priority = 3 },
+  { text = "sec.classify", terminal = "SEC_CLASSIFY", priority = 3 },
+  { text = "sec.encrypt", terminal = "SEC_ENCRYPT", priority = 3 },
+  { text = "sec.headers", terminal = "SEC_HEADERS", priority = 3 },
+  { text = "sec.nohardcode", terminal = "SEC_NOHARDCODE", priority = 3 },
+  { text = "sec.validate", terminal = "SEC_VALIDATE", priority = 3 },
+  { text = "show.as", terminal = "SHOW_AS", priority = 3 },
+  { text = "show.to", terminal = "SHOW_TO", priority = 3 },
+  { text = "show.with", terminal = "SHOW_WITH", priority = 3 },
+  { text = "starts.with", terminal = "STARTS_WITH", priority = 3 },
+  { text = "strip.on.output", terminal = "__ANON_28", priority = 0 },
+  { text = "trim.back", terminal = "TRIM_BACK", priority = 3 },
+  { text = "trim.front", terminal = "TRIM_FRONT", priority = 3 },
+  { text = "truncate.to", terminal = "TRUNCATE_TO", priority = 3 },
+  { text = "unique.id", terminal = "UNIQUE_ID", priority = 3 },
+  { text = "while.active", terminal = "WHILE_ACTIVE", priority = 3 },
+  { text = "with.all", terminal = "WITH_ALL", priority = 3 },
+  { text = "with.required", terminal = "WITH_REQUIRED", priority = 3 },
+]
+
+# Keyword patterns that already refuse a following dot, e.g. apply(?![A-Za-z0-9_.]).
+# They cannot swallow a dotted run, so they need no bridgemap rule.
+refuses_dot = [
+  "APPLY", "AS", "FOR", "FORGET", "IN", "IS",
+  "MATCH", "MIOAUTH_WITH", "MIOFILE_DECL", "MIOIMAGE_DECL", "MIOLOG_DECL", "MIOMAIL_DECL",
+  "MIOSCHEDULE_KW", "MIOTEST", "MIOTEST_KW", "MODIFY", "NOT", "RANDOM_KW",
+  "RELEASE", "REMOVE", "RERUN", "SHOW", "STARTS", "TRIM_KW",
+  "UPDATE_DECREASE_UV", "UPDATE_INCREASE_UV", "WHILE", "WITH", "_APPLY", "_AS",
+  "_ENDS", "_FOR", "_IN", "_IS", "_KEEP", "_MIOPDF",
+  "_NO", "_NOT", "_ON", "_ORDER", "_STARTS", "_TRIM",
+  "_WITH",
+]
+
+# Regex terminals that CAN match a dot. Each one must be classified by hand above
+# (guard, prefix, watch, or not_a_word); check_dotted_rules.py fails if one is not.
+dot_capable_patterns = [
+  "AS_BOOLEAN", "AS_DECIMAL", "AS_STRING", "DB_REF", "DIMENSION", "DOTTED_CLOSER",
+  "ENV_REF", "FILENAME", "MAP_FMT_DOT", "MAP_IN_DOT", "MAP_STAGE_PATH", "MATCH_MOD",
+  "MIOAI_REF", "NO_SYMBOL", "NUMBER", "PARA_MARK", "PATH_LIT", "PERCENT_LIT",
+  "RANDOM_N", "REL_PATH", "RERUN_N", "RESULT_REF", "RETRIEVE_MOD", "SECRET_REF",
+  "SEC_DOTTED_ANY", "SH_REF", "STRING", "TYPE_NAME", "USERVAR_DOTTED", "__ANON_21",
+  "__ANON_32",
+]
+# END GENERATED
+
+# ---------------------------------------------------------------------------------------------
+# WORD-END RULE (keyword-prefix cousins). 206 plain-text keywords end in a letter but carry no
+# word-end guard, e.g. CHECK_COUNT = "check count". The dynamic lexer survives this because it
+# keeps every reading alive; a word-cutter would cut `check countryControl` as CHECK_COUNT + "ryControl".
+# Rule: a plain-text keyword that ends in a letter/digit is NOT a candidate when the next character
+# is also a letter/digit/underscore AND another reading matches at the same spot.
+# Found by: banking/api/payment-preflight.mho:129 `check countryControl`.
+# ---------------------------------------------------------------------------------------------
+[word_end]
+enabled = true
+exempt = []
+
+# ---------------------------------------------------------------------------------------------
+# FOLLOW RULE -- when readings of different lengths compete, a reading is dropped if no terminal
+# the grammar allows right after it can start at the next position. FOLLOW sets are computed
+# from the grammar itself (classic FIRST/FOLLOW), so they over-cover: the rule can never drop a
+# reading that could have parsed. Found on Dispatch (geocode.mho): `miohttp.get (env.URL & addr)`.
+# ENV_REF is a whole-word reading there, but concat_term does not allow ENV_REF, so `&` cannot
+# follow it; the only live reading is NAME "env" DOT NAME, which the transformer maps back to an
+# environment lookup (T1-ENV-SECRET-IN-EXPRESSION). Grammar fix to consider: add ENV_REF and
+# SECRET_REF to concat_term, the same kind of allowlist hole as unique.id.
+# ---------------------------------------------------------------------------------------------
+[follow]
+enabled = true
+
+[[case]]
+name = "env_ref_in_concat_follow"
+why = "ENV_REF cannot be followed by & (concat_term has no ENV_REF); the split reading must win."
+source = """
+listen for sh.Probe at /probe
+    hold u ("x" & encoded_address)
+    miohttp.get (env.ORS_GEOCODE_SEARCH_URL & encoded_address)
+    miohttp: done
+listen: done
+"""
+
+[[case]]
+name = "update_decrease_increase_6051"
+why = "6.0.5.1 adds `field.decrease` / `field.increase` inside update and save blocks; a longer word like `decreased_at` must stay a field."
+source = """
+listen for sh.Probe at /probe
+    update db.items
+        match id to "A1"
+        stock.decrease 1
+        sold.increase 1
+        decreased_at now()
+    update: done
+listen: done
+"""
+
+[[case]]
+name = "key_events_6052"
+why = "6.0.5.2 adds the key events `key.press` / `key.hold` / `key.release`, page-wide and `on #sel`; a longer word like `key_name` must stay a value, and `hold` / `release` stay the freeze words."
+source = """
+listen for key.press "escape"
+    hide #panel
+listen: done
+listen for key.hold "up" on #panel
+    key_name "ArrowUp"
+    put key_name into #out
+listen: done
+listen for key.release "enter" on "#form"
+    focus #out
+listen: done
+key_name "Esc"
+label ("key " & key_name)
+hold limit 5
+release limit
+"""
