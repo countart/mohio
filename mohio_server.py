@@ -1855,7 +1855,7 @@ def create_app(server: MohioServer, own_drain=True):
         # here because this is the one place they exist -- json.loads/parse_qs below turn them into a
         # dict, and a re-serialized dict would not match a provider's HMAC. Carried to the interpreter
         # OUT of the request payload (see the `raw_request` arg to dispatch, below), so Mohio code can
-        # never read them. Stays None for multipart and for any path that reads no body; a handler
+        # never read them. Stays None for any path that reads no body (multipart keeps its body); a handler
         # that declares `verify signature` and gets None fails closed rather than skipping the check.
         raw_bytes = None
         try:
@@ -1878,6 +1878,14 @@ def create_app(server: MohioServer, own_drain=True):
                 # a descriptor dict the interpreter validates and stores.
                 import os as _os
                 _check_content_length(request, _MAX_UPLOAD_BYTES, "Upload")
+                # THE SIGNED BYTES ARE KEPT FOR AN UPLOAD TOO (2026-12-08). Read whole first, within the same
+                # upload limit, so `verify signature` checks exactly what the sender signed; the form below
+                # parses from the body Starlette has kept. Left None, every signed upload refused with "no raw
+                # request body", valid signature or not.
+                raw_multipart = await request.body()
+                if len(raw_multipart) > _MAX_UPLOAD_BYTES:
+                    raise _TooLarge("Upload", _MAX_UPLOAD_BYTES)
+                raw_bytes = raw_multipart
                 form = await request.form()
                 payload = {}
                 _upload_total = 0
@@ -1904,13 +1912,26 @@ def create_app(server: MohioServer, own_drain=True):
                 if len(raw) > _MAX_BODY_BYTES:
                     raise _TooLarge("Request body", _MAX_BODY_BYTES)
                 raw_bytes = raw
-                payload = json.loads(raw, parse_float=_Decimal) if raw else {}   # exact numbers
+                from mohio_interpreter import strict_json_loads as _strict_json_loads
+                payload = _strict_json_loads(raw, parse_float=_Decimal) if raw else {}   # exact numbers
         except _TooLarge as _tl:
             return _oversize_response(_tl)
-        except Exception:
+        except Exception as _dup:  # SILENT-OK: every unreadable body is a loud 400, a repeated key a loud 422
+            if type(_dup).__name__ != "DuplicateJSONKey":
+                return JSONResponse(
+                    {"error": "Request body must be valid JSON or form data"},
+                    status_code=400,
+                    headers=CORS_HEADERS,
+                )
+            # A KEY NAMED TWICE IS REFUSED, NEVER RESOLVED (C03): one reader keeps the first value and
+            # another the last, so the same body says two different things. 422: the JSON is well formed,
+            # and what it says cannot be read one way.
             return JSONResponse(
-                {"error": "Request body must be valid JSON or form data"},
-                status_code=400,
+                {"error": "duplicate_json_key", "key": _dup.key,
+                 "message": (f"The request body names the key \"{_dup.key}\" twice in one JSON object. "
+                             f"A repeated key is ambiguous: one reader keeps the first value and another the "
+                             f"last, so it is refused rather than guessed. Send \"{_dup.key}\" once.")},
+                status_code=422,
                 headers=CORS_HEADERS,
             )
 

@@ -1997,7 +1997,7 @@ def scan_not_built_services(program):
         if kind == 'NotBuiltService':
             svc = getattr(node, 'service', '')
             mth = getattr(node, 'method', '')
-            call = svc + (f".{mth}" if mth else "")
+            call = getattr(node, 'label', '') or (svc + (f".{mth}" if mth else ""))
             line = getattr(node, 'line', 0) or 0
             if getattr(node, 'tier', 'plain') == 'commercial':
                 errors.append(CompileError(
@@ -2005,10 +2005,12 @@ def scan_not_built_services(program):
                     f"open compiler. To proceed: remove {call}, or run it under a Mohio "
                     f"commercial license.", line=line))
             else:
+                from mohio_ast import NOT_BUILT_ALTERNATIVE
+                _alt = NOT_BUILT_ALTERNATIVE.get(svc, "")
                 errors.append(CompileError(
                     f"{call} is declared in the grammar but not built in this release. Left "
                     f"silent it would no-op and hide the gap. To proceed: remove {call} for "
-                    f"now, or use a built alternative.", line=line))
+                    f"now, or use a built alternative." + (f" {_alt}" if _alt else ""), line=line))
 
         elif kind == 'ServiceCallStmt':
             svc = str(getattr(node, 'service', '') or '')
@@ -8455,6 +8457,124 @@ def scan_success_on_possibly_empty_lookup(program):
     return warnings
 
 
+# WHAT EACH ai.create KIND APPLIES (Ron, 2026-12-06). Every clause a program writes on ai.create is
+# either applied on the provider the call goes to or refused, loud, saying why. Before this, an image
+# block took `seed 42`, `strength 0.6`, `quality "high"`, a source image, `persona`, `voice`, `limits`
+# and more, checked clean, and sent the provider none of them. Advanced image generation is not built
+# onto the ai. base: it belongs to the mioai image service (the 2026-09-27 bookmark stands, see
+# `T1-MIOAI-STORY-KIND-NOT-BUILT`). Text keeps its name-value hints for that design session, so only
+# its clearly unapplied clauses refuse here. `using`, `ai.audit`, `on.failure` and `not confident`
+# apply on every kind and are not in the table.
+_AI_CREATE_APPLIES = {
+    'image': {'goal', 'style', 'negative', 'size', 'model'},
+    'video': {'goal', 'style', 'duration', 'size', 'model'},
+    'audio': {'goal', 'voice', 'pace', 'model'},
+    'text':  {'goal', 'persona', 'context', 'style', 'temperature', 'model', 'source', 'realistic',
+              'limits', 'hints'},
+}
+_AI_CREATE_TAKES_TEXT = {
+    'image': ("prompt, style, negative (added to the prompt as text: no image provider Mohio calls has "
+              "a separate negative-prompt field, so a model may still draw it), size, model and using"),
+    'video': "prompt, style, duration, size, model and using",
+    'audio': "prompt, voice, pace, model and using",
+    'text':  "prompt, persona, context, style, temperature, model, from, realistic, limits and using",
+}
+# Image words that belong to the mioai image service, not the ai. base (Ron, 2026-12-06).
+_AI_IMAGE_SERVICE_WORDS = ('strength', 'denoise', 'quality', 'steps', 'guidance', 'mask',
+                           'background', 'aspect', 'format')
+_AI_CREATE_OWNER = {'persona': 'text', 'context': 'text', 'temperature': 'text', 'realistic': 'text',
+                    'voice': 'audio', 'pace': 'audio', 'duration': 'video', 'negative': 'image',
+                    'size': 'image and video', 'style': 'text, image and video'}
+
+
+def ai_create_unapplied(node):
+    """(line, message) for every clause on this ai.create that its kind does not apply. One wording
+    for `mio check` (scan_ai_create_unbuilt_clauses) and the run (_exec_AiCreateStmt)."""
+    kind = str(getattr(node, 'create_type', '')).lower()
+    if not kind:
+        kind = 'text'       # a block with no kind generates text in _exec_AiCreateStmt, so it is text
+    applies = _AI_CREATE_APPLIES.get(kind)
+    if applies is None:
+        return []
+    line = getattr(node, 'line', 0) or 0
+    who = f"Line {line}: ai.create {kind} {getattr(node, 'name', '') or getattr(node, 'alias', '')}".rstrip()
+    takes = f"ai.create {kind} takes {_AI_CREATE_TAKES_TEXT[kind]}."
+    out = []
+
+    def refuse(msg, fix="remove the line"):
+        out.append((line, f"{who}: {msg}\n    {takes}\n    To fix it, {fix}."))
+
+    def clause(word, written):
+        if not written or word in applies:
+            return
+        owner = _AI_CREATE_OWNER.get(word)
+        refuse(f"`{word}` is not applied on ai.create {kind}, so writing it changes nothing"
+               + (f"; it is read by ai.create {owner}" if owner else "") + ".")
+
+    for word in ('persona', 'context', 'style', 'negative', 'size', 'voice'):
+        clause(word, bool(getattr(node, word, '')))
+    for word in ('temperature', 'pace', 'duration', 'realistic'):
+        clause(word, getattr(node, word, None) is not None)
+    if getattr(node, 'max_tokens', 0):
+        refuse(f"`max tokens {node.max_tokens}` on its own line is not read by ai.create, so it caps "
+               f"nothing. A token ceiling goes in a `limits` block, which ai.create text enforces.",
+               fix=("write it as `limits` / `max tokens %d` / `limits: done`" % node.max_tokens
+                    if kind == 'text' else "remove the line"))
+    src = getattr(node, 'source', '') or ''
+    if src and 'source' not in applies:
+        if kind == 'image':
+            refuse(f"generating from a source image (`{src}`) is image-to-image, which belongs to the "
+                   f"mioai image service. That service is planned and not built yet "
+                   f"(T1-MIOAI-IMAGE-SERVICE), and ai.create image makes an image from a prompt only.")
+        else:
+            refuse(f"`{src}` as a source is not applied on ai.create {kind}; it makes {kind} from a "
+                   f"prompt only.")
+    attrs = dict(getattr(node, 'attrs', None) or {})
+    if 'source' in attrs:
+        _sv = attrs.pop('source')
+        if kind == 'image':
+            refuse(f"`source {_sv}` asks for image-to-image, which belongs to the mioai image service. "
+                   f"That service is planned and not built yet (T1-MIOAI-IMAGE-SERVICE), and "
+                   f"ai.create image makes an image from a prompt only.")
+        elif kind == 'text':
+            refuse(f"`source {_sv}` is not read by ai.create, so the text would not be built from it.",
+                   fix=f"name the value to build from on the first line: `ai.create text as "
+                       f"{getattr(node, 'alias', '') or getattr(node, 'name', '')} from {_sv}`")
+        else:
+            refuse(f"`source {_sv}` is not applied on ai.create {kind}; it makes {kind} from a "
+                   f"prompt only.")
+    if 'template' in attrs:
+        refuse(f"`using template {attrs.pop('template')}` is read by nothing on ai.create, so no "
+               f"template would shape the result.")
+    if 'hints' not in applies:
+        for word, value in attrs.items():
+            w = str(word).lower()
+            shown = f"`{word} {value}`" if value not in (None, '') else f"`{word}`"
+            if w == 'seed':
+                refuse(f"{shown} is recognized, and no {kind} provider Mohio calls takes a seed yet: "
+                       f"OpenAI image models have none, and Imagen takes one only on Vertex AI. The "
+                       f"same seed could not give the same {kind}, so it is refused rather than "
+                       f"dropped. It will apply once a seed-capable provider is wired "
+                       f"(T1-AI-IMAGE-SEED-PROVIDER).")
+            elif kind == 'image' and w in _AI_IMAGE_SERVICE_WORDS:
+                refuse(f"{shown} is advanced image generation, which belongs to the mioai image "
+                       f"service. That service is planned and not built yet (T1-MIOAI-IMAGE-SERVICE).")
+            else:
+                refuse(f"ai.create {kind} does not take {shown}, so it would reach no provider.")
+    for b in (getattr(node, 'body', None) or []):
+        bk = type(b).__name__
+        if bk == 'LimitsBlock' and 'limits' not in applies:
+            refuse(f"a `limits` block is not enforced on ai.create {kind} yet: generated {kind} is "
+                   f"not counted against a token, call or cost ceiling (T1-AI-CREATE-MEDIA-CEILINGS). "
+                   f"A ceiling that would not hold is refused rather than shown as if it did.")
+        elif bk == 'OnSuccess':
+            out.append((line, f"{who}: ai.create does not run `on.success`. The line after "
+                              f"`ai.create: done` runs only when the generation succeeded, so the "
+                              f"work belongs there.\n    To fix it, move the `on.success` lines to "
+                              f"after the block."))
+    return out
+
+
 def scan_ai_create_unbuilt_clauses(program):
     """ai.create clauses the grammar accepts and nothing executes (T1-AI-CREATE-BODY-CLAUSES):
     `count`, `from db.X`, `to db.X`, `to <path>`, `as sh.X`, `weigh`, and any `realistic` but 0.0.
@@ -8475,9 +8595,21 @@ def scan_ai_create_unbuilt_clauses(program):
             words = [_AI_CREATE_UNBUILT[str(getattr(b, 'data', ''))] for b in (node.body or [])
                      if str(getattr(b, 'data', '')) in _AI_CREATE_UNBUILT]
             words += ['weigh' for b in (node.body or []) if type(b).__name__ == 'WeighClause']
-            # `using NAME` here was read as a free-form hint and folded into the prompt, so the
-            # request went to the default provider while the block named another (2026-10-09).
-            words += ['using' for k in (getattr(node, 'attrs', None) or {}) if str(k) == 'using']
+            # `using NAME` is BUILT for ai.create (2026-12-05): it routes the generation to the chain,
+            # with that provider's key. Named beside `model`, nothing can tell which one decides where
+            # the request goes (the 2026-10-09 ruling), so the pair refuses here as it does at run.
+            _using = next((str(getattr(b, 'chain_name', '')) for b in (node.body or [])
+                           if type(b).__name__ == 'UsingChain'), None)
+            if _using and getattr(node, 'model', None):
+                errors.append(CompileError(
+                    f"Line {line}: ai.create {node.name} names both `using {_using}` and `model "
+                    f"\"{node.model}\"`, so it cannot tell which one decides where the request goes.\n"
+                    f"    To fix it, name the model inside the chain, `{_using} model \"{node.model}\"` "
+                    f"under its `order`, and keep `using {_using}` on the block.", line=line,
+                    code="ai_create_using_and_model"))
+            # A clause its kind never applies (2026-12-06): refused here and, in the same words, at run.
+            for _ln, _msg in ai_create_unapplied(node):
+                errors.append(CompileError(_msg, line=_ln, code="ai_create_not_applied"))
             if words:
                 errors.append(CompileError(
                     f"ai.create {node.name}: {', '.join('`' + w + '`' for w in words)} is "

@@ -43,6 +43,24 @@ from mohio_interpreter import AiDecision, MohioValue
 def _envval(name, default=""):
     return (os.environ.get(name, "") or "").strip().strip('"').strip("'") or default
 
+
+# THE VENDOR'S OWN KEY NAMES AND ADDRESS, for the providers whose wires are built in. A built-in row
+# in providers.json names its own env_key; these add Gemini's second name and ElevenLabs, an audio
+# vendor with no chat row. Read ONLY by AnthropicAiRuntime._provider_key / _provider_base, the one
+# place a credential is chosen (BYOK, 2026-12-05).
+_VENDOR_ENV_KEYS = {"openai": ("OPENAI_API_KEY",), "anthropic": ("ANTHROPIC_API_KEY",),
+                    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+                    "elevenlabs": ("ELEVENLABS_API_KEY",)}
+_VENDOR_BASE = {"openai": "https://api.openai.com/v1",
+                "gemini": "https://generativelanguage.googleapis.com/v1beta",
+                "elevenlabs": "https://api.elevenlabs.io/v1"}
+
+
+def _auth_header(key):
+    """The bearer header for a key, or none: a provider the program declared at its own address with
+    no key of its own is sent no credential at all, never the platform's."""
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
 # Per-provider default text/decision model. Used when no model is named on the block, and to pick a
 # startup default from whichever provider key is present.
 DEFAULT_ANTHROPIC_MODEL = _envval("MOHIO_AI_MODEL") or _envval("MOHIO_AI_ANTHROPIC_MODEL") or "claude-sonnet-5"
@@ -683,21 +701,87 @@ class AnthropicAiRuntime:
         `rows` is {name: {api_format, base_url, env_key?, api_key?}}. Called by the interpreter when an
         ai.connect block declares a provider with its own address+key."""
         for name, row in (rows or {}).items():
-            self._provider_table[str(name)] = dict(row)
+            # `declared` marks a row the PROGRAM wrote, so the credential resolver can tell the
+            # program's own provider from a shipped one (BYOK, 2026-12-05).
+            self._provider_table[str(name)] = dict(row, declared=True)
+
+    def _provider_row(self, provider):
+        return dict((getattr(self, '_provider_table', None) or {}).get(str(provider)) or {})
+
+    def _provider_base(self, provider):
+        """The address a provider's calls go to: the row's own base_url (a program's declared address
+        wins, as the provider table says), else the vendor's shipped one."""
+        row = self._provider_row(provider)
+        return (row.get('base_url') or _VENDOR_BASE.get(str(provider)) or "").rstrip("/") or None
+
+    def _provider_key(self, provider):
+        """THE ONE PLACE A PROVIDER CREDENTIAL IS CHOSEN (BYOK, 2026-12-05). Every wire in this file
+        asks here, by provider name; none reads a vendor key from the environment itself.
+
+        Found by an app lane, reproduced through `mio run`: a program that declared its own key
+        (`ai.connect openai / key env.CREATOR_KEY`) had every `ai.create image` sent with the
+        platform's OPENAI_API_KEY, because each wire read the environment directly and never looked
+        at the row the program declared. The same held for text, video, audio and ai.decide on
+        openai, anthropic and gemini, and for an `anthropic` or `gemini` chain named with `using`.
+        A creator's key that is declared and then ignored bills the platform for the creator's use.
+
+        Order: the key the program declared for this provider; then, for a provider the program did
+        not give a key, the platform's own (the --api-key this run started with for anthropic, then
+        the env var the row names, then the vendor's standard names). One exception, so a platform
+        key never leaves for an address the program chose: a provider the program declared at an
+        address other than the vendor's own, with no key of its own, is sent NO credential.
+
+        Returns the key, or "" for that no-credential case. Raises, naming what to set, when a key
+        is needed and none exists."""
+        p = str(provider)
+        row = self._provider_row(p)
+        if row.get('api_key'):
+            return str(row['api_key']).strip()
+        if row.get('declared') and row.get('base_url'):
+            _shipped = (load_builtin_providers().get(p) or {}).get('base_url') or _VENDOR_BASE.get(p)
+            if not _shipped or str(row['base_url']).rstrip('/') != str(_shipped).rstrip('/'):
+                return ""
+        if p == 'anthropic' and getattr(self, '_anthropic_key', ''):
+            return self._anthropic_key
+        names = [row['env_key']] if row.get('env_key') else []
+        names += [n for n in _VENDOR_ENV_KEYS.get(p, ()) if n not in names]
+        for n in names:
+            v = _envval(n)
+            if v:
+                return v
+        _own = f"give the program its own with `ai.connect {p}` / `key env.YOUR_KEY` / `ai.connect: done`"
+        if names:
+            raise RuntimeError(f"no API key for AI provider `{p}`: set {' or '.join(names)}, or {_own}.")
+        raise RuntimeError(f"no API key for AI provider `{p}`: {_own}.")
 
     def _anthropic_client(self):
-        """Build the Anthropic client on first claude use. A gpt/gemini-only deployment never
-        reaches this, so it needs neither the key nor the `anthropic` package."""
-        if self._client is None:
-            if not self._anthropic_key:
-                raise RuntimeError(
-                    "This request needs a Claude model but ANTHROPIC_API_KEY is not set. Set it, or "
-                    "name a gpt*/gemini* model, or set MOHIO_AI_MODEL to a model your key supports.")
-            import anthropic as _anthropic
-            try:
-                self._client = _anthropic.Anthropic(api_key=self._anthropic_key)
-            except Exception as e:
-                raise RuntimeError(f"Failed to initialize Anthropic client: {e}")
+        """The Anthropic client for the key `_provider_key('anthropic')` chooses, built on first
+        claude use. A gpt/gemini-only deployment never reaches this, so it needs neither the key nor
+        the `anthropic` package. Rebuilt when the chosen key or address changes, so a key the
+        program declares after a first call is the one its later calls carry."""
+        if getattr(self, '_client', None) is not None and not hasattr(self, '_client_for'):
+            return self._client                     # placed directly (a test), never built from a key
+        try:
+            key = self._provider_key('anthropic')
+        except RuntimeError:
+            raise RuntimeError(
+                "This request needs a Claude model but ANTHROPIC_API_KEY is not set. Set it, or "
+                "declare the program's own with `ai.connect anthropic` / `key env.YOUR_KEY`, or "
+                "name a gpt*/gemini* model, or set MOHIO_AI_MODEL to a model your key supports.")
+        base = self._provider_row('anthropic').get('base_url') or None
+        want = (key, base)
+        if getattr(self, '_client', None) is not None and self._client_for == want:
+            return self._client
+        import anthropic as _anthropic
+        try:
+            self._client = _anthropic.Anthropic(api_key=key, **({'base_url': base} if base else {}))
+        except Exception as e:
+            raise RuntimeError(
+                f"This request needs a Claude model, and the Anthropic client could not start: {e}. "
+                f"Check that ANTHROPIC_API_KEY, or the key the program declares with `ai.connect anthropic`, "
+                f"is a valid key, or name a gpt*/gemini* model, or set MOHIO_AI_MODEL to a model your key "
+                f"supports.")
+        self._client_for = want
         return self._client
 
     def _tick(self):
@@ -752,11 +836,16 @@ class AnthropicAiRuntime:
         row = (getattr(self, '_provider_table', None) or {}).get(str(provider))
         return (row or {}).get('base_url') if row else None
 
-    def resolve_chain(self, chain_name: str) -> Optional[str]:
+    def resolve_chain(self, chain_name: str, ping: bool = True) -> Optional[str]:
         """
         Resolve which provider in the chain is currently available.
         Tests each provider with a minimal ping. Caches the result.
         This is the on.resolve step — pay this cost once, before any loops.
+
+        `ping=False` (ai.create image / video / audio) takes the first entry without a test call:
+        the ping is a chat completion, which an image, video or speech model cannot answer, so it
+        would mark every media provider unreachable and bill a call for the privilege. A media
+        entry that fails is advanced past at the call instead, as a mid-loop fallback is.
         """
         if chain_name not in self._chains:
             return None
@@ -764,6 +853,9 @@ class AnthropicAiRuntime:
         chain = self._chains[chain_name]
         if chain.resolved:
             return chain.active_provider  # Already resolved — free
+        if not ping:
+            chain.resolve(lambda _entry: True)
+            return chain.active_provider
 
         def test_provider(entry) -> bool:
             """Ping a provider with a minimal request to check availability, routed by the provider's
@@ -837,7 +929,10 @@ class AnthropicAiRuntime:
                 truncated=(getattr(msg, 'stop_reason', None) == 'max_tokens'),
             )
         if m.startswith("gpt") or m.startswith("o1") or m.startswith("o3") or m.startswith("openai"):
-            return self._complete_openai(model, system, user, temperature, mt)
+            # the `openai` row's address; with no api_key passed, the wire asks `_provider_key("openai")`
+            # for the key, the program's own when it declared one (BYOK)
+            return self._complete_openai(model, system, user, temperature, mt,
+                                         base_url=self._provider_base("openai"))
         if m.startswith("gemini") or m.startswith("google"):
             return self._complete_gemini(model, system, user, temperature, mt)
         raise RuntimeError(
@@ -867,20 +962,22 @@ class AnthropicAiRuntime:
         _af = row.get("api_format")
         fmt = str(_af) if _af else "openai"   # a row always carries api_format; openai is the wire default
         if fmt == "openai":
+            # Counted against MOHIO_AI_CALL_CAP like every other call. This branch never reached
+            # `_complete`, so a chain on an openai-format provider was never counted (found beside the
+            # BYOK fix, 2026-12-05): the cap a program set did not cap it.
+            self._tick()
             return self._complete_openai(model, system, user, temperature,
                                          max_tokens or MAX_TOKENS,
-                                         base_url=row.get("base_url"),
+                                         base_url=self._provider_base(provider),
                                          env_key=row.get("env_key"),
-                                         api_key=row.get("api_key"))
+                                         api_key=self._provider_key(provider))
         if fmt == "anthropic_sdk" and row.get("base_url"):
             # Honor a coder-declared endpoint for anthropic-wire: the installed SDK accepts base_url
             # (established 2026-09-30), so route through a client built at that address.
-            import os as _os
+            self._tick()
             return self._complete_anthropic_at(
                 model, system, user, temperature, max_tokens or MAX_TOKENS,
-                base_url=row["base_url"],
-                api_key=(row.get("api_key") or _os.environ.get(
-                    row.get("env_key") if row.get("env_key") else "ANTHROPIC_API_KEY", "")))
+                base_url=row["base_url"], api_key=self._provider_key(provider))
         # anthropic_sdk (no custom endpoint) / gemini_native keep their dedicated clients; `_complete`
         # routes them by the model prefix (claude* -> SDK, gemini* -> native).
         return self._complete(model, system, user, temperature, max_tokens)
@@ -935,12 +1032,18 @@ class AnthropicAiRuntime:
         provider ROW supplies its own `base_url` and `env_key` (or a resolved `api_key`) so every
         openai-format provider -- groq, kimi, qwen, a local llama on localhost -- reaches the same
         code at a different address. `{base_url}/chat/completions` is the request URL."""
-        import os, json as _json, urllib.request
-        _ek = env_key if env_key else "OPENAI_API_KEY"          # the openai default when no row env_key
-        key = (api_key or os.environ.get(_ek, "") or "").strip().strip('"').strip("'")
-        if not key:
-            _where = ("`%s`" % env_key) if env_key else "OPENAI_API_KEY"
-            raise RuntimeError("%s not set" % _where)
+        import json as _json, urllib.request
+        # The key comes from `_provider_key` (the one place a credential is chosen): every caller in
+        # this file passes it. `api_key=None` is only a direct caller that resolved nothing, which
+        # gets the env var it named or the `openai` row; "" is a declared keyless address (no header).
+        if api_key is None:
+            if env_key:
+                api_key = _envval(env_key)
+                if not api_key:
+                    raise RuntimeError("`%s` not set" % env_key)
+            else:
+                api_key = self._provider_key("openai")
+        key = str(api_key).strip().strip('"').strip("'")
         _base = (base_url if base_url else "https://api.openai.com/v1").rstrip("/")
         body = _json.dumps({
             "model": model,
@@ -953,8 +1056,7 @@ class AnthropicAiRuntime:
         }).encode()
         req = urllib.request.Request(
             _base + "/chat/completions", data=body,
-            headers={"Authorization": f"Bearer {key}",
-                     "Content-Type": "application/json"}, method="POST")
+            headers=dict(_auth_header(key), **{"Content-Type": "application/json"}), method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
         with urllib.request.urlopen(req, timeout=60) as r:
             data = _json.loads(r.read().decode())
@@ -974,14 +1076,15 @@ class AnthropicAiRuntime:
                 temperature if temperature is not None else 1.0),
         )
 
+    def _gemini_url(self, provider, model, method):
+        """A Gemini REST address on the provider's row, carrying the key `_provider_key` chose."""
+        key = self._provider_key(provider)
+        return (f"{self._provider_base(provider)}/models/{model}:{method}"
+                + (f"?key={key}" if key else ""))
+
     def _complete_gemini(self, model, system, user, temperature, max_tokens):
-        import os, json as _json, urllib.request
-        key = ((os.environ.get("GEMINI_API_KEY", "") or
-                os.environ.get("GOOGLE_API_KEY", "")) or "").strip().strip('"').strip("'")
-        if not key:
-            raise RuntimeError("GEMINI_API_KEY (or GOOGLE_API_KEY) not set")
-        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-               f"{model}:generateContent?key={key}")
+        import json as _json, urllib.request
+        url = self._gemini_url("gemini", model, "generateContent")
         body = _json.dumps({
             "system_instruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": [{"text": user}]}],
@@ -1073,13 +1176,8 @@ class AnthropicAiRuntime:
         shape). NOT live-verified against a real Gemini response in this build (no key
         available) -- flagging rather than overclaiming, same as _complete_gemini's own
         usage-field note."""
-        import os, json as _json, urllib.request
-        key = ((os.environ.get("GEMINI_API_KEY", "") or
-                os.environ.get("GOOGLE_API_KEY", "")) or "").strip().strip('"').strip("'")
-        if not key:
-            raise RuntimeError("GEMINI_API_KEY (or GOOGLE_API_KEY) not set")
-        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-               f"{model}:countTokens?key={key}")
+        import json as _json, urllib.request
+        url = self._gemini_url("gemini", model, "countTokens")
         contents = [{"role": "user", "parts": [{"text": str(
             msg.get("content", "") if isinstance(msg, dict) else msg)}]}
             for msg in (messages or [])]
@@ -1096,13 +1194,82 @@ class AnthropicAiRuntime:
             data = _json.loads(r.read().decode())
         return data.get("totalTokens", 0) or 0
 
-    # ── ai.create generators: text / image / video (multi-provider) ──────────
+    # ── ai.create generators: text / image / video / audio (multi-provider) ───
+    # WHERE A GENERATION GOES. With `using NAME` the chain the program declared is the ONLY place it
+    # may go (RULED by Ron 2026-10-09 for the ai.* blocks, built for ai.create 2026-12-05): its active
+    # entry's provider and model, never a model named beside it. Without `using`, the model name picks
+    # the vendor. Either way the call carries the key `_provider_key` chooses for that provider, so a
+    # key the program declared is the one that pays.
+    def _names_both(self, who, chain_name, model):
+        return AiProviderError(
+            f"{who} names both `using {chain_name}` and `model \"{model}\"`, so it "
+            f"cannot tell which one decides where the request goes. Name the model inside the "
+            f"chain instead, for example `{chain_name} model \"{model}\"` under its "
+            f"`order`, and keep `using {chain_name}` on the block.",
+            stage="call", provider=f"ai.connect chain {chain_name}")
+
+    def _chain_unusable(self, chain_name, who):
+        """Why a chain a block named with `using` cannot take the call. One wording for ai.decide and
+        ai.create, so on.failure sees the same failure from either."""
+        chain = (getattr(self, '_chains', None) or {}).get(chain_name)
+        if chain is None and chain_name in (getattr(self, '_provider_table', None) or {}):
+            # A standalone `ai.connect NAME / address / key` defines a PROVIDER, with no
+            # model and no order, so there is no chain to send this call to.
+            reason = (f"`{chain_name}` is a provider, not a chain: its `ai.connect` gives an "
+                      f"address and a key but no `order`, so there is no model to call. Give "
+                      f"it one, for example `order` / `{chain_name} model \"<model>\"` / "
+                      f"`order: done` inside the same `ai.connect`.")
+        elif chain is None:
+            reason = (f"ai.connect chain '{chain_name}' is not registered "
+                      f"(no ai.connect block declared it) -- {who} "
+                      f"named it with 'using {chain_name}' but there is "
+                      f"nothing to resolve.")
+        elif not chain.resolved:
+            reason = (f"ai.connect chain '{chain_name}' failed to resolve -- "
+                      f"every declared provider was unreachable.")
+        else:
+            reason = (f"ai.connect chain '{chain_name}' is exhausted -- "
+                      f"every provider in it has failed.")
+        return AiProviderError(reason, stage="call", provider=f"ai.connect chain {chain_name}")
+
+    def chain_model(self, chain_name):
+        """The model a resolved chain's active entry names, for pricing a call before it is made."""
+        chain = (getattr(self, '_chains', None) or {}).get(chain_name)
+        if chain is None or not chain.resolved or not chain.active_provider:
+            return None
+        return _entry_model(chain.active_provider) or _entry_provider(chain.active_provider)
+
+    def last_route(self):
+        """(provider, model) of the generation that last ANSWERED, for the record a governed step
+        writes: what made the content, never what was asked for or the text default."""
+        return getattr(self, '_last_route', None)
+
+    def _through_chain(self, chain_name, who, call):
+        """Run `call(provider, model)` on the chain's active entry; on a provider failure advance the
+        chain once and retry, exactly as ai.decide does. Exhaustion refuses, naming the chain."""
+        chain = (getattr(self, '_chains', None) or {}).get(chain_name)
+        if chain is None or not chain.resolved or not chain.active_provider:
+            raise self._chain_unusable(chain_name, who)
+        entry = chain.active_provider
+        try:
+            return call(_entry_provider(entry), _entry_model(entry) or _entry_provider(entry))
+        except AiProviderError:
+            raise                                   # a refusal about the route, not an outage
+        except Exception as e:
+            nxt = chain.fallback(reason=f"{type(e).__name__}: {e}")
+            if not nxt:
+                raise AiProviderError(
+                    f"{who}: every provider in `using {chain_name}` failed; the last: "
+                    f"{type(e).__name__}: {e}", stage="call",
+                    provider=f"ai.connect chain {chain_name}", status=_http_status(e)) from e
+            print(f"  [ai.connect] Retrying with {_entry_label(nxt)}...")
+            return call(_entry_provider(nxt), _entry_model(nxt) or _entry_provider(nxt))
+
     def generate_text_result(self, *, goal, persona="", context="", style="",
-                             model=None, temperature=None, max_tokens=None):
+                             model=None, temperature=None, max_tokens=None, chain_name=None):
         """Text generation returning the FULL CompletionResult (text + tokens + `truncated`), so a
         caller enforcing a token ceiling can tell a completed answer from one cut off at the cap
         (Batch 31). `generate_text` keeps returning bare text for every existing caller."""
-        model = model or self._model
         system = ("You are a generation assistant. Produce only the requested "
                   "content, with no preamble or commentary.")
         if persona:
@@ -1112,47 +1279,122 @@ class AnthropicAiRuntime:
         user = goal or ""
         if context:
             user = f"{user}\n\nContext: {context}"
-        return self._complete(model, system, user, temperature, max_tokens)
+        if chain_name:
+            if model:
+                raise self._names_both("ai.create text", chain_name, model)
+            if not getattr(self._chains.get(chain_name), 'resolved', False):
+                self.resolve_chain(chain_name)
+
+            def _call(provider, mdl):
+                res = self._complete_provider(provider, mdl, system, user, temperature, max_tokens)
+                self._last_route = (provider, mdl)
+                return res
+            return self._through_chain(chain_name, "ai.create text", _call)
+        model = model or self._model
+        res = self._complete(model, system, user, temperature, max_tokens)
+        self._last_route = (_provider_label(model), model)
+        return res
 
     def generate_text(self, *, goal, persona="", context="", style="",
-                      model=None, temperature=None, max_tokens=None):
+                      model=None, temperature=None, max_tokens=None, chain_name=None):
         """Text generation — reuses the multi-provider _complete dispatch
         (Claude / GPT / Gemini, routed by model name)."""
         return self.generate_text_result(goal=goal, persona=persona, context=context, style=style,
                                          model=model, temperature=temperature,
-                                         max_tokens=max_tokens).text
+                                         max_tokens=max_tokens, chain_name=chain_name).text
 
-    def generate_image(self, *, goal, style="", negative="", size="1024x1024",
-                       model=None, n=1):
-        """Image generation. Routes by model:
-        dall-e-* / gpt-image-* -> OpenAI ; imagen-* -> Google."""
-        self._tick()
-        model = model or DEFAULT_IMAGE_MODEL
-        m = model.lower()
+    # The vendor a model name picks for a media kind when no chain is named, and the media each wire
+    # can make. A chain entry names its provider outright, so it skips the first table.
+    _MEDIA_BY_MODEL = {
+        "image": ((("dall-e", "gpt-image", "openai"), "openai"), (("imagen", "gemini", "google"), "gemini")),
+        "video": ((("sora", "openai"), "openai"), (("veo", "gemini", "google"), "gemini")),
+        "audio": ((("eleven",), "elevenlabs"), (("",), "openai")),
+    }
+    _MEDIA_UNKNOWN = {"image": "dall-e-3, gpt-image-1, imagen-3.0-*",
+                      "video": "sora-2, veo-3.0-*", "audio": "tts-1, gpt-4o-mini-tts, eleven_*"}
+
+    def _media_wire(self, kind, provider, model):
+        """Which built wire makes this kind on this provider: `openai`, `gemini` or `elevenlabs`.
+        Asks the provider's row (its api_format), so a program's own openai-format provider makes
+        images at its own address. A provider that cannot make the kind refuses, naming it."""
+        row = self._provider_row(provider)
+        if not row and provider not in _VENDOR_BASE:
+            raise AiProviderError(
+                f"ai.create {kind}: `{provider}` is not a provider this program or Mohio knows.",
+                stage="call", provider=str(provider))
+        if kind == "audio" and str(model or "").lower().startswith("eleven"):
+            return "elevenlabs"
+        fmt = row.get("api_format") or ("gemini_native" if provider == "gemini" else "openai")
+        if fmt == "openai":
+            return "openai"
+        if fmt == "gemini_native" and kind in ("image", "video"):
+            return "gemini"
+        raise AiProviderError(
+            f"ai.create {kind}: provider `{provider}` cannot make {kind} in this release. "
+            f"{kind.capitalize()} runs on an openai-format provider"
+            + (" or gemini." if kind in ("image", "video") else ", or ElevenLabs with an eleven_* model."),
+            stage="call", provider=str(provider))
+
+    @staticmethod
+    def _not_on_provider(kind, written, provider):
+        """A clause the program wrote that the provider this call goes to cannot honour. Refused,
+        naming the provider, instead of sent nowhere (2026-12-06): the Gemini image and video wires
+        take no size, and ElevenLabs speech takes no pace."""
+        return AiProviderError(
+            f"ai.create {kind}: `{written}` cannot be applied on `{provider}`, which takes no "
+            f"{written.split()[0]} for {kind}, so writing it would change nothing. Remove the line, "
+            f"or route this {kind} to a provider that takes it.",
+            stage="call", provider=str(provider))
+
+    def _generate_media(self, kind, model, chain_name, run):
+        """Route one media generation and record what answered. `run(wire, provider, model)` makes
+        the call. Each attempt counts against MOHIO_AI_CALL_CAP."""
+        def _call(provider, mdl):
+            wire = self._media_wire(kind, provider, mdl)
+            self._tick()
+            out = run(wire, provider, mdl)
+            self._last_route = (provider, mdl)
+            return out
+        if chain_name:
+            if model:
+                raise self._names_both(f"ai.create {kind}", chain_name, model)
+            self.resolve_chain(chain_name, ping=False)
+            return self._through_chain(chain_name, f"ai.create {kind}", _call)
+        model = model or {"image": DEFAULT_IMAGE_MODEL, "video": DEFAULT_VIDEO_MODEL,
+                          "audio": DEFAULT_AUDIO_MODEL}[kind]
+        m = str(model).lower()
+        provider = next((p for prefixes, p in self._MEDIA_BY_MODEL[kind] if m.startswith(prefixes)), None)
+        if provider is None:
+            raise RuntimeError(
+                f"ai.create {kind}: unknown model '{model}'. Supported: {self._MEDIA_UNKNOWN[kind]}.")
+        return _call(provider, model)
+
+    def generate_image(self, *, goal, style="", negative="", size=None,
+                       model=None, n=1, chain_name=None):
+        """Image generation. dall-e-* / gpt-image-* -> OpenAI ; imagen-* -> Google; or the chain
+        `using` names."""
         prompt = goal or ""
         if style:
             prompt += f". Style: {style}"
         if negative:
             prompt += f". Do not include: {negative}"
-        if m.startswith(("dall-e", "gpt-image", "openai")):
-            return self._image_openai(model, prompt, size, n)
-        if m.startswith(("imagen", "gemini", "google")):
-            return self._image_google(model, prompt)
-        raise RuntimeError(
-            f"ai.create image: unknown model '{model}'. "
-            f"Supported: dall-e-3, gpt-image-1, imagen-3.0-*.")
 
-    def _image_openai(self, model, prompt, size, n=1):
-        import os, json as _json, urllib.request
-        key = (os.environ.get("OPENAI_API_KEY", "") or "").strip().strip('"').strip("'")
-        if not key:
-            raise RuntimeError("OPENAI_API_KEY not set")
+        def run(wire, provider, mdl):
+            if wire == "openai":
+                return self._image_openai(mdl, prompt, size, n, provider=provider)
+            if size:
+                raise self._not_on_provider("image", f"size {size}", provider)
+            return self._image_google(mdl, prompt, provider=provider)
+        return self._generate_media("image", model, chain_name, run)
+
+    def _image_openai(self, model, prompt, size, n=1, provider="openai"):
+        import json as _json, urllib.request
+        key = self._provider_key(provider)
         body = _json.dumps({"model": model, "prompt": prompt,
                             "size": size or "1024x1024", "n": n}).encode()
         req = urllib.request.Request(
-            "https://api.openai.com/v1/images/generations", data=body,
-            headers={"Authorization": f"Bearer {key}",
-                     "Content-Type": "application/json"}, method="POST")
+            f"{self._provider_base(provider)}/images/generations", data=body,
+            headers=dict(_auth_header(key), **{"Content-Type": "application/json"}), method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
         with urllib.request.urlopen(req, timeout=120) as r:
             data = _json.loads(r.read().decode())
@@ -1168,14 +1410,9 @@ class AnthropicAiRuntime:
                 f"Raw item keys: {list(item.keys())}")
         return handle
 
-    def _image_google(self, model, prompt):
-        import os, json as _json, urllib.request
-        key = ((os.environ.get("GEMINI_API_KEY", "") or
-                os.environ.get("GOOGLE_API_KEY", "")) or "").strip().strip('"').strip("'")
-        if not key:
-            raise RuntimeError("GEMINI_API_KEY (or GOOGLE_API_KEY) not set")
-        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-               f"{model}:predict?key={key}")
+    def _image_google(self, model, prompt, provider="gemini"):
+        import json as _json, urllib.request
+        url = self._gemini_url(provider, model, "predict")
         body = _json.dumps({"instances": [{"prompt": prompt}],
                             "parameters": {"sampleCount": 1}}).encode()
         req = urllib.request.Request(url, data=body,
@@ -1195,34 +1432,33 @@ class AnthropicAiRuntime:
                 f"returned. Raw prediction keys: {list(preds[0].keys()) if preds else []}")
         return handle
 
-    def generate_video(self, *, goal, style="", duration=None, size=None, model=None):
-        """Video generation (async create + poll). Routes by model:
-        sora-* -> OpenAI ; veo-* -> Google. Returns a URL or job reference."""
-        self._tick()
-        model = model or DEFAULT_VIDEO_MODEL
-        m = model.lower()
+    def generate_video(self, *, goal, style="", duration=None, size=None, model=None,
+                       chain_name=None):
+        """Video generation (async create + poll). sora-* -> OpenAI ; veo-* -> Google; or the chain
+        `using` names. Returns a URL or job reference."""
         prompt = goal or ""
         if style:
             prompt += f". Style: {style}"
-        if m.startswith(("sora", "openai")):
-            return self._video_openai(model, prompt, duration, size)
-        if m.startswith(("veo", "gemini", "google")):
-            return self._video_google(model, prompt, duration)
-        raise RuntimeError(
-            f"ai.create video: unknown model '{model}'. Supported: sora-2, veo-3.0-*.")
 
-    def _video_openai(self, model, prompt, duration, size):
-        import os, json as _json, time as _t, urllib.request
-        key = (os.environ.get("OPENAI_API_KEY", "") or "").strip().strip('"').strip("'")
-        if not key:
-            raise RuntimeError("OPENAI_API_KEY not set")
-        hdr = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        def run(wire, provider, mdl):
+            if wire == "openai":
+                return self._video_openai(mdl, prompt, duration, size, provider=provider)
+            if size:
+                raise self._not_on_provider("video", f"size {size}", provider)
+            return self._video_google(mdl, prompt, duration, provider=provider)
+        return self._generate_media("video", model, chain_name, run)
+
+    def _video_openai(self, model, prompt, duration, size, provider="openai"):
+        import json as _json, time as _t, urllib.request
+        key = self._provider_key(provider)
+        base = self._provider_base(provider)
+        hdr = dict(_auth_header(key), **{"Content-Type": "application/json"})
         payload = {"model": model, "prompt": prompt}
         if duration:
             payload["seconds"] = str(int(duration))
         if size:
             payload["size"] = size
-        req = urllib.request.Request("https://api.openai.com/v1/videos",
+        req = urllib.request.Request(f"{base}/videos",
                                      data=_json.dumps(payload).encode(),
                                      headers=hdr, method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
@@ -1235,8 +1471,7 @@ class AnthropicAiRuntime:
             if job.get("status") in ("failed", "cancelled"):
                 raise RuntimeError(f"video job {job_id} {job.get('status')}")
             _t.sleep(5)
-            preq = urllib.request.Request(
-                f"https://api.openai.com/v1/videos/{job_id}", headers=hdr)
+            preq = urllib.request.Request(f"{base}/videos/{job_id}", headers=hdr)
             # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
             with urllib.request.urlopen(preq, timeout=30) as r:
                 job = _json.loads(r.read().decode())
@@ -1257,14 +1492,12 @@ class AnthropicAiRuntime:
                 f"has no 'url' -- no video was actually returned.")
         return url
 
-    def _video_google(self, model, prompt, duration):
-        import os, json as _json, time as _t, urllib.request
-        key = ((os.environ.get("GEMINI_API_KEY", "") or
-                os.environ.get("GOOGLE_API_KEY", "")) or "").strip().strip('"').strip("'")
-        if not key:
-            raise RuntimeError("GEMINI_API_KEY (or GOOGLE_API_KEY) not set")
-        base = "https://generativelanguage.googleapis.com/v1beta"
-        url = f"{base}/models/{model}:predictLongRunning?key={key}"
+    def _video_google(self, model, prompt, duration, provider="gemini"):
+        import json as _json, time as _t, urllib.request
+        key = self._provider_key(provider)
+        base = self._provider_base(provider)
+        _q = f"?key={key}" if key else ""
+        url = self._gemini_url(provider, model, "predictLongRunning")
         params = {}
         if duration:
             params["durationSeconds"] = int(duration)
@@ -1280,7 +1513,7 @@ class AnthropicAiRuntime:
             if op.get("done"):
                 break
             _t.sleep(5)
-            preq = urllib.request.Request(f"{base}/{op_name}?key={key}")
+            preq = urllib.request.Request(f"{base}/{op_name}{_q}")
             # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
             with urllib.request.urlopen(preq, timeout=30) as r:
                 op = _json.loads(r.read().decode())
@@ -1300,22 +1533,22 @@ class AnthropicAiRuntime:
                 f"video uri -- no video was actually returned.")
         return uri
 
-    def generate_audio(self, *, goal, voice="", pace=None, style="", model=None, **kw):
+    def generate_audio(self, *, goal, voice="", pace=None, style="", model=None, chain_name=None, **kw):
         """Text-to-speech. A8 (2026-07-31): OpenAI TTS by default (reuses the existing OpenAI seam,
         one REST call, no new dependency). Set MOHIO_AI_AUDIO_MODEL to an `eleven*` model (or pass a
         model starting `eleven`) to route to ElevenLabs for higher voice quality (podblaster.ai).
-        Returns raw audio bytes."""
-        self._tick()
-        model = model or DEFAULT_AUDIO_MODEL
-        if str(model).lower().startswith("eleven"):
-            return self._audio_elevenlabs(goal or "", voice, model)
-        return self._audio_openai(goal or "", voice or "alloy", model, pace)
+        Or the chain `using` names. Returns raw audio bytes."""
+        def run(wire, provider, mdl):
+            if wire == "elevenlabs":
+                if pace:
+                    raise self._not_on_provider("audio", f"pace {pace}", provider)
+                return self._audio_elevenlabs(goal or "", voice, mdl, provider=provider)
+            return self._audio_openai(goal or "", voice or "alloy", mdl, pace, provider=provider)
+        return self._generate_media("audio", model, chain_name, run)
 
-    def _audio_openai(self, text, voice, model, pace=None):
+    def _audio_openai(self, text, voice, model, pace=None, provider="openai"):
         import json as _json, urllib.request
-        key = _envval("OPENAI_API_KEY")
-        if not key:
-            raise RuntimeError("OPENAI_API_KEY not set (needed for OpenAI TTS audio).")
+        key = self._provider_key(provider)
         # T1-SILENT-SWEEP-BATCH6-10 (2026-08-15): used to silently replace an explicit model
         # override with "tts-1" whenever it didn't happen to start with the literal string
         # "tts" -- contradicts this file's own "an explicit override wins outright"
@@ -1329,23 +1562,22 @@ class AnthropicAiRuntime:
             try: payload["speed"] = float(pace)
             except Exception: pass
         req = urllib.request.Request(
-            "https://api.openai.com/v1/audio/speech", data=_json.dumps(payload).encode(),
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, method="POST")
+            f"{self._provider_base(provider)}/audio/speech", data=_json.dumps(payload).encode(),
+            headers=dict(_auth_header(key), **{"Content-Type": "application/json"}), method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
         with urllib.request.urlopen(req, timeout=120) as r:
             return r.read()          # audio bytes (mp3)
 
-    def _audio_elevenlabs(self, text, voice, model):
+    def _audio_elevenlabs(self, text, voice, model, provider="elevenlabs"):
         import json as _json, urllib.request
-        key = _envval("ELEVENLABS_API_KEY")
-        if not key:
-            raise RuntimeError("ELEVENLABS_API_KEY not set (needed for ElevenLabs audio).")
+        key = self._provider_key(provider)
         voice_id = voice or _envval("MOHIO_AI_ELEVENLABS_VOICE", "21m00Tcm4TlvDq8ikWAM")
-        url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+        url = f"{self._provider_base(provider) or _VENDOR_BASE['elevenlabs']}/text-to-speech/{voice_id}"
         body = _json.dumps({"text": text,
                             "model_id": _envval("MOHIO_AI_ELEVENLABS_MODEL", "eleven_multilingual_v2")}).encode()
         req = urllib.request.Request(url, data=body,
-            headers={"xi-api-key": key, "Content-Type": "application/json"}, method="POST")
+            headers=dict(({"xi-api-key": key} if key else {}), **{"Content-Type": "application/json"}),
+            method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
         with urllib.request.urlopen(req, timeout=120) as r:
             return r.read()          # audio bytes (mp3)
@@ -1515,12 +1747,7 @@ class AnthropicAiRuntime:
             # `using` names the ONLY place this call may go (RULED by Ron 2026-10-09). A model named
             # beside it used to win outright and route to that model's own vendor, leaving the chain
             # the program named for a provider it never named.
-            raise AiProviderError(
-                f"'{name}' names both `using {chain_name}` and `model \"{model_override}\"`, so it "
-                f"cannot tell which one decides where the request goes. Name the model inside the "
-                f"chain instead, for example `{chain_name} model \"{model_override}\"` under its "
-                f"`order`, and keep `using {chain_name}` on the block.",
-                stage="call", provider=f"ai.connect chain {chain_name}")
+            raise self._names_both(f"'{name}'", chain_name, model_override)
         if model_override:
             model = model_override
         elif chain_name:
@@ -1541,25 +1768,7 @@ class AnthropicAiRuntime:
                 # the exact same disease as an ai.decide hard failure, just with a
                 # wrong answer instead of no answer. Ruled 2026-08-04: never
                 # indistinguishable from a normal success.
-                if chain is None and chain_name in (getattr(self, '_provider_table', None) or {}):
-                    # A standalone `ai.connect NAME / address / key` defines a PROVIDER, with no
-                    # model and no order, so there is no chain to send this call to.
-                    reason = (f"`{chain_name}` is a provider, not a chain: its `ai.connect` gives an "
-                              f"address and a key but no `order`, so there is no model to call. Give "
-                              f"it one, for example `order` / `{chain_name} model \"<model>\"` / "
-                              f"`order: done` inside the same `ai.connect`.")
-                elif chain is None:
-                    reason = (f"ai.connect chain '{chain_name}' is not registered "
-                              f"(no ai.connect block declared it) -- '{name}' "
-                              f"named it with 'using {chain_name}' but there is "
-                              f"nothing to resolve.")
-                elif not chain.resolved:
-                    reason = (f"ai.connect chain '{chain_name}' failed to resolve -- "
-                              f"every declared provider was unreachable.")
-                else:
-                    reason = (f"ai.connect chain '{chain_name}' is exhausted -- "
-                              f"every provider in it has failed.")
-                raise AiProviderError(reason, stage="call", provider=f"ai.connect chain {chain_name}")
+                raise self._chain_unusable(chain_name, f"'{name}'")
         else:
             model = self._model  # app default -- the runtime's own configured model
 

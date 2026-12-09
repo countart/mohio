@@ -155,7 +155,7 @@ it, client = app()
 r, keys = store(it, client, SECRET)
 check("the upload is stored", r.status_code == 200 and len(keys) == 1, r.text[:120])
 raw = open(os.path.join(STORE, keys[0]), 'rb').read() if keys else b""
-check("...as ciphertext on disk", raw.startswith(b"enc:v1:"), raw[:30])
+check("...as ciphertext on disk", raw.startswith(b"enc:v2:"), raw[:30])
 
 print("\n-- UNAUTHENTICATED --")
 before = len(denials(it))
@@ -181,7 +181,7 @@ client.post("/login", json={"who": "x"})
 resp = client.get("/read")
 check("the request succeeds", resp.status_code == 200, (resp.status_code, resp.text[:120]))
 check("...and returns the real file, decrypted", SECRET.decode() in resp.text, resp.text[:160])
-check("...never the stored ciphertext", "enc:v1:" not in resp.text, resp.text[:160])
+check("...never the stored ciphertext", "enc:v" not in resp.text, resp.text[:160])
 
 print("\n-- the read never ran for the refused requests --")
 # The governance raises before the handler body, so this is not a matter of the read returning
@@ -222,7 +222,10 @@ print("\n== a binary file reads back byte-identical ==")
 # Asserted at the value rather than over the wire: a binary HTTP response body is a separate
 # feature. What is proved here is that the read itself does not corrupt the bytes, which is what
 # the old text-only read did.
-PNG = b'\x89PNG\r\n\x1a\n' + bytes(range(256)) * 3 + b'\x00\xff\xfe\xfd'
+# Every byte value, carried inside a WHOLE image: an upload whose bytes are an image is walked to its end
+# before it is stored (MIO-IMG-001), so a PNG signature followed by raw bytes is refused now.
+from _whole_images import png as _whole_png  # noqa: E402
+PNG = _whole_png(bytes(range(256)) * 3 + b'\x00\xff\xfe\xfd')
 for tag, label in ((" [phi]", "tagged"), ("", "untagged")):
     itb, clientb = app(tag=tag, accept="images", ftype="image")
     rb, kb = store(itb, clientb, PNG, filename="pic.png", ctype="image/png")

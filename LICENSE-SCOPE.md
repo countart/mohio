@@ -1,10 +1,10 @@
 # LICENSE-SCOPE.md
 
-Release: 6.0.5.6
-Source-control tag: v6.0.5.6
-First public distribution date: 2026-12-05
+Release: 6.0.5.7
+Source-control tag: v6.0.5.7
+First public distribution date: 2026-12-09
 License: Business Source License 1.1
-Change Date: 2030-12-05
+Change Date: 2030-12-09
 Change License: AGPL-3.0-or-later - match LICENSE
 
 ---
@@ -107,6 +107,9 @@ keeps the artifact and this file in agreement.
   against the app's own code, for `mio check <dir>` (added in 6.0.5.5).
 - `mohio_local_auth.py`: the local-owner gate of a packaged app, so `mio serve --packaged` answers
   only requests that carry the launch token its own host gave it (added in 6.0.5.5).
+- `mohio_image_check.py`: checks that an uploaded PNG, JPEG, GIF, WebP, BMP or TIFF is whole, each
+  format walked to its end, before anything is stored; the interpreter calls it on every image upload
+  (added in 6.0.5.7).
 
 ### Command-line tooling
 - `mio.py`
@@ -255,7 +258,7 @@ the same controls from the side; a licensee determines compliance from the norma
 - `tests/test_not_found.py`
 - `tests/test_dead_store_warning.py`
 
-**Shipped test helpers** (4 files). Not tests: small, credential-free modules the control tests
+**Shipped test helpers** (5 files). Not tests: small, credential-free modules the control tests
 above import, shipped so each of those tests runs on a licensee's own machine.
 
 - `tests/_aad_assert.py` -- checks a stored protected value is sealed AND bound to its table, column
@@ -265,6 +268,8 @@ above import, shipped so each of those tests runs on a licensee's own machine.
   reference the client was given.
 - `tests/_serve_port.py` -- starts a served app on a port the server picks itself and reads the port
   from its banner, so a control test never races another process for a port (added in 6.0.5.6).
+- `tests/_whole_images.py` -- builds whole, valid images with the standard library alone, so the DC-16
+  upload test can carry particular bytes inside an image the upload check accepts (added in 6.0.5.7).
 
 **Rationale, and this one matters:** the LICENSE defines a Compliance-Reduced Build by reference to
 Normative Control Tests. If a licensee cannot run those tests, they cannot determine whether their
@@ -285,7 +290,7 @@ this one holds two. Naming the compliance set means a new internal battery canno
 Work by being written in the same directory.
 
 Verified before this list was written: all 43 files exist, and the only other files under `tests/`
-they import are the four shipped helpers named above; none reads any other file under `tests/`, so
+they import are the five shipped helpers named above; none reads any other file under `tests/`, so
 each runs against a tree carrying only the licensed set. The live-database legs of
 `test_audit_chain_postgres.py`, `test_battery_audit_separate_connection.py` and
 `test_battery_bulk_save_and_batch_audit.py` run against the licensee's own engine through their
@@ -393,6 +398,7 @@ Only the following may be redistributed in object-code form as Runtime Component
 - `mohio_db_drivers.py`
 - `mohio_outbound.py`
 - `mohio_reconcile.py`
+- `mohio_image_check.py`
 - `mohio_runtime_vocab.py`
 - `mohio_timezones.py`
 - `mohio_write_intent.py`

@@ -12,7 +12,7 @@ tests/test_structural_invariants.py fails loud if anything starts to.
 """
 
 # The compiler/CLI release.
-VERSION = "6.0.5.6"
+VERSION = "6.0.5.7"
 
 # The LANGUAGE spec this build implements. A different thing, deliberately: the toolchain
 # ships faster than the language changes.
@@ -62,7 +62,8 @@ def _resolve_build_sha():
         import subprocess as _sp
         from pathlib import Path as _Path
         out = _sp.run(['git', 'rev-parse', '--short', 'HEAD'],
-                      cwd=str(_Path(__file__).parent), capture_output=True, text=True, timeout=5)
+                      cwd=str(_Path(__file__).parent), capture_output=True, text=True,
+                      encoding='utf-8', errors='replace', timeout=5)
         if out.returncode == 0 and out.stdout.strip():
             return out.stdout.strip()
     except Exception:

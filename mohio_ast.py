@@ -1657,6 +1657,8 @@ class AiCreateStmt(Node):
     attrs:       dict = field(default_factory=dict)  # `with k v` extras + template
     body:        list = field(default_factory=list)
     realistic:   Optional[float] = None   # `realistic N`; 0.0 = fully synthetic, from the source's fields only
+    max_tokens:  int  = 0    # `max tokens N` written inline; 0 = not written. Carried so it can be
+                             # refused: a token ceiling on ai.create is a `limits` block (2026-12-06)
 
 @dataclass
 class AiOverrideStmt(Node):
@@ -2700,6 +2702,20 @@ class NotBuiltService(Node):
     method:  str = ""
     tier:    str = "plain"
     line:    int = 0
+    label:   str = ""     # what the message calls it, when the service name alone would mislead
+
+
+# THE BUILT ALTERNATIVE A NOT-BUILT SERVICE POINTS AT (2026-12-08). One table read by BOTH the check
+# scanner and the runtime refusal, so the fix a coder is shown does not depend on which of the two they
+# met first (the mioai pointer used to appear at run only). A service with no entry gets the generic
+# "use a built alternative".
+NOT_BUILT_ALTERNATIVE = {
+    'mioai': ("For AI, use ai.decide (reasoning) or ai.create (generate text, data, an image, "
+              "or video) -- both are wired."),
+    'miolog': ("The miolog statements are built: write a line with miolog.info, miolog.warn, "
+               "miolog.error or miolog.alert. The miolog block (build ... as, alert) is the part "
+               "that is not."),
+}
 
 @dataclass
 class ReplaceBlock(Node):

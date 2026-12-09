@@ -6452,7 +6452,7 @@ class MohioTransformer(Transformer):
         all_body = [c for c in children
                     if not isinstance(c, Token)
                     and not _is_tree(c, 'type_name')]
-        ai_opts, remaining = self._extract_ai_opts(all_body)
+        ai_opts, remaining = self._extract_ai_opts(all_body, verb='ai.decide')
         body = self._body_without_closer(remaining)
 
         # THE ONE GATE IS `confidence above N` (RULED by Ron 2026-10-10). `check confidence above`
@@ -6577,7 +6577,7 @@ class MohioTransformer(Transformer):
         all_body = [c for c in children
                     if not isinstance(c, Token)
                     and not _is_tree(c, 'type_name')]
-        ai_opts, remaining = self._extract_ai_opts(all_body)
+        ai_opts, remaining = self._extract_ai_opts(all_body, verb=verb)
         body = self._body_without_closer(remaining)
         self._refuse_decorative_confidence(verb, body, open_line, gate_only=True)
         self._refuse_when_on_ai_block(verb, body, open_line)
@@ -6674,7 +6674,33 @@ class MohioTransformer(Transformer):
 
     # -- Shared ai.* option extractor ----------------------------
 
-    def _extract_ai_opts(self, children):
+    # WHERE A TOKEN CEILING GOES, for each block whose inline `max tokens N` used to be read and
+    # dropped (measured 2026-12-06: every one of these sent the default max_tokens whatever the line
+    # said). ai.create carries the value and refuses through ai_create_unapplied instead.
+    _MAX_TOKENS_HOME = {
+        'ai.decide': "journey", 'ai.compare': "journey", 'ai.respond': "journey",
+        'ai.agent': "agent", 'ai.resolve': "resolve", 'ai.explain': "none",
+    }
+
+    def _refuse_inline_max_tokens(self, verb, n, line):
+        home = self._MAX_TOKENS_HOME.get(verb, "none")
+        block = f"\n        limits\n            max tokens {n}\n        limits: done"
+        if home == "journey":
+            fix = (f"{verb} cannot declare its own `limits`; it takes the token ceiling of the "
+                   f"page or journey it is in. Write once, at the top:" + block)
+        elif home == "agent":
+            fix = "write it in the agent's own `limits` block:" + block
+        elif home == "resolve":
+            fix = ("ai.resolve calls the ai.decide its `live` line names, and that decision takes "
+                   "the token ceiling of the page or journey it is in. Write once, at the top:" + block)
+        else:
+            fix = f"{verb} takes no token ceiling, so remove the line"
+        raise MohioCompileError(
+            f"Line {line}: `max tokens {n}` written on its own line in {verb} is not read, so it "
+            f"caps nothing: the request goes out with the default token limit.\n"
+            f"    To fix it, {fix}.", line=line, code="ai_option_not_applied")
+
+    def _extract_ai_opts(self, children, verb=None):
         """
         Extract goal/persona/context/temperature/model from ai_opt_* alias nodes.
         Uses Lark tree.data aliases (ai_opt_goal, ai_opt_persona etc) to identify
@@ -6683,6 +6709,7 @@ class MohioTransformer(Transformer):
         """
         goal = persona = context = model = ""
         temperature = None
+        max_tokens = 0
         body = []
         def _is_ai_opt(child):
             # After bottom-up transform, ai_opt_* returns ('ai_opt', KEY, val) tuples
@@ -6703,10 +6730,16 @@ class MohioTransformer(Transformer):
                 elif key == 'context':   context = val
                 elif key == 'model':     model = str(val)
                 elif key == 'temperature': temperature = float(val) if val else 1.0
+                # Carried, not applied here: the block that owns it decides. It was dropped for
+                # every caller, so `max tokens 50` checked clean and capped nothing (2026-12-06).
+                elif key == 'max_tokens':
+                    max_tokens = int(val or 0)
+                    if verb:        # every caller but ai.create, which refuses it itself
+                        self._refuse_inline_max_tokens(verb, max_tokens, getattr(child, 'line', 0) or 0)
             else:
                 body.append(child)
         return dict(goal=goal, persona=persona, context=context,
-                    temperature=temperature, model=model), body
+                    temperature=temperature, model=model, max_tokens=max_tokens), body
 
     def ai_prompt_opts(self, children):
         """Alias nodes handle extraction -- this is a pass-through stub."""
@@ -6913,10 +6946,30 @@ class MohioTransformer(Transformer):
         return AiAuditStmt(log_name=name)
 
     def ai_explain_block(self, children):
-        ai_opts, remaining = self._extract_ai_opts(children)
+        ai_opts, remaining = self._extract_ai_opts(children, verb='ai.explain')
         opts = _filter_trees(remaining, 'ai_explain_opt')
         audience = None
         for opt in opts:
+            # ai.explain APPLIES `audience` ONLY (measured 2026-12-06): `format`, and every shared
+            # option (goal, persona, context, temperature, model, max tokens), arrived wrapped in
+            # ai_explain_opt, out of the option reader's sight, and AiExplainBlock had nowhere to put
+            # them, so the explanation came back identical whatever they said.
+            for c in opt.children:
+                if isinstance(c, tuple) and len(c) == 3 and c[0] == 'ai_opt':
+                    _ln = getattr(c, 'line', 0) or 0
+                    if c[1] == 'max_tokens':
+                        self._refuse_inline_max_tokens('ai.explain', c[2], _ln)
+                    raise MohioCompileError(
+                        f"Line {_ln}: `{str(c[1]).replace('_', ' ')}` is not applied on ai.explain, "
+                        f"so writing it changes nothing: the explanation is the same with or "
+                        f"without it.\n    ai.explain takes `audience`.\n"
+                        f"    To fix it, remove the line.", line=_ln, code="ai_option_not_applied")
+                if isinstance(c, Token) and c.type == 'FORMAT_KW':
+                    raise MohioCompileError(
+                        f"Line {c.line}: `format` is not applied on ai.explain, so writing it "
+                        f"changes nothing: the explanation is the same with or without it.\n"
+                        f"    ai.explain takes `audience`.\n    To fix it, remove the line.",
+                        line=c.line, code="ai_option_not_applied")
             tokens = [c for c in opt.children if isinstance(c, Token)]
             kw = next((str(t) for t in tokens
                        if t.type in ('AUDIENCE', 'FORMAT')), "")
@@ -7015,7 +7068,11 @@ class MohioTransformer(Transformer):
             elif _is_tree(item, 'create_voice'):    voice    = self._opt_val(item.children)
             elif _is_tree(item, 'create_pace'):     pace     = _num(self._opt_val(item.children))
             elif _is_tree(item, 'create_duration'): duration = _num(self._opt_val(item.children))
-            elif _is_tree(item, 'create_source'):   source   = self._opt_val(item.children)
+            # `source X` on ai.create is not `from X`: it read a NAME as empty text and vanished
+            # (measured 2026-12-06). Carried so ai_create_unapplied refuses it with the right words.
+            elif _is_tree(item, 'create_source'):
+                attrs['source'] = self._opt_val(item.children) or (
+                    _valstr(item.children[0]) if item.children else "")
             elif _is_tree(item, 'create_template'): attrs['template'] = self._opt_val(item.children)
             elif _is_tree(item, 'create_realistic'): realistic = _num(self._opt_val(item.children))
             elif _is_tree(item, 'create_prompt'):
@@ -7028,6 +7085,22 @@ class MohioTransformer(Transformer):
                     v = self._opt_val(kv[1:]) if len(kv) > 1 else ""
                     if not v and len(kv) > 1:
                         v = _valstr(kv[1])
+                    if str(kv[0]) == 'using':
+                        # `using NAME` names the ai.connect chain this generation goes to (built
+                        # 2026-12-05), the same UsingChain node ai.decide / compare / respond carry,
+                        # so every check that reads one (an undeclared chain, the local-model
+                        # exemption for protected data) reads this one too. It was a free-form hint.
+                        import re as _re
+                        _cn = str(v or '').strip()
+                        if not _re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', _cn):
+                            raise MohioCompileError(
+                                f"`using {_cn}` on ai.create names an ai.connect chain by its "
+                                f"name, a single word such as `using images`.",
+                                line=_line(kv[0]) if isinstance(kv[0], Token) else _cline,
+                                code="ai_create_using_not_a_name")
+                        body.append(UsingChain(chain_name=_cn,
+                                               line=_line(kv[0]) if isinstance(kv[0], Token) else _cline))
+                        continue
                     attrs[str(kv[0])] = v
             elif _is_tree(item, 'ai_create_type') or _is_tree(item, 'type_name'):
                 pass
@@ -7046,7 +7119,7 @@ class MohioTransformer(Transformer):
             temperature=opts['temperature'], model=opts['model'],
             style=style, negative=negative, size=size, voice=voice,
             pace=pace, duration=duration, source=source, attrs=attrs, body=body,
-            realistic=realistic)
+            realistic=realistic, max_tokens=opts['max_tokens'])
 
     def ai_create_type(self, children):
         return children[0] if children else Tree('ai_create_type', [])
@@ -9939,7 +10012,26 @@ class MohioTransformer(Transformer):
         from mohio_ast import AiResolveBlock
         name_tok = next((c for c in children
                          if isinstance(c, Token) and c.type == 'NAME'), None)
-        ai_opts, remaining = self._extract_ai_opts(children)
+        # ai.resolve CALLS NO MODEL ITSELF: its `live` line runs a declared ai.decide, and that
+        # decision's own prompt and model are what reach the provider. Measured 2026-12-06: a
+        # `persona`, `goal` or `model` here checked clean and never reached the request.
+        # The options arrive inside an `ai_resolve_body` wrapper, which is why the option reader never
+        # saw one: AiResolveBlock's goal, persona, context, temperature and model were always empty.
+        _flat = [x for c in children
+                 for x in (c.children if _is_tree(c, 'ai_resolve_body') else [c])]
+        for c in _flat:
+            if isinstance(c, tuple) and len(c) == 3 and c[0] == 'ai_opt' and c[1] == 'max_tokens':
+                self._refuse_inline_max_tokens('ai.resolve', c[2], getattr(c, 'line', 0) or 0)
+            if isinstance(c, tuple) and len(c) == 3 and c[0] == 'ai_opt':
+                _ln = getattr(c, 'line', 0) or 0
+                _w = str(c[1]).replace('_', ' ')
+                raise MohioCompileError(
+                    f"Line {_ln}: `{_w}` is not applied on ai.resolve, so writing it changes "
+                    f"nothing: ai.resolve calls no model itself, and the ai.decide its `live` line "
+                    f"names is what reaches the provider.\n"
+                    f"    To fix it, write `{_w}` on that ai.decide instead.", line=_ln,
+                    code="ai_option_not_applied")
+        ai_opts, remaining = self._extract_ai_opts(children, verb='ai.resolve')
         self._refuse_weigh_shapes('ai.resolve', remaining)
         tiers = {t[1]: t[2] for t in remaining
                  if isinstance(t, tuple) and len(t) == 3 and t[0] == '__tier__'}
@@ -10017,7 +10109,7 @@ class MohioTransformer(Transformer):
                     _flat.append(_inner)
                     continue
             _flat.append(_c)
-        ai_opts, remaining = self._extract_ai_opts(_flat)
+        ai_opts, remaining = self._extract_ai_opts(_flat, verb='ai.agent')
         # Extract display_name from ai_agent_body children
         display_name = ""
         tools = []
@@ -10700,7 +10792,7 @@ class MohioTransformer(Transformer):
     # consistent auditable message. tier='commercial' for licensed managed services
     # (miovault/miotranslate/miosecurity...), 'plain' for not-built-yet.
 
-    def _not_built_service(self, children, default_name, tier="plain"):
+    def _not_built_service(self, children, default_name, tier="plain", label=""):
         from mohio_ast import NotBuiltService
         tok = next((c for c in children if isinstance(c, Token)), None)
         raw = str(tok) if tok is not None else default_name
@@ -10708,7 +10800,7 @@ class MohioTransformer(Transformer):
         service, _, method = raw.partition('.')
         if not service:
             service = default_name
-        return NotBuiltService(service=service, method=method, tier=tier, line=line)
+        return NotBuiltService(service=service, method=method, tier=tier, line=line, label=label)
 
     def miofile_stmt(self, children):
         from mohio_ast import MiofileStmt
@@ -11010,7 +11102,10 @@ class MohioTransformer(Transformer):
             return children
         return {'setting': setting, 'value': value, 'token_type': getattr(value, 'type', '')}
 
-    def miolog_decl(self, children): return None
+    # The miolog BLOCK (build ... as, alert) returned None, so it parsed, checked clean and did nothing:
+    # an alert rule a coder wrote never fired and said nothing. It refuses now, like its sibling
+    # declarations below. The miolog.* STATEMENTS are a different rule and stay built.
+    def miolog_decl(self, children): return self._not_built_service(children, "miolog", label="the miolog block")
     def miolog_decl_body(self, children): return children
     def miolog_alert_body(self, children): return children
 

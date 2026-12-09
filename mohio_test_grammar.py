@@ -39,6 +39,20 @@ import os, sys
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
+# THE GATE PRINTS UTF-8 (2026-12-07). On a plain Windows terminal Python's output codec is cp1252,
+# which has no check mark: measured, the gate reported 179/179 and then died on its own closing mark
+# with exit 1, so a clean pass read as a failure. A character the console cannot show becomes a
+# placeholder instead.
+def _utf8_streams():
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError, OSError):
+            pass  # SILENT-OK: a stream that cannot be reconfigured is kept as given, as mio does
+
+
+_utf8_streams()
+
 # A TREE A CAN-FAIL PROOF HAS MUTATED IS NOT GATED (T2-SUITE-RUNS-ON-MUTATED-TREE, 2026-11-20): the count would be
 # a verdict on code changed on purpose. The runner's check, the one place that reads the proof's lock and record.
 def _refuse_a_mutated_tree():
@@ -1340,8 +1354,9 @@ try:
     import subprocess as _sp
     _lint = _sp.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                   'tools', 'silent_noop_lint.py')],
-                    capture_output=True, text=True, timeout=180,
-                    env=dict(os.environ, PYTHONPATH=os.path.dirname(os.path.abspath(__file__))))
+                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=180,
+                    env=dict(os.environ, PYTHONPATH=os.path.dirname(os.path.abspath(__file__)),
+                             PYTHONUTF8='1', PYTHONIOENCODING='utf-8'))
     _lint_findings = 0 if _lint.returncode == 0 else 1
     if _lint_findings:
         failed += 1

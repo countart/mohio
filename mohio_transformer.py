@@ -542,6 +542,26 @@ class MohioValidator:
     # deliberately rather than inheriting the hole by default.
     _WRITE_RULES = ('save_block', 'update_block', 'remove_block', 'upsert_block',
                     'modify_block', 'save_all_block', 'remove_all_block')
+    # A raw `sql` statement writes when its first word does (the runtime's _SQL_WRITE_WORDS). It
+    # passed this check inside a `request for` and ran on every GET (C-58 sibling, 2026-12-06). A
+    # `flow` is not listed: its section form reshapes a value and writes nothing.
+    _SQL_WRITE_WORDS = ('insert', 'update', 'delete', 'merge', 'replace', 'upsert')
+
+    def _get_write_verb(self, sub):
+        """The verb a subtree writes with, or None: a write verb, or a `sql` statement whose first word
+        writes."""
+        rule = str(getattr(sub, 'data', ''))
+        if rule in self._WRITE_RULES:
+            # The dotted verbs keep their dot: `remove all` and `save all` are not how they are written.
+            return {'save_all_block': 'save.all', 'remove_all_block': 'remove.all'}.get(
+                rule, rule.replace('_block', ''))
+        if rule == 'sql_block':
+            text = ' '.join(str(t) for t in sub.scan_values(lambda v: isinstance(v, Token))
+                            if t.type != 'SQL_KW')
+            if any(stmt.strip().split(None, 1)[0].lower() in self._SQL_WRITE_WORDS
+                   for stmt in text.split(';') if stmt.strip()):
+                return 'sql'
+        return None
 
     def _check_write_on_get(self):
         """A mutation inside a `request for` block is refused at CHECK time, not only at run.
@@ -554,13 +574,18 @@ class MohioValidator:
         check is what a developer trusts before deploying.
         Statically decidable: the handler and the write verb are both right there in the source.
         """
+        tasks = {}
+        for node in self.tree.iter_subtrees():
+            if str(getattr(node, 'data', '')) == 'task_decl':
+                _nm = next((c for c in node.children if isinstance(c, Token) and c.type == 'NAME'), None)
+                if _nm is not None:
+                    tasks.setdefault(str(_nm), node)
         for node in self.tree.iter_subtrees():
             if str(getattr(node, 'data', '')) != 'request_inbound_block':
                 continue
             for inner in node.iter_subtrees():
-                rule = str(getattr(inner, 'data', ''))
-                if rule in self._WRITE_RULES:
-                    verb = rule.replace('_block', '').replace('_', ' ')
+                verb = self._get_write_verb(inner)
+                if verb is not None:
                     self.ctx.error(
                         f"`{verb}` cannot run inside a `request for` block.",
                         get_line(inner),
@@ -570,6 +595,48 @@ class MohioValidator:
                               "the request arrives; this says it before you deploy. Move the "
                               "write into a `listen for sh.X` handler, which answers a POST."))
                     break
+            else:
+                # A WRITE REACHED THROUGH A CALLED TASK (C-58 sibling, 2026-12-06). The walk above reads
+                # the route's own body, so a `request for` that called a task with a `save` in it
+                # checked clean and wrote on every GET. The task is followed, transitively.
+                hit = self._task_write_from(node, tasks, set())
+                if hit is not None:
+                    call_line, task, write = hit
+                    verb = self._get_write_verb(write)
+                    self.ctx.error(
+                        f"`{task}` runs `{verb}` (line {get_line(write)}), and this `request for` "
+                        f"block calls it.",
+                        call_line,
+                        hint=("A `request for` route answers a GET, and a GET must be safe to "
+                              "repeat -- a browser, a link preview or a crawler may fetch it "
+                              "more than once, and a task it calls runs every time. Move the "
+                              "write into a `listen for sh.X` handler, which answers a POST, or "
+                              "call a task without the write from here."),
+                        code="get_write_through_task")
+
+    def _task_write_from(self, tree, tasks, seen):
+        """(call line, task called, write subtree) for the first write the tree reaches through a task
+        it calls (`call NAME ...` in any of its forms: a CALL token then the task's NAME), followed
+        transitively, each task once. None when it reaches none."""
+        for sub in tree.iter_subtrees_topdown():
+            kids = sub.children
+            for i, c in enumerate(kids[:-1]):
+                if not (isinstance(c, Token) and c.type == 'CALL'):
+                    continue
+                nm = kids[i + 1]
+                name = str(nm) if isinstance(nm, Token) and nm.type == 'NAME' else ''
+                if not name or name in seen or name not in tasks:
+                    continue
+                seen.add(name)
+                body = tasks[name]
+                write = next((w for w in body.iter_subtrees_topdown()
+                              if self._get_write_verb(w) is not None), None)
+                if write is None:
+                    deeper = self._task_write_from(body, tasks, seen)
+                    write = deeper[2] if deeper is not None else None
+                if write is not None:
+                    return get_line(nm), name, write
+        return None
 
     # Condition rules that a check/when block reaches (via its `WHEN where_condition` /
     # `WHEN condition` forks) which, when a developer writes the predicate BEFORE its subject --

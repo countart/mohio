@@ -1472,6 +1472,58 @@ def _unknown_name_message(where, nm):
             f"(e.g. `{nm} <value>`), or check the spelling.")
 
 
+class DuplicateJSONKey(Exception):
+    """A JSON object names the same key twice (C03, ruled for v6.0.5.7). Not a ValueError on purpose: a
+    site that catches ValueError to fall back on "not JSON" must never swallow this into a fallback."""
+
+    def __init__(self, key):
+        self.key = key
+        super().__init__(f"the key \"{key}\" appears twice in one JSON object")
+
+
+def _no_duplicate_keys(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise DuplicateJSONKey(k)
+        out[k] = v
+    return out
+
+
+def strict_json_loads(raw, **kw):
+    """JSON parsing for anything that crosses the boundary: a request body, a service's answer, a form
+    field holding JSON, `parse ... as json`. A key named twice in one object is refused, never resolved:
+    Python keeps the LAST value, another parser keeps the first, so the same body means two different
+    things to two readers -- the gap a smuggled duplicate (`"amount": 1, "amount": 1000`) exploits. Strict,
+    with no opt-out: a sender that repeats a key is sending an ambiguous message, and the receiver cannot
+    know which one was meant."""
+    return json.loads(raw, object_pairs_hook=_no_duplicate_keys, **kw)
+
+
+def _answer_json(raw, exact=True, fallback=None):
+    """(parsed, repeated_key) for a service's answer, parsed from the bytes as they arrived (C04) so no value
+    is read through a replaced character. A body that is not JSON is its text (`fallback`), as it always
+    was; a body that IS JSON but names a key twice comes back as its text with the key, so the call refuses
+    it once the outcome is recorded (C03) instead of reading one of the two values."""
+    text = fallback if fallback is not None else raw
+    try:
+        return (strict_json_loads(raw, parse_float=Decimal) if exact else strict_json_loads(raw)), None
+    except DuplicateJSONKey as d:
+        return text, d.key
+    except Exception:  # SILENT-OK: a body that is not JSON is its own text, read through result.body
+        return text, None
+
+
+def _repeated_key_refusal(what, key, line):
+    return _Raise(
+        error_name='duplicate_json_key',
+        message=(f"{what}: the answer names the key \"{key}\" twice in one JSON object. A repeated key is "
+                 f"ambiguous: one reader keeps the first value and another the last, so the answer is "
+                 f"refused rather than read either way."),
+        line=line,
+        hint=f"Ask the service to send \"{key}\" once. Nothing was read from this answer.")
+
+
 def _request_never_left(exc):
     """True only when an outbound call's failure PROVES the request was never sent: the connection was
     refused, or the host name did not resolve. Anything else (a timeout, a connection reset, a partial
@@ -1595,6 +1647,61 @@ def _header_default(headers, name, value):
 
 def _header_get(headers, name):
     return next((v for k, v in headers.items() if k.lower() == str(name).lower()), None)
+
+
+def _value_source_name(expr):
+    """The name a value was written as (`amount`, `order.total`), for a message that shows the fix with the
+    program's own names; None when it was not a plain name."""
+    parts = getattr(expr, 'parts', None)
+    if parts and all(isinstance(x, str) for x in parts):
+        return '.'.join(parts)
+    n = getattr(expr, 'name', None)
+    return n if isinstance(n, str) else None
+
+
+def _outbound_body(value, headers, what, line=None, name=None, send_as=None):
+    """THE ONE BODY ENCODER for an outside call: a `miohttp.*` body and a `mioconnect` payload.
+
+    SENT EXACTLY, OR REFUSED BEFORE ANYTHING IS SENT (pre-6.0.5.7, banking R71). Both sites encoded a record
+    or list as JSON and text as text and had no other branch, so a file read with `miofile.read` (bytes) left
+    the body unset and the request went out EMPTY, answering 200: the receiver got zero bytes of a 2,710-byte
+    JPEG. Bytes now go out as they are; any kind this cannot send as written refuses here, naming it, so an
+    empty request never stands in for the value. The caller's egress gate still sees the value either way."""
+    py = value.to_python() if isinstance(value, MohioValue) else value
+    if isinstance(value, MohioValue) and value.mohio_type == 'datetime':
+        py = _datetime_out(py)
+    if isinstance(py, (dict, list)):
+        # THE ONE CONVERTER (RDC-V6-CONNECT-DECIMAL-JSON): money as an exact JSON number.
+        _header_default(headers, "Content-Type", "application/json")
+        return _json_dumps_exact(py).encode()
+    if isinstance(py, str):
+        _header_default(headers, "Content-Type", "text/plain")
+        return py.encode()
+    if isinstance(py, (bytes, bytearray, memoryview)):
+        # A FILE'S BYTES, byte for byte. The program names the type (`header "Content-Type" "image/jpeg"`);
+        # with none named, unknown bytes is the truthful description rather than a guess.
+        _header_default(headers, "Content-Type", "application/octet-stream")
+        return bytes(py)
+    kind = ('no value' if py is None else 'a true-or-false value' if isinstance(py, bool)
+            else 'a number' if isinstance(py, (int, float, Decimal)) else 'a %s' % type(py).__name__)
+    # THE FIX IS SHOWN WITH THE PROGRAM'S OWN NAMES: the value as text on the same line, the value inside a
+    # record for JSON, or no body at all. `send_as` is how the caller spells "send this" (`body {}` for a
+    # miohttp call, `Svc.op with {}` for a connector); every form below is verified by running.
+    shown = name or 'amount'  # SILENT-SHAPE-OK: the name shown in the example of the fix, never a value sent
+    send = (send_as or 'body {}').format  # SILENT-SHAPE-OK: how the example spells sending, never what is sent
+    raise _Raise(
+        error_name='outbound_body_kind',
+        message=(f"{what} has a body that is {kind}, and an outside call sends text, a record or list "
+                 f"(as JSON), or a file's bytes. Nothing was sent: an empty request would have stood in "
+                 f"for the value."),
+        line=line,
+        hint=(f"To send it as text, cast it where it is sent: `{send(shown + ' as.text')}`.\n"
+              f"    To send it as JSON, build the body as a record and send that:\n"
+              f"        create payload\n"
+              f"            {shown.split('.')[-1]} {shown}\n"
+              f"        create: done\n"
+              f"    then `{send('payload')}`.\n"
+              f"    To send no body at all (an empty request), leave out the line that names one."))
 
 
 def _header_text(value, name, owner):
@@ -8010,8 +8117,8 @@ class PostgresRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRunti
         except ImportError:
             raise RuntimeError(
                 "PostgreSQL driver not installed.\n"
-                "Add to requirements.txt: psycopg2-binary>=2.9.0\n"
-                "Or run: pip install psycopg2-binary"
+                "Add to requirements.txt: psycopg2-binary>=2.9.0,<3.0.0\n"
+                "Or run: pip install \"mohio[postgres]\""
             )
         except Exception as e:
             raise RuntimeError(f"PostgreSQL connection failed: {e}\n"
@@ -9407,8 +9514,8 @@ class MySQLRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRuntime)
         except ImportError:
             raise RuntimeError(
                 "MySQL driver not installed.\n"
-                "Add to requirements.txt: pymysql>=1.1.0\n"
-                "Or run: pip install pymysql"
+                "Add to requirements.txt: pymysql>=1.1.0,<2.0.0\n"
+                "Or run: pip install \"mohio[mysql]\""
             )
         except Exception as e:
             raise RuntimeError(f"MySQL connection failed: {e}\n"
@@ -10401,8 +10508,8 @@ class MongoRuntime(_QueryableRuntime):
         except ImportError:
             raise RuntimeError(
                 "MongoDB driver not installed.\n"
-                "Add to requirements.txt: pymongo>=4.0.0\n"
-                "Or run: pip install pymongo"
+                "Add to requirements.txt: pymongo>=4.0.0,<5.0.0\n"
+                "Or run: pip install \"mohio[mongo]\""
             )
         except Exception as e:
             raise RuntimeError(f"MongoDB connection failed: {e}\n"
@@ -11602,7 +11709,7 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
             raise RuntimeError(
                 "Oracle driver not installed.\n"
                 "    Add the optional dependency: pip install \"mohio[oracle]\" "
-                "(or pip install oracledb>=2.0.0).\n"
+                "(or pip install \"oracledb>=26.0.0,<27.0.0\").\n"
                 "    Thin mode needs no Oracle Client libraries.")
         self._oracledb = oracledb
         user, password, dsn = self._parse_url(url)
@@ -12179,7 +12286,10 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
             raise RuntimeError(
                 f"Could not build the schema for table '{table}'.\n"
                 f"  columns: {', '.join(columns)}\n"
-                f"  database said: {e}") from e
+                f"  database said: {e}\n"
+                f"If the table already exists with a different shape, its schema and this "
+                f"program disagree. Mohio will widen a table, but it will not redefine a "
+                f"key or a type that is already there.") from e
         finally:
             cur.close()
 
@@ -12690,26 +12800,42 @@ class MockAiRuntime:
         self._chains[chain_name] = chain
         return chain
 
-    def resolve_chain(self, chain_name):
+    def resolve_chain(self, chain_name, ping=True):
         """Mock resolution: no live pinging; the first provider is the active one."""
         return self._chains.get(chain_name)
 
+    def _refuse_unregistered(self, chain_name, kind):
+        """`ai.create ... using <chain>` for a chain nothing declared refuses on the mock too, in the
+        real runtime's words, so a program that names a chain it never declared does not run clean
+        in development and fail in production (the same rule decide follows below)."""
+        if not chain_name or chain_name in self._chains:
+            return
+        from mohio_ai import AiProviderError
+        raise AiProviderError(
+            f"ai.connect chain '{chain_name}' is not registered (no ai.connect block declared "
+            f"it) -- ai.create {kind} named it with 'using {chain_name}' but there is nothing "
+            f"to resolve.", stage="call", provider=f"ai.connect chain {chain_name}")
+
     def generate_text(self, goal="", persona="", context="", style="",
-                      model=None, temperature=None, max_tokens=None):
+                      model=None, temperature=None, max_tokens=None, chain_name=None):
         # Deterministic offline generation so program flow (binding, downstream
         # use) is exercisable without a live model. A real runtime replaces this.
+        self._refuse_unregistered(chain_name, 'text')
         g = (goal or "").strip()
         return f"[mock ai.create text] {g}" if g else "[mock ai.create text]"
 
     def generate_image(self, goal="", style="", negative="",
-                       size="1024x1024", model=None):
+                       size="1024x1024", model=None, chain_name=None):
+        self._refuse_unregistered(chain_name, 'image')
         return (f"[mock ai.create image {size}] {goal}".strip())
 
     def generate_video(self, goal="", style="", duration=None,
-                       size=None, model=None):
+                       size=None, model=None, chain_name=None):
+        self._refuse_unregistered(chain_name, 'video')
         return (f"[mock ai.create video] {goal}".strip())
 
-    def generate_audio(self, goal="", **kw):
+    def generate_audio(self, goal="", chain_name=None, **kw):
+        self._refuse_unregistered(chain_name, 'audio')
         return (f"[mock ai.create audio] {goal}".strip())
 
     def decide(self, name, inputs, threshold=0.85,
@@ -17003,6 +17129,40 @@ class MohioInterpreter:
         return ('mohio:field:v2|%s|%s|%s' % (str(table), str(column).split('.')[-1],
                                              MohioInterpreter._row_key_text(row_key))).encode('utf-8')
 
+    @staticmethod
+    def _object_key_text(key):
+        """A stored object's name as the binding reads it: forward slashes, no leading or trailing one,
+        so the name a reader passes and the name the writer minted compare as one."""
+        return str(key or '').replace('\\', '/').strip('/')
+
+    @staticmethod
+    def _object_aad(key, zone=None, tenant=None):
+        """The associated data a v2 OBJECT body is bound to (CF-SEC-FILE-001, RULED by Ron 2026-12-07): the
+        object's key, the declared area it lives in (its NAME, never the bucket, so a restore into another
+        bucket still opens it) and the tenant it was written for, where one is declared. A body copied
+        under another key, into another area or for another tenant no longer verifies, and refuses. The
+        domain prefix differs from a field's, so a field value can never open as an object or the reverse.
+        A missing key is refused here: nothing is sealed or opened for an object with no name."""
+        k = MohioInterpreter._object_key_text(key)
+        if not k:
+            raise _Raise(error_name='encryption.cannot_decrypt',
+                         message="A sealed file was handled without its name, so it cannot be bound or "
+                                 "checked, and it was not sealed or opened.",
+                         hint="Read or write the file by its key (for example `miofile.read doc.file`).")
+        return ('mohio:object:v2|%s|%s|%s' % (zone or '', tenant or '', k)).encode('utf-8')
+
+    # A PROTECTED UPLOAD'S KEY SAYS SO (CF-SEC-FILE-001). Whether a file must be sealed cannot be read from
+    # its bytes, because whoever can replace the bytes controls them. The key is minted by Mohio and held
+    # in the database row, itself sealed to that row, so the expectation travels in the name: a protected
+    # upload is `<32 hex>.sealed[.<ext>]`. A key with the mark that finds plain content refuses; any other
+    # key keeps today's passthrough, so an ordinary unprotected file reads as it always did.
+    _PROTECTED_KEY_MARK = '.sealed'
+    _PROTECTED_KEY_RE = re.compile(r'^[0-9a-f]{32}\.sealed(?:\.[a-z0-9]{1,10})?$')
+
+    @classmethod
+    def _key_is_protected(cls, key):
+        return bool(cls._PROTECTED_KEY_RE.match(cls._object_key_text(key).rsplit('/', 1)[-1]))
+
     def _encrypt_field(self, value, key, aad=None):
         """Seal one value. With `aad` (a field's place, _field_aad) it is v2, bound to that place:
         every protected field write passes one. Without it, v1, which only non-field bodies use
@@ -17471,6 +17631,92 @@ class MohioInterpreter:
             self._register_pending_write(db, None)   # entries that seal nothing: a declared type
         # The first-touch check is answered afresh for the columns just protected.
         db.__dict__.pop('_mohio_protected_ok', None)
+        return report
+
+    # A key Mohio minted for an upload before the protected mark existed: 32 hex characters and an extension.
+    _LEGACY_UPLOAD_KEY_RE = re.compile(r'^[0-9a-f]{32}(?:\.[a-z0-9]{1,10})?$')
+
+    def migrate_protect_uploads(self, dry_run=False):
+        """`mio migrate protect`, its upload half (T1-ENCRYPTION-V1-UPGRADE, folded into CF-SEC-FILE-001 by
+        Ron 2026-12-07): every protected upload a row still names by a legacy key is re-sealed bound to its
+        object, under a key that carries the protected mark, and the row is pointed at it.
+
+        ONE OBJECT AT A TIME, AND NEVER UNLABELED. For each one: the old body is opened (a legacy `enc:v1:`
+        seal, or plain content stored before uploads were sealed); sealed `enc:v2:` for the new key and
+        written; READ BACK and opened under that key before anything points at it; the row's reference is
+        then rewritten through the field seal, one row per commit; and only then is the old object removed.
+        At every moment the file is readable under the key its row names and is sealed, so a crash at any
+        step leaves either the old labeled object still named, or the new bound one; a rerun finishes the
+        rest. Lazy re-sealing on read was ruled out for exactly the window it would open. Nothing is written
+        on a dry run. Returns one report row per protected field that names uploads."""
+        db = getattr(self, '_db', None)
+        enc_key = self._encryption_key()
+        if db is None or enc_key is None:
+            return []                      # migrate_protect has already refused both, naming them
+        store = self._upload_store()
+        zone = self._upload_zone()
+        pairs = sorted((t, f) for (t, f), kinds in self.classification.identities()
+                       if t and 'encrypted' in kinds)
+        report = []
+        for table, field in pairs:
+            # an audit relation is append-only: pointing its rows at a re-sealed upload is an UPDATE of them
+            self._refuse_audit_write(table, 'mio migrate protect')
+            try:
+                rows = db.find_many(table) or []
+            except Exception:  # SILENT-OK: a table the catalog cannot read was reported by the field half
+                continue
+            todo = []
+            for r in rows:
+                if 'id' not in r or r.get(field) is None:
+                    continue
+                aad = self._field_aad(table, field, r['id'])
+                ref = r[field]
+                ref = self._decrypt_field(ref, enc_key, aad) if self._is_sealed_value(ref) else ref
+                ref = str(ref)
+                if self._LEGACY_UPLOAD_KEY_RE.match(ref) and store.get(ref)[0] is not None:
+                    todo.append((r['id'], ref, aad))
+            if not todo:
+                continue
+            done = 0
+            for rid, old, aad in todo:
+                stem, dot, ext = old.partition('.')
+                new = stem + self._PROTECTED_KEY_MARK + (dot + ext if dot else '')
+                if dry_run:
+                    done += 1
+                    continue
+                body = store.get(old)[0]
+                plain = self._unseal_upload_body(body, *self._object_identity(old, zone, None))
+                sealed = self._seal_upload_body(plain, *self._object_identity(new, zone, None))
+                store.put(new, sealed, content_type="application/octet-stream")
+                # THE NEW OBJECT IS CONFIRMED BEFORE ANYTHING POINTS AT IT (receipts record outcomes).
+                back = store.get(new)[0]
+                try:
+                    same = back is not None and self._unseal_upload_body(
+                        back, *self._object_identity(new, zone, None), expect_sealed=True) == plain
+                    why = '' if same else ('it is missing' if back is None else 'it opened to different content')
+                except _Raise as e:
+                    same, why = False, str(e).split(':', 1)[0]
+                if not same:
+                    raise MohioRuntimeError(
+                        f"mio migrate protect wrote the re-sealed upload {new} for db.{table}.{field} and could "
+                        f"not read it back as the same file ({why}), so db.{table} row {rid} still names {old}, "
+                        f"which is unchanged, so nothing is lost. To fix it, make sure the upload store accepts a write "
+                        f"and hands back the same bytes when read, then run mio migrate protect again.")
+                one_row_txn = getattr(db, 'supports_transactions', True) and not hasattr(db, '_mongo_db')
+                if one_row_txn:
+                    db.begin_transaction()
+                try:
+                    db.update_multi(table, {field: self._encrypt_field(new, enc_key, aad),
+                                            self._bidx_col(field): self._bidx_of(new)}, {'id': rid})
+                    if one_row_txn:
+                        db.commit_transaction()
+                except Exception:
+                    if one_row_txn:
+                        db.rollback_transaction()
+                    raise
+                store.delete(old)
+                done += 1
+            report.append({'table': table, 'field': field, 'uploads': done, 'dry_run': dry_run})
         return report
 
     @staticmethod
@@ -21314,15 +21560,10 @@ class MohioInterpreter:
         body_bytes = None
         if node.payload is not None and method not in ("GET", "HEAD"):
             pv = self._eval(node.payload, ctx)
-            bp = pv.to_python() if isinstance(pv, MohioValue) else pv
-            if isinstance(bp, (dict, list)):
-                # THE ONE CONVERTER (RDC-V6-CONNECT-DECIMAL-JSON): plain json.dumps stopped on any
-                # money value ("Object of type Decimal is not JSON serializable").
-                body_bytes = _json_dumps_exact(bp).encode()
-                _header_default(req_headers, "Content-Type", "application/json")
-            elif isinstance(bp, str):
-                body_bytes = bp.encode()
-                _header_default(req_headers, "Content-Type", "text/plain")
+            body_bytes = _outbound_body(pv, req_headers, f"{node.connector}.{node.operation}",
+                                        line=getattr(node, 'line', None),
+                                        name=_value_source_name(node.payload),
+                                        send_as=f"{node.connector}.{node.operation} with {{}}")
             self._egress_refuse('connector', 
                 f"{node.connector}.{node.operation}", url,
                 [('its payload', pv), ('its payload', body_bytes.decode('utf-8', errors='replace')
@@ -21462,29 +21703,35 @@ class MohioInterpreter:
         _op_timeout = op.get('timeout') if isinstance(op, dict) else None
         call_timeout = float(_op_timeout or conn.get('timeout') or 30)
         last_exc = None
+        _dup_key = None           # a key the answer named twice (C03): refused once the outcome is recorded
         _not_retried = False      # a declared retry withheld because the request may have left
         for _attempt in range(1, attempts + 1):
             try:
                 req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
                 with _http_open(req, call_timeout, method, url) as resp:   # SSRF: no auto-redirect (S9)
                     status   = resp.status
-                    raw_body = resp.read().decode("utf-8", errors="replace")
-                    try:    parsed = _json.loads(raw_body, parse_float=Decimal)   # exact numbers
-                    except: parsed = raw_body
-                    result = {"status": status, "ok": 200 <= status < 300,
+                    # THE ANSWER AS IT ARRIVED (C04): `bytes` is the evidence a signature over the answer
+                    # is checked against; `body` is its text for reading. JSON is parsed from the bytes,
+                    # so a value is never read through a replaced character.
+                    raw_answer = resp.read()
+                    raw_body = raw_answer.decode("utf-8", errors="replace")
+                    parsed, _dup_key = _answer_json(raw_answer, fallback=raw_body)
+                    result = {"status": status, "ok": 200 <= status < 300, "bytes": raw_answer,
                               "body": raw_body, "json": parsed, "headers": dict(resp.headers)}
                     if self.verbose: print(f"  [mioconnect] → {status}")
                     _cc_done(status)
                 last_exc = None
                 break
             except urllib.error.HTTPError as e:
-                raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+                raw_answer = e.read() if e.fp else b""
+                raw = raw_answer.decode("utf-8", errors="replace")
                 # PARSE THE ERROR BODY TOO (ruled 2026): every real service explains a refusal with a
                 # JSON body, so `result.json.error` must read the same way whether the answer was yes
                 # or no. `ok` stays False -- a parsed error body is still an error, never a success.
-                try:              _err_json = _json.loads(raw)
-                except Exception: _err_json = raw   # a non-JSON error body is the raw string, not a crash
-                result = {"status": e.code, "ok": False, "body": raw, "json": _err_json, "headers": {}, "error": str(e)}
+                # A non-JSON error body is the raw string, not a crash. Its bytes are kept too (C04).
+                _err_json, _dup_key = _answer_json(raw_answer, exact=False, fallback=raw)
+                result = {"status": e.code, "ok": False, "bytes": raw_answer, "body": raw, "json": _err_json,
+                          "headers": {}, "error": str(e)}
                 _cc_done(e.code, _error=e)     # an answer arrived: the request left
                 last_exc = None
                 break
@@ -21520,13 +21767,15 @@ class MohioInterpreter:
             _st = 0 if last_exc is not None else int(result.get('status') or 0)
             _recog = True
             if last_exc is None and 200 <= _st < 300:
-                _recog = self._outbound_body_recognized(op, result.get('json'), ctx)
+                # An answer naming a key twice cannot be read one way, so what the service did is unknown.
+                _recog = _dup_key is None and self._outbound_body_recognized(op, result.get('json'), ctx)
             _outcome = _classify_outcome(_st, _recog, last_exc,
                                          last_exc is not None and _request_never_left(last_exc))
             self._outbound_finish(_attempt_key, _outcome)
             if _outcome == 'unknown':
                 _why = (f"the request may have arrived, then {last_exc}" if last_exc is not None
                         else f"it answered {_st}" if _st >= 500
+                        else f"it answered {_st} with the key \"{_dup_key}\" named twice" if _dup_key is not None
                         else f"it answered {_st} with a body the operation does not recognize")
                 self._outbound_stop(f"{node.connector}.{node.operation}", _attempt_key, _why, ctx)
 
@@ -21568,6 +21817,9 @@ class MohioInterpreter:
             # Carried so a `try ... up to N times` around this call does not send it again either.
             _refusal.may_have_sent = not _request_never_left(last_exc)
             raise _refusal
+
+        if _dup_key is not None:
+            raise _repeated_key_refusal(f"{node.connector}.{node.operation}", _dup_key, getattr(node, 'line', None))
 
         for h in conn.get('handlers') or []:
             if isinstance(h, OnSuccess):
@@ -21733,7 +21985,7 @@ class MohioInterpreter:
                                   or (pth and l.path and _norm(l.path) == _norm(pth)))),
                             None)
                 if view is not None:
-                    _resp = self._exec_request_listener(view, ctx, req)
+                    _resp = self._rerender_view(view, new_listener, ctx, req, errs)
                     # The GET view renders at 200; this is a FAILED-post re-render, so the status is
                     # 422. Override it while keeping the rendered body, content type and any cookies --
                     # the page is right, only the GET view's success status is wrong for this use.
@@ -21985,7 +22237,10 @@ class MohioInterpreter:
             items = val
             if isinstance(val, str):
                 try:
-                    items = _json.loads(val)
+                    items = strict_json_loads(val)
+                except DuplicateJSONKey as _d:
+                    return None, (f"{disp} names the key \"{_d.key}\" twice in one JSON object. A repeated "
+                                  f"key is ambiguous, so it is refused; send it once.")
                 except ValueError:
                     items = [val]
             if not isinstance(items, list):
@@ -22115,7 +22370,10 @@ class MohioInterpreter:
             if isinstance(val, (dict, list)):
                 return MohioValue(val, 'shape' if isinstance(val, dict) else 'list'), None
             try:
-                got = _json.loads(str(val))
+                got = strict_json_loads(str(val))
+            except DuplicateJSONKey as _d:
+                return None, (f"{disp} names the key \"{_d.key}\" twice in one JSON object. A repeated key "
+                              f"is ambiguous, so it is refused; send it once.")
             except ValueError:
                 return None, f"{disp} must be JSON: an object, a list, or a single JSON value."
             return MohioValue(got, 'shape' if isinstance(got, dict) else
@@ -22233,7 +22491,7 @@ class MohioInterpreter:
         return out
 
     @staticmethod
-    def _text_kind_refusal(p, val):
+    def _text_kind_refusal(p, val, sent="the request sent"):
         """M072 (RULED by Ron 2026-12-01): a field declared text takes text, the same kind guard a number
         field already has. A JSON number, true or false, a list or a group of fields is refused, never
         turned into its digits, so an API can tell `"100"` from `100`. Language-level, no sector needed;
@@ -22250,13 +22508,13 @@ class MohioInterpreter:
         else:
             kind, sample = 'a %s value' % type(val).__name__, None
         if sample is None:
-            return (f"{name} is declared as text, but the request sent {kind}. Send one text value, "
+            return (f"{name} is declared as text, but {sent} {kind}. Send one text value, "
                     f"in quotes, or declare {name} as a list or as json if it carries more than one.")
         # Reached only for true or false and a number (the other kinds returned above).
         shown = str(val).lower() if isinstance(val, bool) else str(val)
         decl = ('boolean' if isinstance(val, bool)
                 else 'int' if Decimal(str(val)) == Decimal(str(val)).to_integral_value() else 'dec')
-        return (f"{name} is declared as text, but the request sent {kind} ({shown}). Send it as text, "
+        return (f"{name} is declared as text, but {sent} {kind} ({shown}). Send it as text, "
                 f"in quotes: {sample}. To accept {kind} here, declare {name} as {decl} and write "
                 f"`{name} as.text` where you need its text.")
 
@@ -22378,7 +22636,12 @@ class MohioInterpreter:
             if req.get('_trap') not in (None, ''):
                 return {'status': 400, 'body': 'Submission rejected.',
                         'content_type': 'text/plain'}
-            if not self._verify_csrf(req.get('_csrf'), scoped_attr(exec_ctx, '_session_id')):
+            # A SIGNED POST PROVES ITS SENDER (2026-12-08). The form token stops another site riding a
+            # browser's session; a handler that declares `verify signature` and has reached this line has
+            # already proven the sender by the shared secret, which a browser form cannot carry. It refused
+            # every signed form or upload delivery with 403 here, right after the signature verified.
+            _signed = self._find_verify_signature_decl(node) is not None
+            if not _signed and not self._verify_csrf(req.get('_csrf'), scoped_attr(exec_ctx, '_session_id')):
                 return {'status': 403,
                         'body': 'Invalid or expired form token. Please reload and try again.',
                         'content_type': 'text/plain'}
@@ -22593,14 +22856,31 @@ class MohioInterpreter:
     # when/otherwise, try/on.failure/on.success/always/catch, repeat/loop/while/each,
     # section, purpose, ...) -- a hand-picked list is exactly the kind of enumeration this
     # project's own sibling-sweep discipline warns will miss the next block type added.
-    _GET_UNSAFE_WRITE_TYPES = (SaveBlock, SaveOrUpdateBlock, SaveAllBlock, UpdateBlock, RemoveBlock)
+    # THE WHOLE WRITE FAMILY (C-58 sibling, 2026-12-06): this was a list of five verbs, which missed
+    # `modify`, `remove.all` and a raw `sql` statement that writes, which ran on every GET (check already
+    # refused the first two). A `flow` is not one here: its section form reshapes a value and
+    # writes nothing, so refusing it on a GET would refuse a read.
+    def _is_write_node(self, node):
+        tn = type(node).__name__
+        if tn in self._WRITE_NODE_NAMES and tn != 'FlowStmt':
+            return True
+        return tn == 'SqlBlock' and any(
+            s.strip().split(None, 1)[0].lower() in self._SQL_WRITE_WORDS
+            for s in str(getattr(node, 'sql', '') or '').split(';') if s.strip())
+
+    @staticmethod
+    def _write_word(write):
+        tn = type(write).__name__
+        return {'SaveOrUpdateBlock': 'save or update', 'SaveAllBlock': 'save.all',
+                'RemoveAllBlock': 'remove.all', 'SqlBlock': 'sql'}.get(
+            tn, tn.replace('Block', '').lower())
 
     def _find_write_in_body(self, body):
         seen = set()
         def walk(node):
             if node is None:
                 return None
-            if isinstance(node, self._GET_UNSAFE_WRITE_TYPES):
+            if isinstance(node, Node) and self._is_write_node(node):
                 return node
             if isinstance(node, list):
                 for item in node:
@@ -22624,9 +22904,97 @@ class MohioInterpreter:
         if write is not None:
             raise MohioRuntimeError(
                 f"a '{route_kind}' block (GET-only route) contains a "
-                f"{type(write).__name__.replace('Block', '').lower()} statement at line "
+                f"{self._write_word(write)} statement at line "
                 f"{write.line} -- GET must be safe/idempotent, a write must never execute "
                 f"on it. Move the write into a `listen for sh.X` (POST) handler instead.")
+
+    def _find_task_write(self, body, ctx):
+        """(task, write) for the first write a body reaches through a task it calls, followed
+        transitively, each task once; None when it reaches none. `task` is the name the body
+        calls. The writes are the whole family the request transaction counts (_WRITE_NODE_NAMES,
+        and a raw `sql` statement that writes). The answer is kept per body, as the write profile
+        is (_handler_write_profile): a body does not change while served, and each task it reached
+        is checked still to be the same task before the answer is reused."""
+        cache = self.__dict__.setdefault('_task_write_answers', {})
+        entry = cache.get(id(body))
+        if (entry is not None and entry[0] is body and ctx is not None
+                and all(ctx.get_task(_n) is _t for _n, _t in entry[1])):
+            return entry[2]
+        from mohio_dc import is_dataclass as _isdc, fields as _flds
+        seen = set()
+        reached = {}
+
+        def first_write(x):
+            if x is None or isinstance(x, (str, int, float, bool)):
+                return None
+            if isinstance(x, (list, tuple)):
+                for c in x:
+                    hit = first_write(c)
+                    if hit is not None:
+                        return hit
+                return None
+            if not _isdc(x):
+                return None
+            if self._is_write_node(x):
+                return x
+            if type(x).__name__ == 'RunBlock':
+                hit = in_task(str(getattr(x, 'task_name', '') or ''))
+                if hit is not None:
+                    return hit
+            for fld in _flds(x):
+                hit = first_write(getattr(x, fld.name, None))
+                if hit is not None:
+                    return hit
+            return None
+
+        def in_task(name):
+            if not name or name in seen or ctx is None:
+                return None
+            seen.add(name)
+            task = ctx.get_task(name)
+            reached[name] = task
+            return first_write(getattr(task, 'body', None)) if task is not None else None
+
+        def calls(x):
+            if x is None or isinstance(x, (str, int, float, bool)):
+                return None
+            if isinstance(x, (list, tuple)):
+                for c in x:
+                    hit = calls(c)
+                    if hit is not None:
+                        return hit
+                return None
+            if not _isdc(x):
+                return None
+            if type(x).__name__ == 'RunBlock':
+                name = str(getattr(x, 'task_name', '') or '')
+                write = in_task(name)
+                if write is not None:
+                    return name, write
+            for fld in _flds(x):
+                hit = calls(getattr(x, fld.name, None))
+                if hit is not None:
+                    return hit
+            return None
+
+        answer = calls(body)
+        if ctx is not None:
+            cache[id(body)] = (body, tuple(reached.items()), answer)   # holds body, so its id stays its own
+        return answer
+
+    def _refuse_task_write_on_get(self, body, ctx, route_kind):
+        """A GET RUNS NO WRITE THROUGH A TASK EITHER (C-58 sibling, 2026-12-06). The refusal above
+        reads the route's own body, so a `request for` that called a task with a `save` in it wrote
+        on every GET with check green, and on the re-render of every refused POST to its path: a
+        submission refused at 422 still wrote. The task is followed, transitively."""
+        hit = self._find_task_write(body, ctx)
+        if hit is not None:
+            task, write = hit
+            raise MohioRuntimeError(
+                f"a '{route_kind}' block (GET-only route) calls task `{task}`, which reaches a "
+                f"{self._write_word(write)} statement at line {write.line} -- GET must be safe/idempotent, a write "
+                f"must never execute on it, and a task it calls is part of it. Move the write into "
+                f"a `listen for sh.X` (POST) handler instead.")
 
     def _bind_omitted_optionals(self, ctx, shape_name, shape_var, allowed, data):
         """AN OPTIONAL FIELD THE CALLER DID NOT SEND READS AS EMPTY (OR-5 sibling), in all three spellings:
@@ -22642,6 +23010,49 @@ class MohioInterpreter:
         for _ofn in (allowed or ()):
             if _ofn not in data:
                 ctx.set(_ofn, _mark_request_field(MohioValue(None, 'null'), _ofn, shape_var))
+
+    def _rerender_view(self, view, post, ctx, req, errs):
+        """THE RE-RENDER OF A REFUSED POST RUNS ITS VIEW ON THE POST'S OWN CONTRACT (C-58, RBT-041).
+
+        A browser POST that fails its shape is answered by running the GET view at its path with the
+        POST's request, so the page comes back with the typed values kept. The view used to get the
+        whole POST request, so it read fields its POST never declared and values the POST had just
+        refused. MEASURED on 6.0.5.1 and on 6.0.5.6 through `mio serve`: a view matching its rows on
+        `request.key`, a query field the POST does not carry, answered every refused POST 500 ("'key'
+        is not a field on 'request'"), and a field sent with the POST but declared only on the view
+        (`page=zz`) reached the view's `int` field unchecked.
+
+        The contract, for every spelling the view can read (its shape, `request.<name>`, bare name):
+        the view sees only the fields the POST's shape declares, minus those the POST refused, and of
+        those only what its own shape accepts (_exec_request_listener). A read of anything else means
+        the view cannot render for this request, as does any failure it meets running on that reduced
+        request, and the refusal is then answered with the form alone, still 422. A refusal is never a
+        500 because of the page it is shown on. The form's own values stay what the caller typed
+        (_render_form_directive), so they can be corrected. A `give back` the view makes on purpose is
+        still its own answer."""
+        post_shape = ctx.get_shape(post.shape)
+        declared = {str(getattr(f, 'name', '')) for f in
+                    (_shape_all_fields(post_shape) if post_shape is not None else ())}
+        keep = {k for k in declared if k not in errs}
+        self._unbind_request_fields(ctx, [k for k in req if not str(k).startswith('_') and k not in keep])
+        if ctx.exists('request'):
+            _rq = ctx.get('request')
+            _rqd = _rq.to_python() if isinstance(_rq, MohioValue) else _rq
+            if isinstance(_rqd, dict):
+                ctx.set('request', MohioValue({k: v for k, v in _rqd.items() if k in keep or k == 'cookie'},
+                                              'shape'))
+        self._rerender_form_values = (post.shape, {k: v for k, v in req.items() if k in declared})
+        try:
+            return self._exec_request_listener(
+                view, ctx, {k: v for k, v in req.items() if str(k).startswith('_') or k in keep})
+        except (_Halt, _Jump, _Stop, _Skip):
+            raise
+        except Exception as exc:
+            print(f"  [mohio.rerender] the page `request for sh.{view.shape}` could not be shown with the "
+                  f"refused POST's values ({exc}); the form alone answered the refusal, at 422.", flush=True)
+            return {'_view_cannot_render': True}
+        finally:
+            self._rerender_form_values = None
 
     def _exec_request_listener(self, node, ctx, req):
         # Webhook signature verification runs FIRST here too, the same guarantee
@@ -22663,6 +23074,7 @@ class MohioInterpreter:
         self._run_leading_requires(node.body, ctx)
 
         self._refuse_write_on_get(node.body, 'request for')
+        self._refuse_task_write_on_get(node.body, ctx, 'request for')
         child = ctx.child()
         child._handler_label = f"{str(req.get('_method', 'GET')).upper()} {req.get('_path') or ''}".strip()
         # The request's id, in the handler's own scope. `request for` is the route form a served
@@ -22755,6 +23167,26 @@ class MohioInterpreter:
                     _rqd = _rq.to_python() if isinstance(_rq, MohioValue) else _rq
                     _probe.set('request', MohioValue(dict(_rqd) if isinstance(_rqd, dict) else {}, 'shape'))
                 _perrs, _ = self._validate_and_coerce_shape(_get_shape, shape_var, _probe)
+                _refused = (set(_perrs) if isinstance(_perrs, dict) else
+                            {e.get('field') for e in (_perrs or []) if isinstance(e, dict)})
+                if getattr(self, '_form_errors', None) and _refused:
+                    # A RE-RENDER BINDS NOTHING ITS VIEW'S SHAPE REFUSES (C-58, _rerender_view). A bare
+                    # GET carries no values, so it had nothing to refuse; a re-render carries the POST's,
+                    # and one its view declares differently (an `int` the POST sent as text) was read as
+                    # sent. It is taken out of every spelling, so a read of it is a read of a missing
+                    # field and the form alone answers.
+                    _bv = child.get(shape_var)
+                    _bvd = _bv.to_python() if isinstance(_bv, MohioValue) else _bv
+                    if isinstance(_bvd, dict):
+                        child.set(shape_var, MohioValue({k: v for k, v in _bvd.items() if k not in _refused},
+                                                        'shape'))
+                    self._unbind_request_fields(child, _refused)
+                    if child.exists('request'):
+                        _rqr = child.get('request')
+                        _rqrd = _rqr.to_python() if isinstance(_rqr, MohioValue) else _rqr
+                        if isinstance(_rqrd, dict):
+                            child.set('request', MohioValue(
+                                {k: v for k, v in _rqrd.items() if k not in _refused}, 'shape'))
                 _mark = {'declared': {str(getattr(f, 'name', '')) for f in _shape_all_fields(_get_shape)},
                          'missing': set(_perrs.keys()) if isinstance(_perrs, dict) else
                                     {e.get('field') for e in (_perrs or []) if isinstance(e, dict)},
@@ -37191,8 +37623,25 @@ message=(f"Raw sql cannot run on this connection: "
     def _validate_type(self, fname, value, type_name):
         """Return None if value matches the type, else a clear error message."""
         t = (type_name or 'any').strip().lower()
+        # THE KIND BEFORE THE TEXT (C01, the miovalidate sibling of M072). Every check below reads
+        # `str(value)`, so a number checked `as text` was its digits and passed, and a list holding one
+        # address passed `as email`. The value's own kind is asked first, the guarantee M072 gave a shape
+        # field on the HTTP path: text takes only text, and a single-value check never takes a list, a
+        # group of fields, or true or false where a number is asked for.
+        if t in ('text', 'string') and not isinstance(value, str):
+            return self._text_kind_refusal({'name': fname}, value, sent="it holds")
+        if t in ('integer', 'int', 'number', 'decimal', 'float', 'boolean', 'bool', 'email', 'url', 'uuid',
+                 'date') and isinstance(value, (list, dict)):
+            return (f"{fname} is checked as {t}, but it holds "
+                    f"{'a list' if isinstance(value, list) else 'a group of fields'}. Send one {t} value.")
+        if t in ('integer', 'int', 'number', 'decimal', 'float') and isinstance(value, bool):
+            return f"{fname} is checked as {t}, but it holds true or false. Send a number."
+        if t in ('email', 'url', 'uuid') and not isinstance(value, str):
+            _held = ('true or false' if isinstance(value, bool)
+                     else 'a number' if isinstance(value, (int, float, Decimal)) else 'a value that is not text')
+            return f"{fname} is checked as {t}, but it holds {_held}. Send it as text, in quotes."
         s = str(value)
-        if t in ('', 'any', 'text', 'string', 'json', 'list', 'map',
+        if t in ('', 'any', 'json', 'list', 'map',
                  'base64', 'image', 'audio', 'video', 'pdf', 'datetime', 'time'):
             return None  # accepted as-is (not a simple-format check here)
         if t in ('integer', 'int'):
@@ -38722,6 +39171,14 @@ message=(f"Raw sql cannot run on this connection: "
                        'create_to_db': 'to db.<table>', 'create_to_path': 'to <path>',
                        'create_as_shape': 'as sh.<Shape>'}
 
+    @staticmethod
+    def _media_chain(ai, chain):
+        """Settle the active entry of a media chain BEFORE the protected-data check, so that check
+        sees where the call will go. No test call: the ping is a chat completion, which an image,
+        video or speech model cannot answer."""
+        if chain and ai is not None and hasattr(ai, 'resolve_chain'):
+            ai.resolve_chain(chain, ping=False)
+
     def _exec_AiCreateStmt(self, node, ctx):
         # Generate content (text/image/video/audio) and bind it to the `as` alias.
         ai = getattr(self, 'ai', None)
@@ -38733,9 +39190,15 @@ message=(f"Raw sql cannot run on this connection: "
         _unbuilt = [self._CREATE_UNBUILT[str(getattr(b, 'data', ''))] for b in (node.body or [])
                     if str(getattr(b, 'data', '')) in self._CREATE_UNBUILT]
         _unbuilt += ['weigh' for b in (node.body or []) if isinstance(b, WeighClause)]
-        # `using NAME` on ai.create: no chain routing is built for generation, and the line used to
-        # become a prompt hint while the request went to the default provider (2026-10-09).
-        _unbuilt += ['using' for k in (getattr(node, 'attrs', None) or {}) if str(k) == 'using']
+        # A CLAUSE ITS KIND NEVER APPLIES REFUSES, never rides along unread (2026-12-06): seed,
+        # strength, a source image, persona on an image, limits on media and the rest. Raised before the
+        # generation and outside its on.failure: it is a mistake in the program, not a provider outage.
+        from mohio_reachability import ai_create_unapplied
+        _unapplied = ai_create_unapplied(node)
+        if _unapplied:
+            # DEFER-CHECK-MIRRORED: scan_ai_create_unbuilt_clauses refuses the same clauses at check.
+            raise _Raise(error_name='not_applied', message=_unapplied[0][1],
+                         line=getattr(node, 'line', None))
         if _unbuilt:
             # DEFER-CHECK-MIRRORED: scan_ai_create_unbuilt_clauses refuses these clauses at check.
             raise _Raise(
@@ -38770,6 +39233,21 @@ message=(f"Raw sql cannot run on this connection: "
         temp     = (float(node.temperature)
                     if getattr(node, 'temperature', None) is not None else None)
         dur      = getattr(node, 'duration', None)
+        # `using NAME` IS THE ONLY PLACE THIS GENERATION MAY GO (built 2026-12-05, the 2026-10-09
+        # ruling for the other ai.* blocks): the chain's active provider, with that provider's key,
+        # the program's own when it declared one. A model named beside it cannot also decide.
+        _chain = self._ai_using_chain(node)
+        _route = {'chain_name': _chain} if _chain else {}
+        if _chain and model:
+            # DEFER-CHECK-MIRRORED: scan_ai_create_unbuilt_clauses refuses this pairing at check.
+            raise _Raise(
+                error_name='using_and_model',
+                message=(f"ai.create {getattr(node, 'name', '') or alias} names both `using {_chain}` "
+                         f"and `model \"{model}\"`, so it cannot tell which one decides where the "
+                         f"request goes."),
+                line=getattr(node, 'line', None),
+                hint=(f"Name the model inside the chain, `{_chain} model \"{model}\"` under its "
+                      f"`order`, and keep `using {_chain}` on the block."))
 
         result = None
         if ct in ('logic', 'data'):
@@ -38842,8 +39320,10 @@ message=(f"Raw sql cannot run on this connection: "
                         goal = ". ".join(bits) + "."
                     if src_val is not None and not context:
                         context = str(src_val)
+                if _chain and hasattr(ai, 'resolve_chain'):
+                    ai.resolve_chain(_chain)        # a text chain resolves the way ai.decide's does
                 self._egress_refuse('ai', 
-                    f"ai.create {getattr(node, 'name', '') or alias}", self._ai_destination(None, model),
+                    f"ai.create {getattr(node, 'name', '') or alias}", self._ai_destination(_chain, model),
                     [('its goal', goal), ('its persona', persona), ('its context', context),
                      ('its style', style)], node, ai_call=True)
                 # THE DECLARED CEILING IS ENFORCED HERE (Batch 31, item 3). Resolve this call's
@@ -38852,7 +39332,9 @@ message=(f"Raw sql cannot run on this connection: "
                 # overrides MOHIO_AI_MAX_TOKENS there), then refuse a truncated answer rather than
                 # return it as complete.
                 _limits = self._ai_ceiling_for(node, ctx)
-                _mt = self._enforce_ai_precall(_limits, model or (ai and getattr(ai, '_model', None)),
+                _priced = model or (_chain and hasattr(ai, 'chain_model') and ai.chain_model(_chain)) \
+                    or (ai and getattr(ai, '_model', None))
+                _mt = self._enforce_ai_precall(_limits, _priced,
                                                goal, ctx, 'ai.create', getattr(node, 'line', None))
                 # Prefer the result-returning form so a truncated answer can be REFUSED rather than
                 # returned as complete; a runtime that only offers bare `generate_text` (a lighter
@@ -38861,13 +39343,13 @@ message=(f"Raw sql cannot run on this connection: "
                 if hasattr(ai, 'generate_text_result'):
                     _res = ai.generate_text_result(goal=goal, persona=persona, context=context,
                                                    style=style, model=model, temperature=temp,
-                                                   max_tokens=_mt)
+                                                   max_tokens=_mt, **_route)
                     self._refuse_if_truncated(_res, _mt, 'ai.create', ctx, getattr(node, 'line', None))
                     result = _res.text
                 else:
                     result = ai.generate_text(goal=goal, persona=persona, context=context,
                                               style=style, model=model, temperature=temp,
-                                              max_tokens=_mt)
+                                              max_tokens=_mt, **_route)
             elif ct == 'image':
                 if not (ai and hasattr(ai, 'generate_image')):
                     raise MohioRuntimeError(
@@ -38876,11 +39358,15 @@ message=(f"Raw sql cannot run on this connection: "
                         f"key (ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY), or run with "
                         f"MOHIO_AI=mock.",
                         line=getattr(node, 'line', None))
+                self._media_chain(ai, _chain)
                 self._egress_refuse('ai', 
-                    f"ai.create {getattr(node, 'name', '') or alias}", self._ai_destination(None, model),
+                    f"ai.create {getattr(node, 'name', '') or alias}", self._ai_destination(_chain, model),
                     [('its goal', goal), ('its style', style), ('its negative', negative)], node, ai_call=True)
+                # `size` goes only when the program wrote it, so a provider that cannot honour a size
+                # refuses it instead of the runtime filling a default it would then drop (2026-12-06).
+                _img_kw = dict(_route, size=size) if size else dict(_route)
                 result = ai.generate_image(goal=goal, style=style, negative=negative,
-                                           size=size or "1024x1024", model=model)
+                                           model=model, **_img_kw)
             elif ct == 'video':
                 if not (ai and hasattr(ai, 'generate_video')):
                     raise MohioRuntimeError(
@@ -38889,18 +39375,20 @@ message=(f"Raw sql cannot run on this connection: "
                         f"key (ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY), or run with "
                         f"MOHIO_AI=mock.",
                         line=getattr(node, 'line', None))
+                self._media_chain(ai, _chain)
                 self._egress_refuse('ai', 
-                    f"ai.create {getattr(node, 'name', '') or alias}", self._ai_destination(None, model),
+                    f"ai.create {getattr(node, 'name', '') or alias}", self._ai_destination(_chain, model),
                     [('its goal', goal), ('its style', style), ('its negative', negative)], node, ai_call=True)
                 result = ai.generate_video(goal=goal, style=style,
-                                           duration=dur, size=size or None, model=model)
+                                           duration=dur, size=size or None, model=model, **_route)
             elif ct == 'audio':
                 if ai and hasattr(ai, 'generate_audio'):
+                    self._media_chain(ai, _chain)
                     self._egress_refuse('ai', 
-                        f"ai.create {getattr(node, 'name', '') or alias}", self._ai_destination(None, model),
+                        f"ai.create {getattr(node, 'name', '') or alias}", self._ai_destination(_chain, model),
                         [('its goal', goal)], node, ai_call=True)
                     result = ai.generate_audio(goal=goal, voice=getattr(node, 'voice', ''),
-                                               pace=getattr(node, 'pace', None), model=model)
+                                               pace=getattr(node, 'pace', None), model=model, **_route)
                 else:
                     # DEFER-RUNTIME-ONLY: only reached under a real provider adapter that lacks generate_audio; the default/mock provider HAS it (guarded by hasattr), so it is unreachable from source alone.
                     raise MohioRuntimeError(
@@ -38955,11 +39443,17 @@ message=(f"Raw sql cannot run on this connection: "
         _audit = next((b for b in (getattr(node, 'body', None) or []) if isinstance(b, AiAuditStmt)), None)
         if _audit is not None:
             _what = f"ai.create {getattr(node, 'name', '') or alias}"
+            _answered = ai.last_route() if (ai is not None and hasattr(ai, 'last_route')) else None
             try:
                 self._write_ai_step_record(_audit.log_name, {
                     'event': 'ai.create', 'agent': str(getattr(node, 'name', '') or alias),
                     'modality': ct or 'text',
-                    'model': str(model or (ai and getattr(ai, '_model', None)) or ''),
+                    # WHAT ANSWERED, never what was asked for: the runtime's last route when it
+                    # reports one. This recorded `model or ai._model`, the TEXT default, so an image
+                    # made by the default image model was recorded as made by the text model, and
+                    # a `using` chain's model was never recorded at all (2026-12-05).
+                    'model': str((_answered[1] if _answered else None) or model
+                                 or (ai and getattr(ai, '_model', None)) or ''),
                 }, _what, ctx)
             except _Raise as _rec_err:
                 if getattr(_rec_err, 'error_name', None) not in ('audit_unavailable',
@@ -39583,6 +40077,7 @@ message=(f"Raw sql cannot run on this connection: "
         whose body ends in a `render` block serves that HTML; a `give back` returns
         data/status. Inherits the journey scope via the context chain."""
         self._refuse_write_on_get(page.body, 'page')
+        self._refuse_task_write_on_get(page.body, ctx, 'page')
         child = ctx.child()
         child._current_request = req
         # Expose request fields (and a `request` shape) the same way the request
@@ -40432,51 +40927,55 @@ message=(f"Raw sql cannot run on this connection: "
                     val = getattr(val, part)
                 else:
                     val = '[unknown]'
-            # Sector redaction -- check if field is classified sensitive
-            sector = scoped_attr(ctx, '_sector')
-            if sector:
-                # INTERIM WIRE-UP. `_sensitive_fields` was READ here and ASSIGNED NOWHERE, so this
-                # branch could never fire and `debug.log` of a tagged field wrote the raw value
-                # into the trace under an active sector. Measured before the fix:
-                #
-                #   chart = MohioValue('diagnosis-alpha', 'string')     [phi]  RAW
-                #   card  = MohioValue('4111111111111111', 'string')    [pci]  RAW
-                #
-                # Fed from the EXISTING tag registry rather than a new list, because a second
-                # list of sensitive field names is a second thing to keep in step with the first.
-                # Read live rather than snapshotted at sector activation: a shape declared AFTER
-                # the `sector:` line still classifies its fields, and a snapshot taken at
-                # activation would miss exactly those.
-                #
-                # THIS IS KEYED BY BARE FIELD NAME, which is the Q533 assumption, and it is
-                # deliberately not fixed here: the metasource resolver replaces this lookup and
-                # this is its fifth consumer. Wiring it up now closes a live leak; keying it
-                # correctly happens once, there, for all five.
-                sensitive = set(getattr(ctx, '_sensitive_fields', None) or set())
-                sensitive |= (self._pci_fields or set())
-                sensitive |= (self._phi_fields or set())
-                sensitive |= (self._pii_fields or set())
-                field_name = parts[-1]
-                # A ONE-WORD TARGET IS A VARIABLE, NOT A FIELD (T2-DEBUG-LOG-BARE-NAME-REDACTION, the
-                # R71 rule the read path applies): `debug.log message` omitted a public receipt text
-                # because another table's `message` is tagged. A variable is judged by the class its
-                # value carries; a request field bound as a bare variable keeps its field's rule.
-                _rf = getattr(val, '_request_field', None) if len(parts) == 1 else None
-                if len(parts) == 1 and _rf is None:
-                    if getattr(val, 'data_class', None) in ('phi', 'pci', 'pii'):
-                        return f'[omitted -- {sector} sector field]'
-                elif (_rf[0] if _rf else field_name) in sensitive:
-                    return f'[omitted -- {sector} sector field]'
-            # `never log` IS NOT GATED ON A SECTOR, and that is the difference between it and
-            # the redaction above. The sector rule is a compliance profile deciding for the
-            # program; `never log` is the program saying it about its own field, so it holds
-            # whether or not a profile is active. It is also value-bound: the value keeps the
-            # rule when it is copied, because a secret copied into another variable and logged
-            # from there is the ordinary way one reaches a log.
+            # TAG REDACTION -- A TAG'S PROTECTION IS UNCONDITIONAL (Ron, 2026-12-06). This redaction ran
+            # only under a declared sector, so with no `sector:` line a [phi] / [pci] / [pii] field
+            # reached the log through the egress mask alone, its last four characters kept
+            # (`r.message = ****lpha`), where a sector omitted it whole. The tag is the program
+            # saying the field is protected, the way `never log` is, so it holds with or without a
+            # sector, and a sector adds nothing here.
+            # INTERIM WIRE-UP. `_sensitive_fields` was READ here and ASSIGNED NOWHERE, so this
+            # branch could never fire and `debug.log` of a tagged field wrote the raw value
+            # into the trace under an active sector. Measured before the fix:
+            #
+            #   chart = MohioValue('diagnosis-alpha', 'string')     [phi]  RAW
+            #   card  = MohioValue('4111111111111111', 'string')    [pci]  RAW
+            #
+            # Fed from the EXISTING tag registry rather than a new list, because a second
+            # list of sensitive field names is a second thing to keep in step with the first.
+            # Read live rather than snapshotted at sector activation: a shape declared AFTER
+            # the `sector:` line still classifies its fields, and a snapshot taken at
+            # activation would miss exactly those.
+            #
+            # THIS IS KEYED BY BARE FIELD NAME, which is the Q533 assumption, and it is
+            # deliberately not fixed here: the metasource resolver replaces this lookup and
+            # this is its fifth consumer. Wiring it up now closes a live leak; keying it
+            # correctly happens once, there, for all five.
+            sensitive = set(getattr(ctx, '_sensitive_fields', None) or set())
+            sensitive |= (self._pci_fields or set())
+            sensitive |= (self._phi_fields or set())
+            sensitive |= (self._pii_fields or set())
+            field_name = parts[-1]
+            # A ONE-WORD TARGET IS A VARIABLE, NOT A FIELD (T2-DEBUG-LOG-BARE-NAME-REDACTION, the
+            # R71 rule the read path applies): `debug.log message` omitted a public receipt text
+            # because another table's `message` is tagged. A variable is judged by the class its
+            # value carries; a request field bound as a bare variable keeps its field's rule.
+            _rf = getattr(val, '_request_field', None) if len(parts) == 1 else None
+            if len(parts) == 1 and _rf is None:
+                if getattr(val, 'data_class', None) in ('phi', 'pci', 'pii'):
+                    return f'[omitted -- [{val.data_class}] field]'
+            elif (_rf[0] if _rf else field_name) in sensitive:
+                _fn = _rf[0] if _rf else field_name
+                _cls = next((c for c, s in (('phi', self._phi_fields), ('pci', self._pci_fields),
+                                            ('pii', self._pii_fields)) if _fn in (s or ())), None)
+                return f'[omitted -- [{_cls}] field]' if _cls else '[omitted -- tagged field]'
+            # `never log` IS NOT GATED ON A SECTOR either: it is the program saying it about its own
+            # field, so it holds whether or not a profile is active. It is also value-bound: the
+            # value keeps the rule when it is copied, because a secret copied into another variable
+            # and logged from there is the ordinary way one reaches a log.
             _fld = parts[-1] if parts else None
             if len(parts) == 1:
                 # A one-word target is a variable: its value's own rule below decides, unless it is a
-                # request field bound bare, which keeps that field's name (as the sector rule above).
+                # request field bound bare, which keeps that field's name (as the tag rule above).
                 _fld = (getattr(val, '_request_field', None) or (None,))[0]
             if ((_fld and (_fld in (self._never_log_fields or set())
                            or self.classification.has(_fld, 'never_log')))
@@ -41181,10 +41680,6 @@ message=(f"Raw sql cannot run on this connection: "
                            template_name=tpl_name, injects=list(node.injects or []),
                            line=node.line)
         return self._exec_MiomailStmt(mail, ctx)
-    # Sectors that raise the default 8-place cap for a bare `as.dec`. A sector
-    # profile can register a higher precision here; science is the first.
-    _SECTOR_DECIMAL_CAPS = {"science": 15}
-
     # Currency MVP: USD/CAD/EUR/GBP. Each is a dec.2 precision contract plus a display format.
     # The stored value is a number (rounded half-up to 2 places); the format is applied only when
     # the value is rendered to a string. thousands/decimal are the separators; symbol_before puts
@@ -41623,18 +42118,6 @@ message=(f"Raw sql cannot run on this connection: "
         if d.as_tuple().exponent >= -p:
             return d                                       # already within the cap: never padded
         return d.quantize(q, rounding=ROUND_DOWN)          # exact, never back through a float
-
-    def _decimal_cap(self, ctx):
-        """Max decimal places for a bare `as.dec` / `as.decimal` (no explicit
-        `.N`). Defaults to 8 to keep precision sane; a sector can raise it
-        (science needs more). An express `as.dec.N` bypasses this entirely."""
-        sector = getattr(ctx, "_sector", None) or getattr(self, "_sector", None)
-        if sector:
-            base = str(sector).split(".")[0].lower()
-            raised = self._SECTOR_DECIMAL_CAPS.get(base)
-            if raised is not None:
-                return raised
-        return 8
 
     def _cm_describe(self, node):
         """A stable string name for a compliance target/field (declarative record)."""
@@ -42148,7 +42631,8 @@ message=(f"Raw sql cannot run on this connection: "
     def _exec_NotBuiltService(self, node, ctx):
         # A dedicated mio* service that parses but is not executable in this build.
         # Fail loud at the point of use (never silently no-op), with the fix named.
-        call  = node.service + (f".{node.method}" if node.method else "")
+        call  = (getattr(node, 'label', '') or
+                 node.service + (f".{node.method}" if node.method else ""))
         where = f" (line {node.line})" if getattr(node, 'line', 0) else ""
         if getattr(node, 'tier', 'plain') == 'commercial':
             # DEFER-CHECK-MIRRORED: scan_not_built_services refuses a commercial-tier NotBuiltService at check.
@@ -42158,10 +42642,9 @@ message=(f"Raw sql cannot run on this connection: "
                 f"doing nothing, which is exactly what Mohio must never do. Structural "
                 f"enforcement is free; this managed capability is licensed. To proceed: "
                 f"remove {call}, or run it under a Mohio commercial license.")
-        _alt = ""
-        if node.service == 'mioai':
-            _alt = (" For AI, use ai.decide (reasoning) or ai.create (generate text, data, an image, "
-                    "or video) -- both are wired.")
+        from mohio_ast import NOT_BUILT_ALTERNATIVE
+        _alt = NOT_BUILT_ALTERNATIVE.get(node.service, "")
+        _alt = f" {_alt}" if _alt else ""
         # DEFER-CHECK-MIRRORED: scan_not_built_services refuses a not-built NotBuiltService at check.
         raise MohioRuntimeError(
             f"{call} is declared in the grammar but not built in this release{where}. "
@@ -42520,6 +43003,12 @@ message=(f"Raw sql cannot run on this connection: "
             v = self._eval(n, ctx)
             return v.to_python() if isinstance(v, MohioValue) else v
 
+        # PROTECTION IS DECIDED BY THE DECLARATION (CF-SEC-FILE-001, mandatory mode RULED by Ron 2026-12-07). A
+        # path whose value comes from a field declared protected ([phi], [pci], [pii], sec.encrypt) carries
+        # that class, from the row it was read from or the request it was bound in. Such a file must be
+        # sealed and bound to its object, whatever its key looks like, or the read refuses.
+        _declared_protected = set()
+
         def _resolve(n, creates=False):
             if n is None:
                 raise MohioRuntimeError(
@@ -42550,6 +43039,9 @@ message=(f"Raw sql cannot run on this connection: "
                 self._egress('file', _pv, what=f'the file name of miofile.{getattr(node, "op", "")}',
                              destination='the file area', node=node, ctx=ctx)
             raw = str(_pvp)
+            if (getattr(_pv, 'data_class', None) in self._EGRESS_PROTECTED
+                    or getattr(_pvp, 'data_class', None) in self._EGRESS_PROTECTED):
+                _declared_protected.add(raw)
             # Confine every operation to the file area: no absolute paths, no
             # parent-directory escapes. Fail loud, never reach outside the root.
             parts = raw.replace("\\", "/").split("/")
@@ -42572,7 +43064,7 @@ message=(f"Raw sql cannot run on this connection: "
                         best = z
             return best
 
-        def _source_bytes(src):
+        def _source_bytes(src, sraw):
             """What a copy or a move would put in the destination area, for its format: the first
             bytes of the source file, or the whole file unsealed when it is stored sealed (the
             ciphertext has no format of its own). None for a folder, which has no bytes."""
@@ -42580,8 +43072,10 @@ message=(f"Raw sql cannot run on this connection: "
                 return None
             with src.open('rb') as _fh:
                 _head = _fh.read(64)
-            if self._looks_sealed(_head):
-                return self._unseal_upload_body(src.read_bytes())
+            if self._looks_sealed(_head) or self._key_is_protected(sraw) or sraw in _declared_protected:
+                return self._unseal_upload_body(src.read_bytes(), *self._object_identity(sraw, _zone_for(sraw), ctx),
+                                                expect_sealed=(self._key_is_protected(sraw)
+                                                               or sraw in _declared_protected))
             return _head
 
         def _enforce_zone(raw, size_bytes, body):
@@ -42650,8 +43144,12 @@ message=(f"Raw sql cannot run on this connection: "
             # in, so a program could store a file and never read it again. A key that is in
             # neither place fails loud and says both places were looked in.
             _held = (getattr(self, '_pending_uploads', None) or {}).get(raw)
+            # WHERE IT WAS READ FROM IS PART OF ITS BINDING: a file in the file area belongs to the area
+            # governing its path, an upload to the upload store's area (CF-SEC-FILE-001).
+            _read_zone = self._upload_zone()
             if target.is_file():
                 body = target.read_bytes()
+                _read_zone = _zone_for(raw)
             elif _held is not None:
                 # THIS REQUEST'S OWN UPLOAD, still held until a write references it or the handler
                 # succeeds (the upload deferral), so it is in neither place below yet. Reading it is
@@ -42676,9 +43174,14 @@ message=(f"Raw sql cannot run on this connection: "
                     and body.startswith(tuple(_p.encode('ascii') for _p in self._ENC_PREFIXES)), ctx)
             # UNSEALED BY THE MARKER, exactly as a stored field value is. A tagged upload is
             # written as ciphertext, so a read that handed back the stored bytes would hand back
-            # `enc:v1:...` instead of the file. An untagged upload carries no marker and is
-            # returned as it was stored, so nothing has to remember which kind it was.
-            body = self._unseal_upload_body(body)
+            # `enc:v2:...` instead of the file. An untagged upload carries no marker and is
+            # returned as it was stored; a protected key (its name carries the mark) must find a
+            # sealed body bound to it, or the read refuses.
+            _was_sealed = (isinstance(body, (bytes, bytearray))
+                           and body.startswith(tuple(_p.encode('ascii') for _p in self._ENC_PREFIXES)))
+            body = self._unseal_upload_body(body, *self._object_identity(raw, _read_zone, ctx),
+                                            expect_sealed=(self._key_is_protected(raw)
+                                                           or raw in _declared_protected))
             self._audit_egress('miofile', raw, ctx, op='read')
             # BYTES WHEN IT IS NOT TEXT. The old read decoded as UTF-8 unconditionally, which is
             # right for the text files this verb was built for and destroys an image or a PDF.
@@ -42689,6 +43192,14 @@ message=(f"Raw sql cannot run on this connection: "
                 out = MohioValue(data, "text")
             except (UnicodeDecodeError, AttributeError):
                 out = MohioValue(body, "bytes")
+            # A FILE STORED SEALED IS STILL PROTECTED ONCE READ (pre-6.0.5.7, found beside the raw-bytes
+            # body fix). The read handed back a plain value, so `miohttp.put ... body content` sent a
+            # protected upload's plaintext out with a 200, and once bytes could be sent at all a binary
+            # one would have gone too. It carries `encrypted`, as a value that came out of a sealed
+            # field does: every outside-call gate refuses it, and what an authorized read shows is
+            # unchanged (masking keys on the declared classes, never on `encrypted`).
+            if _was_sealed:
+                out.data_class = 'encrypted'
             if node.alias:
                 ctx.set(node.alias, out)
             return out
@@ -42779,7 +43290,7 @@ message=(f"Raw sql cannot run on this connection: "
                     f"`miofile.{op} \"{sraw}\" to \"{draw}\" allow overwrite` to replace it, or "
                     f"choose another name.", line=getattr(node, 'line', None))
             self._refuse_file_on_temporary_disk(op, draw, node)
-            _enforce_zone(draw, src.stat().st_size if src.is_file() else None, _source_bytes(src))
+            _enforce_zone(draw, src.stat().st_size if src.is_file() else None, _source_bytes(src, sraw))
             # Read from the SOURCE while it is still there: a move leaves nothing behind to ask.
             try:
                 _head = src.open('rb').read(len(self._ENC_PREFIX)) if src.is_file() else b''
@@ -42790,7 +43301,48 @@ message=(f"Raw sql cannot run on this connection: "
             # is always local and a plaintext-to-cloud warning could not fire.
             _dz = _zone_for(draw) or {}
             dst.parent.mkdir(parents=True, exist_ok=True)
-            if op == "move":
+            # A SEALED FILE IS RE-SEALED WHERE IT LANDS, never relocated as raw bytes (CF-SEC-FILE-001). Its
+            # body is bound to its name and area, so moving the bytes would leave it bound to a name it no
+            # longer has, and the next read would refuse it. It is opened under its source binding (which
+            # refuses a file that does not belong there) and sealed for the destination, written under a
+            # temporary name and swapped in whole, and only then is a moved source removed: at no moment
+            # is the file readable unsealed, or missing from both places.
+            def _sealed_here(path, praw):
+                if self._key_is_protected(praw) or praw in _declared_protected:
+                    return True
+                try:
+                    with path.open('rb') as _fh:
+                        return self._looks_sealed(_fh.read(16))
+                except OSError:
+                    return False
+
+            def _reseal_into(spath, sraw_, dpath, draw_):
+                _sealed_body = self._reseal_object(
+                    spath.read_bytes(), self._object_identity(sraw_, _zone_for(sraw_), ctx),
+                    self._object_identity(draw_, _zone_for(draw_), ctx),
+                    expect_sealed=self._key_is_protected(sraw_) or sraw_ in _declared_protected)
+                dpath.parent.mkdir(parents=True, exist_ok=True)
+                _tmp = dpath.with_name(dpath.name + '.mohio-reseal')
+                _tmp.write_bytes(_sealed_body)
+                os.replace(str(_tmp), str(dpath))
+
+            if src.is_file() and _sealed_here(src, sraw):
+                _reseal_into(src, sraw, dst, draw)
+                if op == "move":
+                    src.unlink()
+            elif src.is_dir() and op == "move" and any(
+                    _sealed_here(f, sraw.rstrip('/') + '/' + f.relative_to(src).as_posix())
+                    for f in src.rglob('*') if f.is_file()):
+                for f in sorted(p for p in src.rglob('*') if p.is_file()):
+                    _rel = f.relative_to(src).as_posix()
+                    _fs, _fd = sraw.rstrip('/') + '/' + _rel, draw.rstrip('/') + '/' + _rel
+                    if _sealed_here(f, _fs):
+                        _reseal_into(f, _fs, dst / _rel, _fd)
+                    else:
+                        (dst / _rel).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(str(f), str(dst / _rel))
+                shutil.rmtree(str(src))
+            elif op == "move":
                 shutil.move(str(src), str(dst))
             else:
                 shutil.copy2(str(src), str(dst))
@@ -43054,16 +43606,9 @@ message=(f"Raw sql cannot run on this connection: "
         body_bytes = None
         if node.body is not None:
             bv = self._eval(node.body, ctx)
-            bp = bv.to_python() if isinstance(bv, MohioValue) else bv
-            if isinstance(bv, MohioValue) and bv.mohio_type == 'datetime':
-                bp = _datetime_out(bp)
-            if isinstance(bp, (dict, list)):
-                # THE ONE CONVERTER (RDC-V6-CONNECT-DECIMAL-JSON), as the connector body above.
-                body_bytes = _json_dumps_exact(bp).encode()
-                _header_default(req_headers, "Content-Type", "application/json")
-            elif isinstance(bp, str):
-                body_bytes = bp.encode()
-                _header_default(req_headers, "Content-Type", "text/plain")
+            body_bytes = _outbound_body(bv, req_headers, f"miohttp.{node.method.lower()}",
+                                        line=getattr(node, 'line', None),
+                                        name=_value_source_name(node.body))
 
         self._egress_refuse('http',
             f"miohttp.{node.method.lower()}", url,
@@ -43094,24 +43639,28 @@ message=(f"Raw sql cannot run on this connection: "
             self._outbound_begin(_attempt_key, "miohttp", f"{method} {url[:120]}", ctx, node,
                                  fingerprint=_fp(method, url, body_bytes))
         _mh_exc = None
+        _mh_dup = None            # a key the answer named twice (C03): refused once the outcome is recorded
 
         try:
             req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
             with _http_open(req, node.timeout, method, url) as resp:   # SSRF: no auto-redirect (S9)
                 status   = resp.status
-                raw_body = resp.read().decode("utf-8", errors="replace")
-                try:   parsed = _json.loads(raw_body, parse_float=Decimal)   # exact numbers
-                except: parsed = raw_body
-                result = {"status": status, "ok": 200 <= status < 300,
+                # THE ANSWER AS IT ARRIVED (C04), the same three readings as a connector's answer.
+                raw_answer = resp.read()
+                raw_body = raw_answer.decode("utf-8", errors="replace")
+                parsed, _mh_dup = _answer_json(raw_answer, fallback=raw_body)   # exact numbers
+                result = {"status": status, "ok": 200 <= status < 300, "bytes": raw_answer,
                           "body": raw_body, "json": parsed, "headers": dict(resp.headers)}
                 if self.verbose: print(f"  [miohttp] → {status}")
         except urllib.error.HTTPError as e:
-            raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+            raw_answer = e.read() if e.fp else b""
+            raw = raw_answer.decode("utf-8", errors="replace")
             # PARSE THE ERROR BODY TOO (ruled 2026): a provider explains a refusal with a JSON body,
             # so `result.json.error` reads the same way on a 4xx/5xx as on a 2xx. `ok` stays False.
-            try:              _err_json = _json.loads(raw)
-            except Exception: _err_json = raw   # a non-JSON error body is the raw string, not a crash
-            result = {"status": e.code, "ok": False, "body": raw, "json": _err_json, "headers": {}, "error": str(e)}
+            # A non-JSON error body is the raw string, not a crash. Its bytes are kept too (C04).
+            _err_json, _mh_dup = _answer_json(raw_answer, exact=False, fallback=raw)
+            result = {"status": e.code, "ok": False, "bytes": raw_answer, "body": raw, "json": _err_json,
+                      "headers": {}, "error": str(e)}
         except MohioRuntimeError as e:
             # A SECURITY REFUSAL IS THE RECORD SOMEBODY WILL COME LOOKING FOR, and it was the one
             # outcome this path did not write down: the raise jumped over the boundary record
@@ -43128,7 +43677,7 @@ message=(f"Raw sql cannot run on this connection: "
             _mh_exc = e
             # Nothing came back: the result is marked by its type, never by a key a JSON reply
             # would carry, and a read of its body refuses (see _NoResponse).
-            result = _NoResponse({"status": 0, "ok": False, "body": "", "json": None, "headers": {},
+            result = _NoResponse({"status": 0, "ok": False, "bytes": b"", "body": "", "json": None, "headers": {},
                                   "error": str(e)})
 
         self._audit_egress('miohttp', url, ctx, method=method, status=result.get('status'), exc=_mh_exc)
@@ -43137,13 +43686,17 @@ message=(f"Raw sql cannot run on this connection: "
         if _changing:
             from mohio_outbound import classify as _classify_outcome
             _st = int(result.get('status') or 0)
-            _outcome = _classify_outcome(_st, True, _mh_exc,
+            _outcome = _classify_outcome(_st, _mh_dup is None, _mh_exc,
                                          _mh_exc is not None and _request_never_left(_mh_exc))
             self._outbound_finish(_attempt_key, _outcome)
             if _outcome == 'unknown':
                 _why = (f"the request may have arrived, then {_mh_exc}" if _mh_exc is not None
+                        else f"it answered {_st} with the key \"{_mh_dup}\" named twice" if _mh_dup is not None
                         else f"it answered {_st}")
                 self._outbound_stop(_mh_what, _attempt_key, _why, ctx)
+
+        if _mh_dup is not None:
+            raise _repeated_key_refusal(_mh_what, _mh_dup, getattr(node, 'line', None))
 
         mv = MohioValue(result, "shape")
         if node.alias: ctx.set(node.alias, mv)
@@ -43748,10 +44301,17 @@ message=(f"Raw sql cannot run on this connection: "
             elif type_name == 'boolean':
                 result = MohioValue(raw.lower() in ('true', '1', 'yes'))
             elif type_name == 'json':
-                import json
-                result = MohioValue(json.loads(raw, parse_float=Decimal))   # exact numbers
+                result = MohioValue(strict_json_loads(raw, parse_float=Decimal))   # exact numbers
             else:
                 result = MohioValue(raw)
+        except DuplicateJSONKey as _d:
+            # A repeated key is never resolved (C03): the text cannot be read one way.
+            raise _Raise(error_name='duplicate_json_key',
+                         message=(f"parse as json: the text names the key \"{_d.key}\" twice in one JSON "
+                                  f"object. A repeated key is ambiguous: one reader keeps the first value "
+                                  f"and another the last, so it is refused rather than read either way."),
+                         line=getattr(node, 'line', None),
+                         hint=f"Give \"{_d.key}\" once in the text being parsed.")
         except Exception as e:
             result = MohioValue(raw)
             if self.verbose:
@@ -44292,12 +44852,15 @@ message=(f"Raw sql cannot run on this connection: "
             if cast == 'decimal':
                 # as.dec / as.decimal: an express `.N` CAPS to at most N places by
                 # TRUNCATION -- it does NOT round. Rounding is a separate, explicitly
-                # named job (round.up / round.down / round.to N). A bare form caps at the
-                # sector's decimal limit (default 8; science raises it). Express `.N`
-                # overrides the cap. Truncation is deterministic (no float-rounding /
-                # banker's-rounding surprise): 10.45676 as.dec.2 -> 10.45, always.
-                places = int(_pl) if _pl is not None else self._decimal_cap(ctx)
-                num = self._truncate_places(num, places)
+                # named job (round.up / round.down / round.to N). Truncation is
+                # deterministic (no float-rounding / banker's-rounding surprise):
+                # 10.45676 as.dec.2 -> 10.45, always.
+                # A BARE as.dec KEEPS EVERY PLACE (0z5, Ron 2026-12-06): a decimal stays exact
+                # until a scale is declared. The bare form used to cut at 8 places (15 under
+                # `sector: science`) with nothing said, so "1.123456789012345678" as.dec was
+                # 1.12345678. Precision is bounded only by a declared `.N`.
+                if _pl is not None:
+                    num = self._truncate_places(num, int(_pl))
             return MohioValue(num, kind)
         label = _mohio_cast_label(node.value)
         if raw is None and _declared_empty(val):
@@ -46219,7 +46782,7 @@ message=(f"Raw sql cannot run on this connection: "
         self._upload_store_cache = store
         return store
 
-    def _upload_is_classified(self, field):
+    def _upload_is_classified(self, field, shape=None):
         """Does this upload field carry a classification that means seal the CONTENT?
 
         Read off the field's own tag, never guessed from the bytes. The tag already sealed the
@@ -46228,63 +46791,132 @@ message=(f"Raw sql cannot run on this connection: "
         THE SAME CLASSES THAT SEAL A WRITTEN VALUE SEAL AN UPLOADED FILE (RULED by Ron 2026-10-10):
         _WRITE_SEALED_CLASSES, one list. This kept its own `phi`/`pci` list, so a `[pii]` upload (the
         remote-deposit cheque image) sealed its database path and stored the image in the clear.
+
+        ASKED OF THE DECLARATION THE UPLOAD ARRIVED THROUGH (2026-12-08): the field's own tag or
+        `sec.encrypt`, its shape's own zone tag, and a sector profile's rule about the name, which is a
+        rule about that name wherever it appears. It fell back to the program-wide name lookup, so a plain
+        `doc as file` in one shape was sealed because another shape declared a `doc ... [phi]`.
         """
         for m in (getattr(field, 'modifiers', None) or []):
             if str(getattr(m, 'modifier_type', '')) == 'tag':
                 if str(getattr(m, 'value', '') or '').lower() in _WRITE_SEALED_CLASSES:
                     return True
-        return bool(self.classification.has(getattr(field, 'name', ''), 'encrypted'))
+            if str(getattr(m, 'modifier_type', '')) == 'encrypt':
+                return True
+        if getattr(shape, 'zone_tag', None):   # the shape's own zone tag seals every field it declares
+            return True
+        _fname = getattr(field, 'name', '')
+        _upload_seal_kinds = set(_WRITE_SEALED_CLASSES)
+        return bool(self.classification.everywhere_kinds(_fname) & _upload_seal_kinds)
 
-    def _seal_upload_body(self, content):
+    def _object_identity(self, key, zone=None, ctx=None):
+        """(key, zone name, tenant) a stored object is bound to: the binding's three parts, read the same way
+        at the seal and at every read. `zone` is the declared area's dict (or None for the default store)."""
+        return (self._object_key_text(key), str((zone or {}).get('name') or ''),
+                str(self._envelope_tenant(ctx) or ''))
+
+    def _seal_upload_body(self, content, key, zone=None, tenant=None):
         """The bytes an upload is stored AS.
 
         CONTENT ENCRYPTION, which is what the tag was already claiming. A `[phi]` upload used to
         put the file down in the clear beside a database row whose encrypted path made it look
         protected, which is a worse position than no encryption at all: it reads as done.
 
-        The file is base64'd into text and sealed with the SAME field cipher, key management and
-        `enc:v1:` marker every classified value uses, so the object on disk is recognisably
-        Mohio ciphertext and unseals through the same code path. Base64 is what makes an
-        arbitrary binary file safe to hand to a cipher built for text; it costs a third in size,
+        The file is base64'd into text and sealed with the SAME field cipher and key management every
+        classified value uses, so the object on disk is recognisably Mohio ciphertext. Base64 is what
+        makes an arbitrary binary file safe to hand to a cipher built for text; it costs a third in size,
         which the mandatory `max size` on every upload field already bounds.
+
+        BOUND TO ITS OBJECT (CF-SEC-FILE-001, RULED by Ron 2026-12-07): written `enc:v2:` with the object's
+        key, area and tenant as associated data (_object_aad), so a body copied under another key, area or
+        tenant refuses instead of opening as that file. It used to be `enc:v1:`, bound to nothing: a sealed
+        file swapped in at another file's key came back as that file with a 200.
 
         A byte-native streaming seal, which would avoid holding the file in memory, is the answer
         for large media and is deliberately not built here.
         """
         import base64
         raw = content if isinstance(content, (bytes, bytearray)) else str(content).encode('utf-8')
-        key = self._encryption_key()
-        if key is None:
+        enc_key = self._encryption_key()
+        if enc_key is None:
             raise _Raise(
                 error_name='encryption.key_missing',
                 message=("This upload is tagged for protection, so its CONTENT is encrypted "
                          "before it is stored, and no encryption key is set. Refusing to store "
                          "the file in the clear."),
                 hint="Set MOHIO_ENCRYPTION_KEY in the environment (a strong secret).")
-        return self._encrypt_field(base64.b64encode(raw).decode('ascii'), key).encode('ascii')
+        aad = self._object_aad(key, zone, tenant)
+        return self._encrypt_field(base64.b64encode(raw).decode('ascii'), enc_key, aad).encode('ascii')
 
-    def _unseal_upload_body(self, body):
-        """The bytes an upload WAS, from whatever is stored.
+    def _unseal_upload_body(self, body, key=None, zone=None, tenant=None, expect_sealed=False):
+        """The bytes an upload WAS, from whatever is stored under `key`.
 
-        Keyed on the marker, exactly like a field value: a stored object that says it is sealed
-        is unsealed, and one that does not is handed back untouched. That is what lets an
-        untagged upload stay plain bytes without anything having to remember which it was.
-        """
+        Keyed on the marker: a body that says it is sealed is opened, and one that does not is handed back
+        untouched, which is what lets an untagged file stay plain bytes. Three refusals, each LOUD and each
+        before anything is handed back (CF-SEC-FILE-001):
+          * an `enc:v2:` body opens only under its own key, area and tenant (_object_aad); anywhere else, or
+            altered, it refuses. It used to come back as the file, ciphertext and all, because only `enc:v1:`
+            was recognised;
+          * a body that will not open, under a wrong key or after tampering, is encryption.cannot_decrypt,
+            never a bare InvalidTag reported as a runtime bug;
+          * a PROTECTED key (`expect_sealed`, from the key's mark) that finds plain content, or a legacy
+            `enc:v1:` body that carries no binding, refuses: plain content under a protected name means it
+            was replaced outside Mohio.
+        A legacy `enc:v1:` body under an unmarked key still opens, as before (T1-ENCRYPTION-V1-UPGRADE
+        re-seals those)."""
         import base64
         if not isinstance(body, (bytes, bytearray)):
             return body
-        prefix = self._ENC_PREFIX.encode('ascii')
-        if not body.startswith(prefix):
-            return bytes(body)
-        key = self._encryption_key()
-        if key is None:
+        body = bytes(body)
+        shown = self._object_key_text(key) or 'this file'  # SILENT-SHAPE-OK: the name shown in the message, never a key; _object_aad refuses a missing one
+        is_v2 = body.startswith(self._ENC_PREFIX_V2.encode('ascii'))
+        is_v1 = body.startswith(self._ENC_PREFIX.encode('ascii'))
+        if expect_sealed and not is_v2:
+            raise _Raise(
+                error_name='encryption.protected_object_unsealed',
+                message=(f"'{shown}' is a protected upload, and what is stored under its name is "
+                         + ("sealed the legacy way, bound to no file" if is_v1 else "not sealed")
+                         + ", so it was not handed back. A protected upload is always stored sealed and bound "
+                           "to its own name; anything else under that name was put there outside Mohio."),
+                hint=("Upload the file again through the app, which seals it under its own name. Files a "
+                      "protected field stored before 6.0.5.7 are re-sealed all at once, before the app is "
+                      "deployed: `mio migrate protect <app.mho>`."))
+        if not (is_v1 or is_v2):
+            return body
+        enc_key = self._encryption_key()
+        if enc_key is None:
             raise _Raise(
                 error_name='encryption.key_missing',
                 message=("This file is stored encrypted and no encryption key is set, so it "
                          "cannot be read back. Refusing to hand back the ciphertext as if it "
                          "were the file."),
                 hint="Set MOHIO_ENCRYPTION_KEY to the key this file was written with.")
-        return base64.b64decode(self._decrypt_field(body.decode('ascii'), key))
+        from cryptography.exceptions import InvalidTag
+        try:
+            aad = self._object_aad(key, zone, tenant) if is_v2 else None
+            opened = self._decrypt_field(body.decode('ascii'), enc_key, aad)
+            return base64.b64decode(opened, validate=True)
+        except _Raise:
+            raise
+        except (InvalidTag, _FieldPlaceError, ValueError, UnicodeDecodeError):
+            raise _Raise(
+                error_name='encryption.cannot_decrypt',
+                message=(f"'{shown}' is stored sealed and could not be opened here: it was sealed for a "
+                         f"different file, area or tenant, it was altered, or the encryption key is not the "
+                         f"one it was written with. It was not handed back."),
+                hint=("A sealed file opens only under its own name, in its own area, for its own tenant, "
+                      "with the key it was written with. Store it again through Mohio where it belongs (an "
+                      "upload, or miofile.copy / miofile.move, which re-seal it), or set "
+                      "MOHIO_ENCRYPTION_KEY to the key it was written with."))
+
+    def _reseal_object(self, body, src_identity, dst_identity, expect_sealed=None):
+        """A sealed body moved to another name, area or tenant, re-sealed for where it lands: opened under
+        its source binding (which refuses if it does not belong there) and sealed again under the
+        destination's. Raw-byte relocation would leave a body bound to a name it no longer has."""
+        plain = self._unseal_upload_body(body, *src_identity,
+                                         expect_sealed=(self._key_is_protected(src_identity[0])
+                                                        if expect_sealed is None else expect_sealed))
+        return self._seal_upload_body(plain, *dst_identity)
 
     _FILE_OP_EVENTS = {'store': 'FILE_STORE', 'access': 'FILE_ACCESS', 'write': 'FILE_WRITE',
                        'delete': 'FILE_DELETE', 'move': 'FILE_MOVE', 'copy': 'FILE_COPY',
@@ -46397,7 +47029,9 @@ message=(f"Raw sql cannot run on this connection: "
         _sealed = (isinstance(body, (bytes, bytearray))
                    and body.startswith(tuple(_p.encode('ascii') for _p in self._ENC_PREFIXES)))
         self._audit_file_op('access', key, _sealed, ctx)
-        return self._unseal_upload_body(body)
+        return self._unseal_upload_body(body, *self._object_identity(key, self._upload_zone(), ctx),
+                                        expect_sealed=(self._key_is_protected(key) or getattr(
+                                            key, 'data_class', None) in self._EGRESS_PROTECTED))
 
     def _refuse_file_on_temporary_disk(self, op, raw, node):
         """A file written to a temporary disk is lost at the next restart: refuse, loud.
@@ -46547,13 +47181,18 @@ message=(f"Raw sql cannot run on this connection: "
                 raw = (content.decode('utf-8', errors='replace')
                        if isinstance(content, (bytes, bytearray)) else str(content))
                 content = sanitize_html(raw).encode('utf-8')
-            fname = uuid.uuid4().hex + (('.' + ext) if ext else '')
+            # A PROTECTED UPLOAD'S KEY CARRIES THE MARK (_PROTECTED_KEY_RE), so every later read knows it
+            # must find a sealed body there, whatever the bytes claim (CF-SEC-FILE-001).
+            _protect = self._upload_is_classified(field, shape)
+            fname = (uuid.uuid4().hex + (self._PROTECTED_KEY_MARK if _protect else '')
+                     + (('.' + ext) if ext else ''))
             # SEALED BEFORE IT IS STORED when the field is tagged, so what lands is ciphertext
             # rather than the file. This is the half the tag was already claiming and never did.
+            # Bound to the key, the area it is stored in and the tenant writing it.
             body = (content if isinstance(content, (bytes, bytearray))
                     else str(content).encode('utf-8'))
-            if self._upload_is_classified(field):
-                body = self._seal_upload_body(body)
+            if _protect:
+                body = self._seal_upload_body(body, *self._object_identity(fname, self._upload_zone(), ctx))
             # The browser's stated type is metadata for the store, never a trust signal: the
             # extension allowlist and the size limit are what decide whether this file is
             # accepted, and both ran already. When the upload carries no type, unknown bytes is
@@ -46565,7 +47204,7 @@ message=(f"Raw sql cannot run on this connection: "
             # this program is about to do, so it has to survive the attempt failing: a bucket
             # that cannot be reached is exactly when a developer is looking at the output, and
             # a warning that only appears on success would be missing every time.
-            _sealed = self._upload_is_classified(field)
+            _sealed = self._upload_is_classified(field, shape)
             if not _sealed and (self._upload_zone() or {}).get('kind') == 'cloud':
                 self._warn_plaintext_to_cloud(fname)
             # BUFFER, DO NOT WRITE. The bytes are held keyed by the object key; `_flush_upload` writes
@@ -46576,7 +47215,7 @@ message=(f"Raw sql cannot run on this connection: "
             # database exactly as it sealed the old path string. The reference is not the file,
             # and now neither one is in the clear.
             out[p['name']] = (ClassifiedText(fname, 'phi')
-                              if self._upload_is_classified(field) else fname)
+                              if self._upload_is_classified(field, shape) else fname)
         return out
 
     _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -46673,6 +47312,22 @@ message=(f"Raw sql cannot run on this connection: "
                         errors[name] = custom or (f"{disp} is a {_fmt.upper()} image, and only "
                                                   f"{', '.join(p['accept'])} are accepted.")
                         continue
+                # WHOLE, NOT JUST SIGNED (MIO-IMG-001 Phase 2, RULED by Ron 2026-12-08: a hand-written
+                # structural check, no decoder). Phase 1 read the first bytes, so a JPEG signature followed by
+                # anything was stored as the photo. Every upload whose bytes are an image, `as image` and
+                # `as file` alike, is walked to its end here, before anything is buffered: cut off, junk
+                # where its structure should be, inflating past its own dimensions, or larger than
+                # MOHIO_IMAGE_MAX_WIDTH / _HEIGHT / _PIXELS refuses as the shape's 422 and nothing is stored.
+                if p['type'] in ('image', 'file'):
+                    _ifmt = _detect_image_format(fd.get('content'))
+                    if _ifmt is not None:
+                        from mohio_image_check import problem as _image_problem
+                        _why = _image_problem(fd.get('content'), _ifmt)
+                        if _why:
+                            errors[name] = custom or (
+                                f"{disp} is not a whole {_ifmt.upper()} image: {_why}. Upload the original "
+                                f"file again; a file that was cut off or altered is not accepted.")
+                            continue
                 if p['type'] == 'pdf' and not bytes(fd.get('content') or b'').startswith(b'%PDF-'):
                     errors[name] = custom or f"{disp} must be a PDF, and this file is not one."
                     continue
@@ -47093,6 +47748,12 @@ message=(f"Raw sql cannot run on this connection: "
                 inst = iv.to_python() if isinstance(iv, MohioValue) else iv
             except Exception:
                 inst = None
+            # During the re-render of a refused POST its form shows what the caller typed, the
+            # refused values included, so they can be corrected: the view's own binding no longer
+            # carries them (C-58, _rerender_view).
+            _typed = getattr(self, '_rerender_form_values', None)
+            if _typed and _typed[0] == sname:
+                inst = dict(_typed[1])
             def fval(fn):
                 if isinstance(inst, dict):
                     return inst.get(fn)

@@ -20,6 +20,51 @@
       "message": "An ai.create makes a live AI call with no `on.failure`, so a model outage stops the program.",
       "fix": "Add an `on.failure` block inside the ai.create."
     },
+    "ai_create_using_and_model": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "An ai.create names both `using` and `model`, so nothing says which one decides where the request goes.",
+      "fix": "Name the model inside the ai.connect chain under its `order`, and keep `using NAME` on the block."
+    },
+    "ai_create_using_not_a_name": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "`using` on an ai.create is followed by something that is not the name of an ai.connect chain.",
+      "fix": "Name the chain by its one-word name, for example `using images`."
+    },
+    "ai_create_not_applied": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "An ai.create carries a clause its kind does not apply, so writing it would change nothing.",
+      "fix": "Remove the line, or use the form the message names."
+    },
+    "ai_option_not_applied": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "An AI block carries an option it does not read, such as an inline `max tokens` or a `format` on ai.explain, so writing it changes nothing.",
+      "fix": "Remove the line, or move it where the message shows: a `limits` block for a token ceiling, or the `live` ai.decide for an ai.resolve option."
+    },
+    "get_write_through_task": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "A `request for` route calls a task that writes, so every GET to it would write.",
+      "fix": "Move the write into a `listen for sh.X` handler, or call a task without the write."
+    },
     "ai_decide_audit_order": {
       "type": [
         "error"

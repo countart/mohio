@@ -272,24 +272,24 @@ else:
     key = "mohio-battery/" + uuid.uuid4().hex + ".bin"
     it = MohioInterpreter(verbose=False)
     SECRET = b"SENSITIVE MEDICAL CONTENT"
-    sealed = it._seal_upload_body(SECRET)
+    sealed = it._seal_upload_body(SECRET, key)
     try:
         store.put(key, sealed, content_type="application/octet-stream")
         body, _etag = store.get(key)
         check("the object came back from the bucket", body is not None, None)
         check("...and what is STORED there is ciphertext, not the file",
-              body is not None and body.startswith(b"enc:v1:"), (body or b"")[:40])
+              body is not None and body.startswith(b"enc:v2:"), (body or b"")[:40])
         check("...with the secret nowhere in the stored bytes",
               body is not None and SECRET not in body, (body or b"")[:60])
         check("...and it unseals back to exactly the file",
-              it._unseal_upload_body(body) == SECRET, None)
+              it._unseal_upload_body(body, key) == SECRET, None)
 
         PNG = b'\x89PNG\r\n\x1a\n' + bytes(range(256)) * 3 + b'\x00\xff\xfe\xfd'
         bkey = "mohio-battery/" + uuid.uuid4().hex + ".png"
-        store.put(bkey, it._seal_upload_body(PNG), content_type="image/png")
+        store.put(bkey, it._seal_upload_body(PNG, bkey), content_type="image/png")
         bback, _ = store.get(bkey)
         check("a binary file round-trips through the bucket byte-identical",
-              it._unseal_upload_body(bback) == PNG, None)
+              it._unseal_upload_body(bback, bkey) == PNG, None)
         store.delete(bkey)
 
         pkey = "mohio-battery/" + uuid.uuid4().hex + ".txt"

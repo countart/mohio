@@ -2187,6 +2187,18 @@ def _warning_code(warn):
     return '' if code in _GENERIC_WARNING_CODES else code
 
 
+def _app_finding_key(warn, filepath):
+    """ONE FINDING, ONE KEY, wherever an app's findings are counted: the file its code is in, its line, and
+    the first line of its message. `mio serve <dir>` counts its startup warnings by it, and `mio check <dir>`
+    collapses by it, so the two count the same set. A page is checked with its includes inlined and an
+    included file is checked as a page too, so one finding in an included file arrives twice; by this key
+    it is one (T2-CHECK-INCLUDE-FINDINGS-TWICE)."""
+    wl = getattr(warn, 'line', None)
+    msg = str(getattr(warn, 'message', warn))
+    return (os.path.realpath(getattr(wl, 'file', None) or filepath), int(wl or 0),
+            msg.splitlines()[0] if msg else '')
+
+
 def _warning_key(warn):
     """Warnings of one CLASS group together (RULED by Ron 2026-10-22): two warnings with the same stable
     code are the same warning, whatever name or path each message carries. A warning with no code of
@@ -3630,6 +3642,19 @@ def _apply_journey(program, file_path, verbose=False, app_root=None):
     def _norm_jpath(p):
         p = str(p or '')
         return p[:-1] if len(p) > 1 and p.endswith('/') else p
+    # ONE FILE, ONE COPY (pre-6.0.5.7, banking R71 include-once). A file can reach the program twice: as
+    # the page itself, or as a file the page includes, and again through a journey that includes it. Each
+    # path resolves its includes on its own, so the page `_store.mho` under a journey with `include
+    # "_store.mho"` carried its one `shape` twice, and the table-owner rule compared that declaration with
+    # itself: "IncludedStore and IncludedStore both own include_probe_rows". Identity is the file a statement
+    # is written in (each line records it), so a journey's statement from a file the program already holds
+    # is the same declaration, and is not added again; nor are that file's carried findings. The page's copy
+    # is the one kept. Two DIFFERENT files declaring one table are untouched and still refuse.
+    def _src_file(node):
+        f = getattr(getattr(node, 'line', None), 'file', None)
+        return os.path.realpath(os.path.abspath(str(f))) if f else None
+    files_held = {os.path.realpath(page_path)}
+    files_held.update(f for f in (_src_file(s) for s in program.statements) if f)
     for d in chain:
         journey_path = os.path.join(d, 'journey.mho')
         is_page_dir = (os.path.realpath(d) == os.path.realpath(page_dir))
@@ -3655,6 +3680,13 @@ def _apply_journey(program, file_path, verbose=False, app_root=None):
             continue  # don't apply a journey.mho to itself
         j_src = open(journey_path, encoding='utf-8-sig').read()
         j_prog = _journey_program(journey_path, j_src, verbose)
+        # A statement or finding from a file this program already holds is that file's, already here.
+        j_prog.statements = [s for s in j_prog.statements if _src_file(s) not in files_held]
+        _jcarried = getattr(j_prog, 'carried_findings', None)
+        if _jcarried:
+            for _kind in ('errors', 'warnings'):
+                _jcarried[_kind] = [f for f in (_jcarried.get(_kind) or []) if _src_file(f) not in files_held]
+        files_held.update(f for f in (_src_file(s) for s in j_prog.statements) if f)
         _carry_from(program, j_prog)
         # SECURITY ONLY TIGHTENS (Ron's ruling, the gap that prompted T1-JOURNEY-CASCADE): a
         # nearer journey may add sector levels or a new sector, but it may NEVER drop or weaken a
@@ -4099,7 +4131,7 @@ def cmd_run(args):
         if verbose:
             print(dim("  AST transform skipped (mohio_transformer_ast not found)"))
     except Exception as e:
-        _die(f"AST transform failed: {e}", exit_code=1)
+        _die(f"Could not compile the program: {e}", exit_code=1)
 
     # -- Layer 3: whole-program scanners on the ASSEMBLED program --------------
     # The single enforcement door. `mio check` runs all three layers; without this, `mio run`
@@ -5334,10 +5366,7 @@ def _cmd_serve_directory(args, directory, verbose=False):
                 # the file and line it is written on, and the app's one count is printed after every page.
                 for _w in ctx.warnings:
                     _wl = getattr(_w, 'line', None)
-                    _app_warnings.setdefault(
-                        (getattr(_wl, 'file', None) or os.path.realpath(filepath), int(_wl or 0),
-                         str(getattr(_w, 'message', _w)).splitlines()[0] if str(getattr(_w, 'message', _w)) else ''),
-                        _w)
+                    _app_warnings.setdefault(_app_finding_key(_w, filepath), _w)
             finally:
                 _vkept = _verdict_close(filepath, str(directory), _vrec, _vsegs, ctx, program)
                 if _vkept:
@@ -5797,7 +5826,7 @@ def cmd_serve(args):
                     program = _apply_journey(program, filename, verbose=verbose)
                 print(f"  {dim('Transformed --')} {len(program.statements)} top-level statements")
             except Exception as e:
-                _die(f"Transform failed: {e}", failure="check_failed")
+                _die(f"Could not compile the program: {e}", failure="check_failed")
 
         # -- Layer 3: whole-program scanners on the assembled program ---------------
         # Same single door as run/check. Without this, a Layer-3 error (e.g. a field typed with an
@@ -5865,7 +5894,7 @@ def cmd_serve(args):
         _webhook_startup_rotation_gate(program, interp)
 
     except Exception as e:
-        _die(f"Interpreter setup failed: {e}", failure=_failure_kind(e))
+        _die(f"Could not start the program: {e}", failure=_failure_kind(e))
 
     # -- Build server ------------------------------------------
     try:
@@ -6395,6 +6424,13 @@ def _split_inherited_findings(filename, ctx, args):
     own_w, own_e, inherited = [], [], []
     for kind, lst, own in (('w', ws, own_w), ('e', es, own_e)):
         for f in lst:
+            _fl = getattr(f, 'line', 0) or 0
+            if int(_fl) and not getattr(_fl, 'file', None):
+                # A LINE OF THE PAGE ITSELF is the page's own, never inherited. A journey that includes
+                # this page finds the same line in its own check, and claiming it reported the page's
+                # finding under the journey's name (pre-6.0.5.7, banking R71 include-once).
+                own.append(f)
+                continue
             jp = owners.get((kind,) + _finding_key(f, filename))
             if jp is None:
                 own.append(f)
@@ -6500,6 +6536,11 @@ def _say_check_kept(n_pages, rel):
     print(line + ". MOHIO_CHECK_CACHE=off checks every page in full.")
 
 
+def _print_repeated_once(n):
+    if n:
+        print(f"  {dim(f'{n} finding(s) in a file another page includes are shown once, at the file the code is in.')}")
+
+
 def _check_many(files, args, rel):
     """Check many files in one run and report each finding ONCE, at the file its code is in.
 
@@ -6508,8 +6549,9 @@ def _check_many(files, args, rel):
     are checked first, so every page that inherits one reuses its result. Findings print after the
     last file: each journey's own findings once, under the journey, then each page's own.
 
-    Returns (collected, failed, n_warn, n_err, n_shared, advisory), `advisory` being
-    _advisory_counts over exactly the warnings counted into n_warn."""
+    Returns (collected, failed, n_warn, n_err, n_shared, advisory, repeated), `advisory` being
+    _advisory_counts over exactly the warnings counted into n_warn, and `repeated` the copies of a finding
+    another file had already reported (an included file's finding, met again through the page including it)."""
     global _PAGE_NAMES_KEPT
     import random
     print(f"  [mio check] {random.choice([m for m in _CHECK_NOTES if '{n}' not in m])}")
@@ -6560,19 +6602,48 @@ def _check_many(files, args, rel):
         for (jp, _k, _f) in info.get('inherited', ()):
             if not any(os.path.realpath(jp) == os.path.realpath(s) for s in shared):
                 shared.append(jp)
+    # EACH FINDING ONCE, BY THE KEY STARTUP COUNTS BY (_app_finding_key). A page is checked with its
+    # includes inlined, and an included file is also checked as a page of its own, so a finding in an
+    # included file reached the report twice: the dispatch app's 221 findings printed as 345, and one error
+    # in an included page counted as two. Each copy after the first is dropped from the print and the count.
+    # The copy kept is the one reported by the file the code is in, when that file is checked as a page, so
+    # the finding is shown where it is written; otherwise the first file to report it keeps it.
+    _order = shared + [f for f in ordered if os.path.basename(f) != 'journey.mho' and f not in shared]
+    _reported = {}
+
+    def _info_of(f):
+        return collected.get(f) or (_SHARED_FINDINGS.get(os.path.realpath(f)) if f in shared else None)
+
+    for f in _order:
+        info = _info_of(f)
+        for kind in ('own_warnings', 'own_errors'):
+            for w in (info or {}).get(kind, ()):
+                _reported.setdefault((kind, _app_finding_key(w, f)), []).append((f, w))
+    kept = {(f, kind): [] for f in _order for kind in ('own_warnings', 'own_errors')}
+    repeated = 0
+    for (kind, k), copies in _reported.items():
+        home = next((c for c in copies if os.path.realpath(c[0]) == k[0]), copies[0])
+        kept[(home[0], kind)].append(home[1])
+        repeated += len(copies) - 1
+    for f in _order:                         # in the order each file reported them
+        info = _info_of(f)
+        for kind in ('own_warnings', 'own_errors'):
+            mine = kept[(f, kind)]
+            kept[(f, kind)] = [w for w in (info or {}).get(kind, ()) if any(w is m for m in mine)]
     for jf in shared:
         info = collected.get(jf) or _SHARED_FINDINGS.get(os.path.realpath(jf))
-        if not info or not (info['own_warnings'] or info['own_errors']):
+        own_w, own_e = kept.get((jf, 'own_warnings'), []), kept.get((jf, 'own_errors'), [])
+        if not info or not (own_w or own_e):
             continue
         print(f"\n  {bold(dim(rel(jf)))}  "
               f"{dim('(shared: the code is here, and every page under it inherits it)')}\n")
-        _print_warning_groups([(w, info['source'], jf) for w in info['own_warnings']])
-        for e in info['own_errors']:
+        _print_warning_groups([(w, info['source'], jf) for w in own_w])
+        for e in own_e:
             _print_compile_error(e, info['source'], jf)
-        n_warn += len(info['own_warnings'])
-        counted += info['own_warnings']
-        n_err += len(info['own_errors'])
-        n_shared += len(info['own_warnings']) + len(info['own_errors'])
+        n_warn += len(own_w)
+        counted += own_w
+        n_err += len(own_e)
+        n_shared += len(own_w) + len(own_e)
     # 2) Each page's own findings, with that page's excerpt. A warning repeated across pages is said
     #    ONCE, under the first page it appears on, naming every other page and line it applies to.
     _by_key, _first_at = {}, {}
@@ -6580,7 +6651,7 @@ def _check_many(files, args, rel):
         info = collected.get(f)
         if not info or os.path.basename(f) == 'journey.mho':
             continue
-        for w in info['own_warnings']:
+        for w in kept.get((f, 'own_warnings'), []):
             k = _warning_key(w)
             _by_key.setdefault(k, []).append((w, info['source'], f))
             _first_at.setdefault(k, f)
@@ -6588,19 +6659,21 @@ def _check_many(files, args, rel):
         info = collected.get(f)
         if not info:
             continue
+        _own_e = kept.get((f, 'own_errors'), []) if os.path.basename(f) != 'journey.mho' else []
         if os.path.basename(f) != 'journey.mho':
-            n_warn += len(info['own_warnings'])
-            counted += info['own_warnings']
-            _leads = [k for k in dict.fromkeys(_warning_key(w) for w in info['own_warnings'])
+            _own_w = kept.get((f, 'own_warnings'), [])
+            n_warn += len(_own_w)
+            counted += _own_w
+            _leads = [k for k in dict.fromkeys(_warning_key(w) for w in _own_w)
                       if _first_at.get(k) == f]
         else:
             _leads = []
-        if os.path.basename(f) != 'journey.mho' and (_leads or info['own_errors']):
+        if os.path.basename(f) != 'journey.mho' and (_leads or _own_e):
             print(f"\n  {bold(dim(rel(f)))}  {yellow('Warnings')}\n"
-                  if not info['own_errors'] else f"\n  {bold(dim(rel(f)))}\n")
+                  if not _own_e else f"\n  {bold(dim(rel(f)))}\n")
             for k in _leads:
                 _print_warning_groups(_by_key[k])
-            for e in info['own_errors']:
+            for e in _own_e:
                 _print_compile_error(e, info['source'], f)
                 n_err += 1
         if info['errors']:
@@ -6613,7 +6686,7 @@ def _check_many(files, args, rel):
         info = collected.get(f)
         if not info or not (info.get('own_errors') or info.get('errors')):
             n_err += 1
-    return collected, sorted(set(failed)), n_warn, n_err, n_shared, _advisory_counts(counted)
+    return collected, sorted(set(failed)), n_warn, n_err, n_shared, _advisory_counts(counted), repeated
 
 
 def cmd_check(args):
@@ -6680,12 +6753,13 @@ def cmd_check(args):
             # The same aggregation as a folder check (`_check_many` clears `args.all` while it
             # recurses, for the reason above): one progress line per file, and a finding in a
             # shared journey reported once, at the journey, not under every page.
-            _c, failed, n_w, n_e, n_sh, _adv = _check_many(files, args, lambda f: f)
+            _c, failed, n_w, n_e, n_sh, _adv, _rep = _check_many(files, args, lambda f: f)
             print(f"\n  {bold('Summary')}  {dim(str(len(files)) + ' file(s) checked')} . "
                   f"{yellow(str(n_w) + ' warning(s)')} . "
                   f"{red(str(n_e) + ' error(s)') if n_e else dim('0 errors')}")
             if n_sh:
                 print(f"  {dim(f'{n_sh} finding(s) in shared code are shown once, at the file the code is in.')}")
+            _print_repeated_once(_rep)
             _print_advisory_count(_adv, n_w)
             _print_suppressed(_distinct_suppressed(_c), '--all', getattr(args, 'show_suppressed', False))
         if failed:
@@ -6771,7 +6845,7 @@ def cmd_check(args):
         # application, and a root fragment that serve found was refused here.
         args._app_root = str(path.resolve())
         try:
-            _c, failed, n_distinct_warn, n_distinct_err, _decl, _adv = _check_many(sorted(mho), args, _rel)
+            _c, failed, n_distinct_warn, n_distinct_err, _decl, _adv, _rep = _check_many(sorted(mho), args, _rel)
         finally:
             args._app_root = None
         # A page at a path the runtime answers itself is never served: an error, as serve refuses it.
@@ -6852,6 +6926,7 @@ def cmd_check(args):
         if _decl:
             print(f"  {dim(f'{_decl} finding(s) declared in a journey and inherited by every page '
                           f'are shown once, at the journey.')}")
+        _print_repeated_once(_rep)
         _print_advisory_count(_adv, n_distinct_warn)
         _print_suppressed(_distinct_suppressed(_c), _CHECK_TARGET[0], getattr(args, 'show_suppressed', False))
         if failed or private_failed:
@@ -9844,6 +9919,18 @@ def cmd_migrate_protect(path, dry):
     if not report:
         print(f"  {dim('This program declares no protected field, so there is nothing to protect.')}\n")
         return
+    # THE UPLOAD HALF (CF-SEC-FILE-001, T1-ENCRYPTION-V1-UPGRADE): after the fields are sealed, every
+    # protected upload a row still names by a legacy key is re-sealed bound to its object, one at a time.
+    try:
+        uploads = it.migrate_protect_uploads(dry_run=dry)
+    except Exception as e:
+        _die(f"mio migrate protect stopped while re-sealing uploads: {e}\n"
+             f"  Every upload re-sealed before this one is complete, and this one still reads under the "
+             f"key its row names. Correct what the line above names, then use the same command again; "
+             f"uploads already re-sealed are skipped.", exit_code=1)
+    for row in uploads:
+        print(f"  db.{row['table']}.{row['field']}: {'would re-seal' if dry else 're-sealed'} "
+              f"{row['uploads']} upload(s) bound to their own file")
     verb = "would encrypt" if dry else "encrypted"
     index_words = {'present': 'search index {} in place', 'built': 'search index {} built',
                    'would build': 'would build search index {}'}
@@ -10538,9 +10625,12 @@ def _fmt_remaining_refusals(path, text):
             _shutil.copyfile(str(_seg_src), _seg_cache(str(probe)))
         # The probe by its ABSOLUTE path: run from its own folder, a relative path given on the command
         # line (`mio fmt examples/contact.mho`) named a file that is not there ("File not found").
+        # READ AS UTF-8, which is what the child writes: its main() reconfigures its streams to
+        # UTF-8. Decoded with the locale codec, cp1252 on a Windows terminal, a refusal's dash came
+        # back as three wrong characters and a byte cp1252 has no character for ended fmt.
         r = _sp.run([sys.executable, os.path.abspath(__file__), "check", str(probe.resolve())],
                     cwd=str(probe.parent),
-                    capture_output=True, text=True, timeout=1800)
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800)
     finally:
         if probe_dir is not None:
             _shutil.rmtree(probe_dir, ignore_errors=True)

@@ -69,10 +69,45 @@ def _grammar_dotted_words():
     return _GRAMMAR_DOTTED
 
 
+_GRAMMAR_DOTTED_PATTERNS = None
+
+
+def _grammar_dotted_patterns():
+    """Every terminal the grammar spells as a REGEX that opens with `word.` (`AS_STRING: /as\\.text\\b/`,
+    `/as\\.(?:boolean|bool)\\b/`, `/as\\.[a-zA-Z_]...`), compiled, read once. The literal reading above
+    saw only quoted words, so `as.int` and `as.json` were left for the grammar while `as.text`, `as.bool`,
+    `as.dec` and `as.usd` were still marked as a field of a variable named `as` (found 2026-12-07: after a
+    miohttp block's `as sent`, `note (amount as.text)` failed with "No terminal matches '_'")."""
+    global _GRAMMAR_DOTTED_PATTERNS
+    if _GRAMMAR_DOTTED_PATTERNS is None:
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(here, 'mohio_data', 'mohio.lark')
+        if not os.path.exists(path):
+            path = os.path.join(here, 'mohio.lark')
+        with open(path, encoding='utf-8') as fh:
+            grammar = fh.read()
+        found = []
+        for pat in re.findall(r'^[A-Z_][A-Z0-9_]*(?:\.\d+)?\s*:\s*/(.+?)/[a-z]*\s*(?://.*)?$', grammar, re.M):
+            # ONLY the `as.` family: the casts and formats. Other patterned heads (`result.`, `db.`, `sh.`,
+            # `env.`) name things a program reads as variables, and how those are marked is unchanged.
+            if pat.startswith('as\\.'):
+                try:
+                    found.append(re.compile(pat))
+                except re.error:  # SILENT-OK: a pattern Python cannot compile is no evidence either way; the literal check still runs
+                    continue
+        _GRAMMAR_DOTTED_PATTERNS = tuple(found)
+    return _GRAMMAR_DOTTED_PATTERNS
+
+
 def _is_grammar_dotted(left: str, rest: str) -> bool:
-    """True when `left` + its first `.member` is a dotted keyword of the grammar."""
+    """True when `left` + its first `.member` is a dotted keyword of the grammar, spelled as a quoted word
+    or as a pattern."""
     member = rest[1:].split('.', 1)[0].lower()
-    return (left, member) in _grammar_dotted_words()
+    if (left, member) in _grammar_dotted_words():
+        return True
+    word = left + '.' + member
+    return any(p.match(word) and p.match(word).end() == len(word) for p in _grammar_dotted_patterns())
 
 
 def pretokenize(source: str, user_symbols: Set[str],

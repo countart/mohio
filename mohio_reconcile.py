@@ -96,7 +96,13 @@ class LookupResolver(OutcomeResolver):
                     return Resolution(None, "%s answered %d with a body that is not JSON"
                                       % (self.lookup, status))
                 return Resolution("done", "%s answered %d: the service has it" % (self.lookup, status))
-            parsed = json.loads(raw)
+            from mohio_interpreter import strict_json_loads, DuplicateJSONKey
+            try:
+                parsed = strict_json_loads(raw)
+            except DuplicateJSONKey as d:
+                # A key named twice cannot be read one way (C03), so it settles nothing either way.
+                return Resolution(None, "%s answered %d naming the key \"%s\" twice; nothing is concluded "
+                                  "from an ambiguous answer" % (self.lookup, status, d.key))
             if self.interp._outbound_body_recognized(op, parsed, ctx):
                 return Resolution("done", "%s answered %d: the service has it" % (self.lookup, status))
             return Resolution(None, "%s answered %d with a body it does not recognize" % (self.lookup, status))

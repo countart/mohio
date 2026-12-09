@@ -325,7 +325,8 @@ check("...as plaintext, since that is what was written",
 check("...naming the key", rows and rows[0].get('key') == 'notes.txt', rows)
 
 print("\n-- a file that IS sealed is recognised as such by every verb --")
-SEALED = MohioInterpreter(verbose=False)._seal_upload_body(b"SENSITIVE MEDICAL CONTENT")
+# Sealed the way Mohio seals it, bound to the name the program reads it by (CF-SEC-FILE-001).
+SEALED = MohioInterpreter(verbose=False)._seal_upload_body(b"SENSITIVE MEDICAL CONTENT", "sealed.bin")
 rows, _o = verbs('miofile.copy "sealed.bin" to "c.bin"\n'
                  'miofile.move "c.bin" to "m.bin"\n'
                  'miofile.delete "m.bin"\nshow "d"\n',
