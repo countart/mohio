@@ -9,7 +9,7 @@
 **The first AI-native programming language - where AI reasoning is a compiler-enforced primitive, not a library, not an API, not an afterthought.**
 
 [![BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-teal.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-6.0.5.7-0D7377.svg)](https://github.com/countart/mohio/releases)
+[![Release](https://img.shields.io/badge/release-6.0.5.8-0D7377.svg)](https://github.com/countart/mohio/releases)
 [![Discord](https://img.shields.io/badge/Discord-Join%20us-5865F2.svg)](https://discord.gg/9tq7tGSNYE)
 [![X](https://img.shields.io/badge/X-@mohiolang-000000.svg)](https://x.com/mohiolang)
 [![LinkedIn](https://img.shields.io/badge/LinkedIn-Mohio-0077B5.svg)](https://linkedin.com/company/mohiolang)
@@ -474,6 +474,15 @@ require paid compliance review and arrive after that work completes. Mohio activ
 technical enforcement controls - it is not, and does not claim to be, a guarantee of
 legal compliance.
 
+**Known limitations (6.0.5.8), slated for 6.0.5.9:** two security findings remain open
+in this release. On an idempotent route, a repeated request key returns the stored answer
+without re-running a body-level (custom) authority check, so a maker/checker grant revoked
+between the first request and a replay of the same key is not re-enforced on the cached path
+(a declared `require role` / `require person` is still re-checked on every request). And a
+protected image assembled from parts (concatenation, a record field, inline multipart) can
+reach the outbound egress gate without its protection class and be sent. Both are tracked for
+6.0.5.9; text protection travels through composition and is unaffected.
+
 ---
 
 ## Documentation
@@ -554,7 +563,7 @@ No contract. No commitment. No cost. Email **hello@mohio.io** with your sector a
 
 ## License and intellectual property
 
-Free to use under the **Mohio Business Source License 1.1 (BSL)** - see [`LICENSE`](LICENSE) and [`LICENSE-SCOPE.md`](LICENSE-SCOPE.md). First public distribution 2026-12-09; Change Date 2030-12-09, Change License AGPL-3.0-or-later. The full language, compiler, standard built-ins, and community sector profiles are included; the commercial runtime adds `miochain`, `miovault`, managed `mioknow`, and certified sector profiles.
+Free to use under the **Mohio Business Source License 1.1 (BSL)** - see [`LICENSE`](LICENSE) and [`LICENSE-SCOPE.md`](LICENSE-SCOPE.md). First public distribution 2026-12-14; Change Date 2030-12-14, Change License AGPL-3.0-or-later. The full language, compiler, standard built-ins, and community sector profiles are included; the commercial runtime adds `miochain`, `miovault`, managed `mioknow`, and certified sector profiles.
 
 Compiler-enforced AI-safety primitives, sector-activated compliance enforcement, deterministic runtime boundary gates on AI agents, and agent-native structured compiler output are the subject of provisional patent applications filed with the USPTO.
 

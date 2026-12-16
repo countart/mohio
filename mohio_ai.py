@@ -165,6 +165,26 @@ def _cost_for_tokens(model, input_tokens, output_tokens):
     in_rate, out_rate = _price_for_model(model)
     return (input_tokens / 1_000_000) * in_rate + (output_tokens / 1_000_000) * out_rate
 
+
+def _require_count(value, present, field, provider):
+    """Turn a provider's reported token count into an int, or REFUSE LOUD when the field is absent.
+
+    Token counts drive cost, and the cost cap exists specifically to catch a breach before it
+    happens (the pricing table above is even rounded UP so a cap can never under-count). A count
+    read as a silent 0 because the provider omitted the field records a real call as costing
+    nothing -- the exact silent under-count the cap must never make -- so an ABSENT field refuses
+    here rather than falling through to $0. A field PRESENT with a value of 0 is a real count and is
+    accepted; only a missing field refuses. A normal provider response always carries usage, so a
+    healthy call is never refused by this."""
+    if not present:
+        raise AiProviderError(
+            f"{provider} returned no token count for '{field}', so this call's cost cannot be "
+            f"computed. Mohio refuses rather than record it as $0, which would let real spend slip "
+            f"past the cost cap. The provider's response is missing a documented usage field -- "
+            f"retry the call, or check the provider's status.",
+            stage="call", provider=provider.lower())
+    return int(value) if value is not None else 0
+
 @dataclass
 class CompletionResult:
     """_complete()'s real return shape (2026-08-06). Every provider's raw response DOES
@@ -283,6 +303,37 @@ class AiProviderError(RuntimeError):
         self.status = status
 
 
+class AiAnswerRepeatsKey(AiProviderError):
+    """A provider's JSON answer names a key twice in one object (6.0.5.8, the AI sibling of C03).
+
+    Python's parser keeps the LAST value of a repeated key and another reader keeps the first, so
+    `{"result": false, "result": true}` or `{"confidence": 0.1, "confidence": 0.99}` says two things;
+    it was read last-wins. It is refused, never resolved, the same rule a request body, a mioconnect
+    answer and a miohttp answer follow. The call reached the provider and an answer came back, so the
+    stage is `response validation`, and `failure.error` names the code."""
+
+    def __init__(self, what, key, provider=None):
+        super().__init__(
+            f"{what}: the answer names the key \"{key}\" twice in one JSON object. A repeated key is "
+            f"ambiguous: one reader keeps the first value and another the last, so the answer is refused "
+            f"rather than read either way. Nothing was read from this answer.",
+            stage="response validation", provider=provider)
+        self.key = key
+        self.detail = f"duplicate_json_key \"{key}\""
+
+
+def _answer_loads(raw, what, provider=None, **kw):
+    """JSON from an AI provider, refusing a key named twice in one object (AiAnswerRepeatsKey)."""
+    def _once(pairs):
+        seen = set()
+        for k, _v in pairs:
+            if k in seen:
+                raise AiAnswerRepeatsKey(what, k, provider)
+            seen.add(k)
+        return dict(pairs)
+    return json.loads(raw, object_pairs_hook=_once, **kw)
+
+
 def _provider_label(model, route_provider=None):
     """Who a call went to, from the routed provider or the model name, for a failure's detail."""
     if route_provider:
@@ -359,6 +410,7 @@ class ResolvedChain:
         self._active_index = 0          # index into providers list
         self._fallback_count = 0        # how many mid-loop fallbacks occurred
         self._fallback_log: list[str] = []  # audit trail of forced switches
+        self.answer_refused = None       # a provider's answer refused while resolving (AiAnswerRepeatsKey)
 
     def resolve(self, test_fn) -> bool:
         """
@@ -519,13 +571,13 @@ def _parse_response(raw: str, return_type: str) -> tuple[Any, float, str]:
 
     from decimal import Decimal as _Dec
     try:
-        data = json.loads(text, parse_float=_Dec)            # exact numbers (2026-10-05)
+        data = _answer_loads(text, "the model's decision", parse_float=_Dec)   # exact numbers (2026-10-05)
     except json.JSONDecodeError:
         # Try extracting the first JSON object from the response
         match = re.search(r'\{[^{}]+\}', text, re.DOTALL)
         if match:
             try:
-                data = json.loads(match.group(), parse_float=_Dec)
+                data = _answer_loads(match.group(), "the model's decision", parse_float=_Dec)
             except json.JSONDecodeError:
                 raise AiProviderError(f"Model returned unparseable response: {text[:100]}")
         else:
@@ -864,6 +916,13 @@ class AnthropicAiRuntime:
                 self._complete_provider(_entry_provider(entry), _entry_model(entry),
                                         "Reply with: ok", "ping", temperature=0, max_tokens=5)
                 return True
+            except AiAnswerRepeatsKey as e:
+                # The provider answered, so it is not unreachable: its answer was refused. Kept on the
+                # chain, so a chain that resolves to nothing says why instead of "unreachable".
+                e.provider = e.provider or _entry_label(entry)
+                chain.answer_refused = e
+                print(f"  [ai.connect] Provider {_entry_label(entry)!r} answer refused: {e}")
+                return False
             except Exception as e:
                 print(f"  [ai.connect] Provider {_entry_label(entry)!r} unavailable: {type(e).__name__}")
                 return False
@@ -922,8 +981,14 @@ class AnthropicAiRuntime:
             usage = getattr(msg, 'usage', None)
             return CompletionResult(
                 text=msg.content[0].text,
-                input_tokens=(getattr(usage, 'input_tokens', 0) or 0) if usage else 0,
-                output_tokens=(getattr(usage, 'output_tokens', 0) or 0) if usage else 0,
+                input_tokens=_require_count(
+                    getattr(usage, 'input_tokens', None),
+                    usage is not None and getattr(usage, 'input_tokens', None) is not None,
+                    'input_tokens', 'Anthropic'),
+                output_tokens=_require_count(
+                    getattr(usage, 'output_tokens', None),
+                    usage is not None and getattr(usage, 'output_tokens', None) is not None,
+                    'output_tokens', 'Anthropic'),
                 resolved_model=str(getattr(msg, 'model', '') or ''),
                 sampling=_sampling_mode,
                 truncated=(getattr(msg, 'stop_reason', None) == 'max_tokens'),
@@ -998,8 +1063,14 @@ class AnthropicAiRuntime:
         usage = getattr(msg, "usage", None)
         return CompletionResult(
             text=msg.content[0].text,
-            input_tokens=(getattr(usage, "input_tokens", 0) or 0) if usage else 0,
-            output_tokens=(getattr(usage, "output_tokens", 0) or 0) if usage else 0,
+            input_tokens=_require_count(
+                getattr(usage, "input_tokens", None),
+                usage is not None and getattr(usage, "input_tokens", None) is not None,
+                "input_tokens", "Anthropic"),
+            output_tokens=_require_count(
+                getattr(usage, "output_tokens", None),
+                usage is not None and getattr(usage, "output_tokens", None) is not None,
+                "output_tokens", "Anthropic"),
             resolved_model=str(getattr(msg, "model", "") or ""),
             sampling=_sampling_mode,
             truncated=(getattr(msg, "stop_reason", None) == "max_tokens"))
@@ -1059,12 +1130,17 @@ class AnthropicAiRuntime:
             headers=dict(_auth_header(key), **{"Content-Type": "application/json"}), method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
         with urllib.request.urlopen(req, timeout=60) as r:
-            data = _json.loads(r.read().decode())
-        usage = data.get("usage") or {}
+            data = _answer_loads(r.read().decode(), "the AI provider's answer", _provider_label(model))
+        usage = data.get("usage")
+        _u = usage if isinstance(usage, dict) else {}
         return CompletionResult(
             text=data["choices"][0]["message"]["content"],
-            input_tokens=usage.get("prompt_tokens", 0) or 0,
-            output_tokens=usage.get("completion_tokens", 0) or 0,
+            input_tokens=_require_count(_u.get("prompt_tokens"),
+                                        _u.get("prompt_tokens") is not None,
+                                        "prompt_tokens", _provider_label(model)),
+            output_tokens=_require_count(_u.get("completion_tokens"),
+                                         _u.get("completion_tokens") is not None,
+                                         "completion_tokens", _provider_label(model)),
             resolved_model=str(data.get("model", "") or ""),
             truncated=(data["choices"][0].get("finish_reason") == "length"),
             # THIS PROVIDER TAKES THE PARAMETER, and the value sent is the one recorded. The
@@ -1096,17 +1172,22 @@ class AnthropicAiRuntime:
             headers={"Content-Type": "application/json"}, method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
         with urllib.request.urlopen(req, timeout=60) as r:
-            data = _json.loads(r.read().decode())
+            data = _answer_loads(r.read().decode(), "the AI provider's answer", "gemini")
         # Field names per Gemini's documented generateContent response shape
         # (usageMetadata.promptTokenCount / .candidatesTokenCount). NOT live-verified
         # against a real Gemini response in this build (no key available) -- flagging
         # that explicitly rather than overclaiming; verify against a real call before
         # relying on Gemini cost figures specifically.
-        usage = data.get("usageMetadata") or {}
+        usage = data.get("usageMetadata")
+        _u = usage if isinstance(usage, dict) else {}
         return CompletionResult(
             text=data["candidates"][0]["content"]["parts"][0]["text"],
-            input_tokens=usage.get("promptTokenCount", 0) or 0,
-            output_tokens=usage.get("candidatesTokenCount", 0) or 0,
+            input_tokens=_require_count(_u.get("promptTokenCount"),
+                                        _u.get("promptTokenCount") is not None,
+                                        "promptTokenCount", "Gemini"),
+            output_tokens=_require_count(_u.get("candidatesTokenCount"),
+                                         _u.get("candidatesTokenCount") is not None,
+                                         "candidatesTokenCount", "Gemini"),
             # `modelVersion` per Gemini's documented response shape. Carries the same
             # not-live-verified caveat as the token counts directly above.
             resolved_model=str(data.get("modelVersion", "") or ""),
@@ -1191,8 +1272,9 @@ class AnthropicAiRuntime:
             headers={"Content-Type": "application/json"}, method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
         with urllib.request.urlopen(req, timeout=30) as r:
-            data = _json.loads(r.read().decode())
-        return data.get("totalTokens", 0) or 0
+            data = _answer_loads(r.read().decode(), "the AI provider's answer", "gemini")
+        return _require_count(data.get("totalTokens"), data.get("totalTokens") is not None,
+                              "totalTokens", "Gemini")
 
     # ── ai.create generators: text / image / video / audio (multi-provider) ───
     # WHERE A GENERATION GOES. With `using NAME` the chain the program declared is the ONLY place it
@@ -1224,6 +1306,10 @@ class AnthropicAiRuntime:
                       f"(no ai.connect block declared it) -- {who} "
                       f"named it with 'using {chain_name}' but there is "
                       f"nothing to resolve.")
+        elif not chain.resolved and getattr(chain, 'answer_refused', None) is not None:
+            # A provider answered and its answer was refused (a key named twice): that is the reason,
+            # in its own words, not "unreachable".
+            return chain.answer_refused
         elif not chain.resolved:
             reason = (f"ai.connect chain '{chain_name}' failed to resolve -- "
                       f"every declared provider was unreachable.")
@@ -1397,7 +1483,7 @@ class AnthropicAiRuntime:
             headers=dict(_auth_header(key), **{"Content-Type": "application/json"}), method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
         with urllib.request.urlopen(req, timeout=120) as r:
-            data = _json.loads(r.read().decode())
+            data = _answer_loads(r.read().decode(), "the AI provider's answer", provider)
         item = data["data"][0]
         handle = item.get("url") or item.get("b64_json")
         if not handle:
@@ -1419,7 +1505,7 @@ class AnthropicAiRuntime:
             headers={"Content-Type": "application/json"}, method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
         with urllib.request.urlopen(req, timeout=120) as r:
-            data = _json.loads(r.read().decode())
+            data = _answer_loads(r.read().decode(), "the AI provider's answer", provider)
         preds = data.get("predictions", [{}])
         handle = preds[0].get("bytesBase64Encoded") or preds[0].get("image")
         if not handle:
@@ -1463,7 +1549,7 @@ class AnthropicAiRuntime:
                                      headers=hdr, method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
         with urllib.request.urlopen(req, timeout=60) as r:
-            job = _json.loads(r.read().decode())
+            job = _answer_loads(r.read().decode(), "the AI provider's answer", provider)
         job_id = job.get("id")
         for _ in range(120):  # poll up to ~10 min
             if job.get("status") in ("completed", "succeeded"):
@@ -1474,7 +1560,7 @@ class AnthropicAiRuntime:
             preq = urllib.request.Request(f"{base}/videos/{job_id}", headers=hdr)
             # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
             with urllib.request.urlopen(preq, timeout=30) as r:
-                job = _json.loads(r.read().decode())
+                job = _answer_loads(r.read().decode(), "the AI provider's answer", provider)
         # T1-SILENT-SWEEP-BATCH6-10 (2026-08-15): the loop used to fall through with no
         # timeout check, `return job.get("url") or job_id` then silently returned the BARE
         # JOB ID as if it were a completed video URL -- an unfinished job looked identical
@@ -1507,7 +1593,7 @@ class AnthropicAiRuntime:
             headers={"Content-Type": "application/json"}, method="POST")
         # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
         with urllib.request.urlopen(req, timeout=60) as r:
-            op = _json.loads(r.read().decode())
+            op = _answer_loads(r.read().decode(), "the AI provider's answer", provider)
         op_name = op.get("name")
         for _ in range(120):
             if op.get("done"):
@@ -1516,7 +1602,7 @@ class AnthropicAiRuntime:
             preq = urllib.request.Request(f"{base}/{op_name}{_q}")
             # EGRESS-EXEMPT: AI provider transport; the AI boundary is gated in the interpreter (_egress_refuse('ai')) before any provider call
             with urllib.request.urlopen(preq, timeout=30) as r:
-                op = _json.loads(r.read().decode())
+                op = _answer_loads(r.read().decode(), "the AI provider's answer", provider)
         # T1-SILENT-SWEEP-BATCH6-10 (2026-08-15): sibling of the OpenAI video fix above --
         # the loop used to fall through with no timeout check, and the final `or op_name`
         # silently returned the bare OPERATION NAME as if it were a completed video URI.
@@ -1615,6 +1701,8 @@ class AnthropicAiRuntime:
                 _res = self._complete(m, system or "You are an agent. Answer the request "
                                       "directly.",
                                       _user, temperature, mt)   # _complete ticks the cap
+            except AiAnswerRepeatsKey:
+                raise                       # the answer refused, in its own words (response validation)
             except Exception as e:
                 raise AiProviderError(f"ai.agent provider call failed: {type(e).__name__}: {e}",
                                       stage="call", provider=_provider_label(m),
@@ -1645,8 +1733,12 @@ class AnthropicAiRuntime:
             raise AiProviderError(f"ai.agent provider call failed: {type(e).__name__}: {e}",
                                   stage="call", provider="anthropic", status=_http_status(e))
         usage  = getattr(msg, 'usage', None)
-        in_tok  = (getattr(usage, 'input_tokens', 0) or 0) if usage else 0
-        out_tok = (getattr(usage, 'output_tokens', 0) or 0) if usage else 0
+        in_tok  = _require_count(getattr(usage, 'input_tokens', None),
+                                 usage is not None and getattr(usage, 'input_tokens', None) is not None,
+                                 'input_tokens', 'Anthropic')
+        out_tok = _require_count(getattr(usage, 'output_tokens', None),
+                                 usage is not None and getattr(usage, 'output_tokens', None) is not None,
+                                 'output_tokens', 'Anthropic')
         tokens = in_tok + out_tok
         # Price the model the provider says it ran (msg.model, the resolved id on the Claude SDK
         # path), not the requested alias -- the same rule decide() uses. Falls back to the requested
@@ -1872,6 +1964,11 @@ class AnthropicAiRuntime:
             # the "dead model / network failure" case, not a low-confidence opinion, so
             # it raises rather than returning a fell_back AiDecision that would be
             # indistinguishable from one (2026-08-04 ruling).
+            if isinstance(_call_err, AiAnswerRepeatsKey):
+                # The call reached the provider and its answer repeated a key: that is the answer
+                # refused (response validation), not the call failing, so it keeps its own words.
+                _call_err.provider = _call_err.provider or _provider_label(model, _route_provider)
+                raise _call_err
             raise AiProviderError(error_msg, stage="call",
                                   provider=_provider_label(model, _route_provider),
                                   status=_http_status(_call_err))

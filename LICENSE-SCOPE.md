@@ -1,10 +1,10 @@
 # LICENSE-SCOPE.md
 
-Release: 6.0.5.7
-Source-control tag: v6.0.5.7
-First public distribution date: 2026-12-09
+Release: 6.0.5.8
+Source-control tag: v6.0.5.8
+First public distribution date: 2026-12-15
 License: Business Source License 1.1
-Change Date: 2030-12-09
+Change Date: 2030-12-15
 Change License: AGPL-3.0-or-later - match LICENSE
 
 ---

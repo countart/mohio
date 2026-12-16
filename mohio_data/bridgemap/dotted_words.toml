@@ -234,7 +234,7 @@ check: done
 # Rebuilt by gen_dotted_rules.py. Do not hand-edit inside this block.
 
 [generated]
-grammar_sha256_16 = "14646414c5335af5"
+grammar_sha256_16 = "e3d49fb215100edf"
 fixed_dotted_keyword_count = 193
 
 # Every fixed dotted keyword in the grammar (string terminals such as "remove.html").

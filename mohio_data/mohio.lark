@@ -1969,9 +1969,17 @@ client_stmt: PUT client_value INTO sel                               -> client_p
            | _UNMARK sel _AS STATE_NAME                            -> client_unmark
            | TOGGLE sel _AS STATE_NAME                              -> client_markstate
            | _VALIDATE _AS NAME                                    -> client_validate
+           | REQUEST STRING INTO sel client_send_handler* closer      -> client_request
            | REQUEST STRING INTO sel                                 -> client_request
            | SEND sel TO STRING client_send_handler* closer          -> client_send
            | SEND sel TO STRING                                        -> client_send
+           // Form-less `send to "<url>"` -- no selector. It submits the form that fired the
+           // submit (event.currentTarget), so it is valid only inside a client `listen for submit on
+           // <form>` listener; the emitter resolves the form and _compile_listeners refuses it
+           // anywhere else. A class that matches two forms always resolved to the first with a
+           // named selector; this form sends the one actually submitted.
+           | SEND TO STRING client_send_handler* closer              -> client_send
+           | SEND TO STRING                                            -> client_send
            | CHECK client_subject client_when+ client_otherwise? closer -> client_check
            | SHOW sel                                                -> client_show
            | _HIDE sel                                              -> client_hide
@@ -3731,6 +3739,7 @@ where_condition: dotted_name IS ABOVE value_expr                     -> wc_above
                | dotted_name IS_NOT ABOVE value_expr                  -> wc_not_above
                | dotted_name IS_NOT BELOW value_expr                  -> wc_not_below
                | dotted_name IS_NOT _MORE _THAN value_expr          -> wc_not_above
+               | dotted_name IS_NOT _GREATER _THAN value_expr       -> wc_not_above   // was a 500 (6.0.5.8)
                | dotted_name IS_NOT _LESS _THAN value_expr          -> wc_not_below
                // `is not after DATE` = on-or-before (through end of that day); `is not before DATE`
                // = on-or-after (from the start of that day). The inclusive single date bound, the
@@ -3771,6 +3780,7 @@ where_condition: dotted_name IS ABOVE value_expr                     -> wc_above
                | dotted_name IS NOT ABOVE value_expr                  -> wc_not_above
                | dotted_name IS NOT BELOW value_expr                  -> wc_not_below
                | dotted_name IS NOT _MORE _THAN value_expr            -> wc_not_above
+               | dotted_name IS NOT _GREATER _THAN value_expr         -> wc_not_above   // was a 500 (6.0.5.8)
                | dotted_name IS NOT _LESS _THAN value_expr            -> wc_not_below
                // The spaced tokenisation of `is not after/before DATE` (combined IS_NOT form above);
                // must sit BEFORE wc_is / wc_not_is or the catch-all reads `not` as the value, exactly
@@ -3924,7 +3934,14 @@ inject_clause: INJECT INTO NAME
 // CONDITIONS
 // ─────────────────────────────────────────────────────────────
 
-condition: value_expr IS NOT? value_expr      -> cond_is
+// The spaced negated comparisons sit FIRST, ahead of cond_is, for the reason the where block gives: the
+// catch-all reads `not` then `more` as the value and the rest of the line (`than 14`) as a statement.
+condition: value_expr IS NOT _MORE _THAN value_expr    -> cond_is_atmost
+         | value_expr IS NOT _GREATER _THAN value_expr -> cond_is_atmost
+         | value_expr IS NOT ABOVE value_expr          -> cond_is_atmost
+         | value_expr IS NOT _LESS _THAN value_expr    -> cond_is_atleast
+         | value_expr IS NOT BELOW value_expr          -> cond_is_atleast
+         | value_expr IS NOT? value_expr      -> cond_is
          | value_expr CMP_OP value_expr        -> cond_cmp
          | value_expr ABOVE value_expr         -> cond_above
          | value_expr BELOW value_expr         -> cond_below
@@ -3941,6 +3958,19 @@ condition: value_expr IS NOT? value_expr      -> cond_is
          | value_expr IS _EVEN                   -> cond_is_even
          | value_expr IS _ODD                    -> cond_is_odd
          | value_expr IS ABOVE value_expr      -> cond_is_above
+         // `is greater than` (6.0.5.8): where_condition had it and this rule did not, so in a compound
+         // (`x is less than 0 or x is greater than 14`, a while, an unless) it fell to cond_is and read
+         // `greater` as a variable: a 500, or, greater-first in an `or`, neither branch with no error.
+         | value_expr IS _GREATER _THAN value_expr -> cond_is_above
+         // The negated forms, the same gap (6.0.5.8): a single `when x is not more than 14` reads as
+         // where_condition, but in a compound `is not` (pretokenized to `is.not`) fell to cond_is_not
+         // and read `more` as the value: no branch ran, or a 500. `<=` and `>=`, as `is not above` is
+         // everywhere else (not_above / not_below).
+         | value_expr IS_NOT _MORE _THAN value_expr    -> cond_is_atmost
+         | value_expr IS_NOT _GREATER _THAN value_expr -> cond_is_atmost
+         | value_expr IS_NOT ABOVE value_expr          -> cond_is_atmost
+         | value_expr IS_NOT _LESS _THAN value_expr    -> cond_is_atleast
+         | value_expr IS_NOT BELOW value_expr          -> cond_is_atleast
          | value_expr IS BELOW value_expr      -> cond_is_below
          | value_expr IS_NOT value_expr        -> cond_is_not
          | value_expr IS_EMPTY                 -> cond_is_empty
@@ -3959,9 +3989,18 @@ condition: value_expr IS NOT? value_expr      -> cond_is
          | value_expr CONTAINS value_expr      -> cond_contains
          | value_expr STARTS_WITH value_expr   -> cond_starts
          | value_expr ENDS_WITH value_expr     -> cond_ends
+         // The SPACED `starts with` / `ends with` (6.0.5.8 reconcile): where_condition carried both
+         // the dotted (`starts.with`) and the spaced forms, the general condition rule only the dotted,
+         // so `when name starts with "a" and ...` (a compound), a `while` and a trailing `unless` fell
+         // to the two-statement error while `name starts.with "a"` worked. Aliased to the same
+         // cond_starts / cond_ends nodes; _cond_str_op filters the STARTS / _WITH tokens out, so the
+         // children are identical to the dotted form and the transformer is unchanged.
+         | value_expr STARTS _WITH value_expr  -> cond_starts
+         | value_expr _ENDS _WITH value_expr   -> cond_ends
          // The moment forms (Q3, RULED yes by Ron 2026-11-18): the same wc_* comparisons a `where` and a
          // `when` answer, so an `unless`, a `while` and a compound `when ... and ...` take them too, with the
-         // same whole-day rule. `is between` stays with `where` and `when`: its `and` is the compound's `and`.
+         // same whole-day rule. `is between` is included too (below): the 2026-11-18 worry that its own
+         // `and` collides with the compound's `and` was measured false in 6.0.5.8 and it was added.
          | dotted_name IS STR_AFTER since_anchor               -> wc_after
          | dotted_name IS STR_BEFORE since_anchor              -> wc_before
          | dotted_name IS_NOT STR_AFTER since_anchor            -> wc_not_after
@@ -3971,6 +4010,19 @@ condition: value_expr IS NOT? value_expr      -> cond_is
          | dotted_name IS OLDER THAN since_anchor               -> wc_older
          | dotted_name IS NEWER THAN since_anchor               -> wc_newer
          | dotted_name IS_IN time_period_expr                   -> wc_time_in
+         // `is between` (6.0.5.8): the 2026-11-18 note here held that between's own `and` would
+         // collide with the compound's `and`. Measured: it does not. Each bound is a `value_expr`,
+         // which never produces `and`/`or`, so the between consumes exactly `BETWEEN value_expr AND
+         // value_expr` and any trailing `and`/`or` can only be the compound's -- an incomplete-between
+         // parse is not a valid condition, so Earley has no second grouping to pick. Single `when` read
+         // it via where_condition; a compound (`and`/`or`), a `while` and a trailing `unless` fell to
+         // the general rule, which lacked it, and failed loud. Gate 179/179 with this added, every
+         // adversarial grouping checked for a silent misparse. The since_anchor form sits FIRST so a
+         // bare date anchor wins, exactly as where_condition orders its two between forms (3737-3738):
+         // without it a bare-date between parsed but failed loud at run in a compound while a single
+         // `when` resolved it, an inconsistency.
+         | dotted_name IS BETWEEN since_anchor AND since_anchor -> wc_between
+         | dotted_name IS BETWEEN value_expr AND value_expr     -> wc_between
          | NOT condition                       -> cond_not
          | condition AND condition             -> cond_and
          | condition OR condition              -> cond_or
@@ -4768,9 +4820,10 @@ decode_stmt: DECODE_KW value_expr _FROM (NAME | TYPE_NAME) (_AS NAME)?
 
 // ── parse — string to typed value ────────────────────────────
 // parse "2026-03-31" as date
-// parse "14:30" as time
 // parse form.dob as datetime
 // parse "42.5" as decimal
+// Reads text, int, decimal, boolean, date, datetime or json; any other type word, or a value that
+// is not written as the type, refuses (it used to hand back the input unchanged).
 
 PARSE_KW.2: /parse(?![A-Za-z0-9_])/
 

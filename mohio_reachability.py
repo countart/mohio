@@ -1120,10 +1120,9 @@ def scan_mongo_join_unbuilt(program):
     a second aggregation and a $unionWith, a later unit), a nested `with` chain, and more than
     one top-level `with` (siblings) -- both refused by join_select_chain, since
     _run_join_chain_query/_run_join_siblings call it regardless of engine and the SQL base
-    class's own chain builder has no cursor on a document store. Query connection resolution
-    today only wires the connection named `db` (scan_query_connection_name's own refusal for
-    any other name), so finding `db`'s declared driver is finding the one connection this scan
-    needs to know about -- not a general multi-connection resolver.
+    class's own chain builder has no cursor on a document store. The engine is the one the
+    statement's own connection declares (`find x in reports.y` asks `reports`); a source that names
+    no connection is on the default (`db`, or the first declared when none is called `db`).
     """
     errors = []
     declared = {}   # connection name -> driver string, lowercased
@@ -1162,8 +1161,9 @@ def scan_mongo_join_unbuilt(program):
         if type(node).__name__ in ('FindBlock', 'RetrieveBlock'):
             src = getattr(node, 'source', None)
             parts = getattr(src, 'parts', None) or []
-            conn_name = str(parts[0]) if parts else 'db'
-            driver = declared.get(conn_name, declared.get('db', ''))
+            _default = 'db' if 'db' in declared else next(iter(declared), 'db')
+            conn_name = str(parts[0]) if parts and str(parts[0]) in declared else _default
+            driver = declared.get(conn_name, '')
             if driver in ('mongodb', 'mongo'):
                 _joins = [b for b in (getattr(node, 'body', None) or [])
                          if type(b).__name__ == 'JoinBlock']
@@ -1304,6 +1304,12 @@ def scan_list_type_word_declared(program):
     return errors
 
 
+# The type words `parse VALUE as TYPE` reads (mohio_interpreter's _PARSE_READS holds the same set, each
+# with how the value must be written).
+_PARSE_READS = frozenset(('text', 'text.long', 'int', 'integer', 'number', 'dec', 'decimal', 'bool',
+                          'boolean', 'date', 'datetime', 'json'))
+
+
 def scan_unknown_types(program):
     """Every type slot must name a known type or a declared shape."""
     errors = []
@@ -1345,6 +1351,17 @@ def scan_unknown_types(program):
                     msg,
                     line=getattr(node, 'line', 0) or 0,
                     hint="A type slot takes a known type or a declared shape."))
+            elif type(node).__name__ == 'ParseStmt' and t.strip().lower() not in _PARSE_READS:
+                # A known type parse does not read (`email`, `uuid`, a shape, `dec.2`, a currency) used to
+                # hand back the input unchanged at run; the executor refuses it now, and so does check.
+                line = getattr(node, 'line', 0) or 0
+                errors.append(CompileError(
+                    f"Line {line}: parse does not read a value as `{t.strip()}`, so this line would refuse "
+                    f"when it runs. Parse reads text, int, decimal, boolean, date, datetime or json.",
+                    line=line,
+                    hint=("Parse to one of those, then use the value: `parse value as decimal as amount`. "
+                          "Precision and currency belong to the field the value is stored in."),
+                    code="parse_type_not_read"))
         for f in fields(node):
             walk(getattr(node, f.name, None))
 
@@ -1882,6 +1899,32 @@ def scan_unknown_db_driver(program):
             if not is_supported_driver(driver):
                 errors.append(CompileError(unknown_driver_message(driver),
                                            line=getattr(node, 'line', 0) or 0))
+            # The one address check can see is the `default` written on the connect line. An option it
+            # carries that the engine's connection does not refuses here as it does at run (v6.0.5.8),
+            # the same address_options the runtime reads. An address held in a variable is seen at run.
+            _default = str(getattr(node, 'default', None) or '')
+            if '://' in _default:
+                from mohio_db_drivers import driver_from_address, address_options
+                _from = 'the `default` on this connect line'
+                try:
+                    _engine = driver_from_address(_default, _from)
+                except RuntimeError as _scheme:
+                    # A scheme Mohio does not open: the same refusal the run gives, naming the default
+                    # as where the address came from. It is not an option problem, so it carries its own
+                    # code, connect_address_scheme, not connect_address_option.
+                    _what, _, _fix = str(_scheme).partition("\n    To proceed: ")
+                    errors.append(CompileError(f"connect {node.name}: {_what}",
+                                               getattr(node, 'line', 0) or 0, f"To proceed: {_fix}",
+                                               'connect_address_scheme'))
+                    _engine = None
+                try:
+                    if _engine:
+                        address_options(_engine, _default, _from)
+                except RuntimeError as _opt:
+                    _what, _, _fix = str(_opt).partition("\n    To proceed: ")
+                    errors.append(CompileError(f"connect {node.name}: {_what}",
+                                               getattr(node, 'line', 0) or 0, f"To proceed: {_fix}",
+                                               'connect_address_option'))
         for f in fields(node):
             walk(getattr(node, f.name, None))
 
@@ -4158,22 +4201,84 @@ def scan_mixed_connector_chain(program):
 
 
 
+def connections_without_db(program):
+    """The connections a program declares, as ConnectDecl nodes in order, when it declares two or more and
+    none is called `db`; [] otherwise (RULED by Ron, 6.0.5.8). The default connection keeps the governed
+    ledger: the audit trail, the envelope a write and its audit share, and the field register. `db` is
+    that connection by name, and one connection is it by being the only one. With several and none
+    called `db`, the first declared was taken silently; which one is primary is the author's to say, so
+    check and run refuse and ask for `db`, the name the language already gives it."""
+    seen, out, stack = set(), [], [getattr(program, 'statements', None) or []]
+    while stack:
+        n = stack.pop()
+        if n is None or isinstance(n, (str, int, float, bool)):
+            continue
+        if isinstance(n, (list, tuple)):
+            stack.extend(reversed(n))
+            continue
+        if not is_dataclass(n):
+            continue
+        if type(n).__name__ == 'ConnectDecl':
+            name = str(getattr(n, 'name', '') or '')
+            if name == 'db':
+                return []
+            if name and name not in seen:
+                seen.add(name)
+                out.append(n)
+        stack.extend(reversed([getattr(n, f.name, None) for f in fields(n)]))
+    return out if len(out) > 1 else []
+
+
+def no_db_connection_message(conns):
+    """(message, hint) for connections_without_db's refusal, the same words at check and at run."""
+    first = conns[0]
+    names = ", ".join(f"`{getattr(c, 'name', '')}`" for c in conns[:-1]) + f" and `{getattr(conns[-1], 'name', '')}`"
+    line = getattr(conns[1], 'line', 0) or 0
+    src = getattr(first, 'source', None)
+    var = f"env.{src.key}" if getattr(src, 'key', None) else "env.YOUR_DATABASE_URL"
+    engine = str(getattr(first, 'driver', '') or '').strip()
+    msg = (f"Line {line}: this program connects {names}, and none of them is called `db`, so which one keeps "
+           f"the governed ledger (the audit trail, the envelope a write and its audit share, and the field "
+           f"register) cannot be told. The connection called `db` keeps it.")
+    hint = (f"Name the primary connection `db` and read its tables as db.<table>, for example:\n"
+            f"        connect db{(' as ' + engine) if engine else ''} from {var}")
+    return msg, hint
+
+
 def scan_query_connection_name(program):
-    """A query against a connection named anything but the default is refused HERE, not at
-    runtime with a message that used to be false.
+    """A read or write on a named connection is refused HERE when the run would refuse it (C06, 6.0.5.8).
 
-    Every query call site resolves the hardcoded default `'db'`, so
-    `connect primary as sqlite ...` opened a real connection and `find a in primary.orders`
-    answered "needs a database connection, but none is open" -- while one was. The runtime
-    message is correct now, but this is statically visible: the connect name and the query
-    source are both in the source text, so the standing rule puts the refusal at check time,
-    where a developer decides whether to deploy.
+    A statement names its connection by the first word of its table: `find rows in reports.visits`
+    reads `connect reports as ...`. The default connection (`db`, or the only one when a program has one;
+    several with none called `db` refuse, connections_without_db) carries the governed ledger, and
+    governance bound to another connection is 6.1 (RULED
+    by Ron for 6.0.5.8), so a named connection serves what nothing governs and refuses, with the same
+    rules the run applies (_statement_db, mohio_interpreter.py):
 
-    Only fires when the name IS a declared connection. An unknown prefix is somebody else's
-    error (an undeclared connector, a shape ref, a held list) and is not claimed here.
+      - under a sector or a compliance marker, every read and write is governed;
+      - a table whose shape tags a field, or a table no shape declares in a program that tags fields by
+        name, is governed;
+      - a write inside a `transaction` goes to that transaction's connection, and a handler's writes
+        all go to one connection (the run wraps them in one transaction), since one transaction commits
+        on one database;
+      - a join stays on its statement's connection.
+
+    It used to refuse every read on a named connection and let every write through to refuse at run
+    (500, connection_name_not_resolved, nothing stored): the read was loud at check and the write only
+    at run. Both now follow the same rules at the same time.
     """
     errors = []
-    declared = {}
+    declared = []
+    sector = [False]
+    tagged_tables, shape_tables = set(), set()
+    loose_tags = [False]
+    tasks = {}
+
+    def tag_of(fld):
+        for m in (getattr(fld, 'modifiers', None) or []):
+            if str(getattr(m, 'modifier_type', '') or '') == 'tag' and str(getattr(m, 'value', '') or '').strip():
+                return True
+        return False
 
     def collect(node):
         if node is None or isinstance(node, (str, int, float, bool)):
@@ -4184,44 +4289,200 @@ def scan_query_connection_name(program):
             return
         if not is_dataclass(node):
             return
-        if type(node).__name__ == 'ConnectDecl':
+        tn = type(node).__name__
+        if tn == 'ConnectDecl':
             n = str(getattr(node, 'name', '') or '')
-            if n:
-                declared[n] = node
+            if n and n not in declared:
+                declared.append(n)
+        elif tn in ('SectorDecl', 'ComplianceDecl'):
+            sector[0] = True
+        elif tn == 'TaskDecl' and str(getattr(node, 'name', '') or ''):
+            tasks.setdefault(str(node.name), node)
+        elif tn == 'ShapeDecl':
+            in_tables = set()
+            for tname, tbl in (getattr(node, 'tables', None) or {}).items():
+                shape_tables.add(str(tname))
+                for fld in (getattr(tbl, 'fields', None) or []):
+                    in_tables.add(id(fld))
+                    if tag_of(fld):
+                        tagged_tables.add(str(tname))
+            for fld in (getattr(node, 'fields', None) or []):
+                if id(fld) not in in_tables and tag_of(fld):
+                    loose_tags[0] = True
         for f in fields(node):
             collect(getattr(node, f.name, None))
 
-    def walk(node):
+    collect(getattr(program, 'statements', None) or [])
+    if not declared:
+        return errors
+    unnamed = connections_without_db(program)
+    if unnamed:
+        # Several connections and none called `db`: which keeps the governed ledger is the author's to
+        # say (RULED by Ron, 6.0.5.8). The rest of this pass reads the first as the default, as the run
+        # would have, so its other findings still make sense once the primary is named.
+        _msg, _hint = no_db_connection_message(unnamed)
+        errors.append(CompileError(_msg, line=getattr(unnamed[1], 'line', 0) or 0, hint=_hint,
+                                   code="default_connection_unnamed"))
+    default = 'db' if 'db' in declared else declared[0]
+
+    def conn_of(src):
+        """The named connection a source names, '' for the default, None when it names no table."""
+        if type(src).__name__ == 'DbRef':
+            return ''
+        parts = getattr(src, 'parts', None)
+        if not parts or len(parts) < 2:
+            return None
+        head = str(parts[0])
+        if head == 'db' or head == default:
+            return ''
+        return head if head in declared else None
+
+    WRITES = ('SaveBlock', 'UpdateBlock', 'SaveOrUpdateBlock', 'SaveAllBlock', 'RemoveBlock',
+              'RemoveAllBlock', 'ModifyBlock')
+
+    def source_of(node):
+        for attr in ('source', 'target', 'collection'):
+            src = getattr(node, attr, None)
+            if src is not None:
+                return src
+        return None
+
+    def refuse(node, conn, table, why, fix):
+        line = getattr(node, 'line', 0) or 0
+        errors.append(CompileError(
+            f"Line {line}: `{conn}{('.' + table) if table else ''}` is refused: {why}",
+            line=line, hint=fix, code="named_connection_refused"))
+
+    def governed(node, conn, table):
+        """The rules every read and write on a named connection meets: a sector, a tagged table, a table
+        no shape declares in a program that tags by name. A statement's table and a map stage's alike."""
+        if sector[0]:
+            refuse(node, conn, table,
+                   "this program is under a sector (or a compliance marker), so every read and write is "
+                   "governed, and governance lives on the default connection in this release.",
+                   "Use the default connection for this table. Whether an untagged table may live on a "
+                   "named connection under a sector is an open ruling (6.0.5.8).")
+        elif table in tagged_tables:
+            refuse(node, conn, table,
+                   f"`{table}` carries classified fields (a tag such as [pii]), and tags, encryption and "
+                   f"their audit live on the default connection in this release.",
+                   f"Keep `{table}` on the default connection.")
+        elif loose_tags[0] and table not in shape_tables:
+            refuse(node, conn, table,
+                   f"this program classifies fields by name (a tag on a shape with no `as table`), and "
+                   f"`{table}` is not declared by a shape, so which of its columns are protected cannot "
+                   f"be known.",
+                   f"Declare `{table}` with `{table} as table` inside a shape, so its columns say whether "
+                   f"they are classified.")
+
+    def walk(node, txn):
         if node is None or isinstance(node, (str, int, float, bool)):
             return
         if isinstance(node, (list, tuple)):
             for c in node:
-                walk(c)
+                walk(c, txn)
             return
         if not is_dataclass(node):
             return
-        src = getattr(node, 'source', None)
-        parts = getattr(src, 'parts', None)
-        if parts and len(parts) >= 2:
-            head = str(parts[0])
-            if head in declared and head != 'db':
-                errors.append(CompileError(
-                    f"This queries `{head}.{parts[1]}`, but the query layer does not resolve "
-                    f"a connection name other than the default yet. `{head}` IS declared and "
-                    f"really does open a connection -- so this would fail when it ran, not "
-                    f"here. Today, name the connection you query `db` "
-                    f"(`connect db as ...`) and refer to it as `db.{parts[1]}`. Naming "
-                    f"connections is a real declared form that is not wired through the "
-                    f"query layer yet; this is not a rule that connections must be called "
-                    f"`db`.",
-                    line=getattr(node, 'line', 0) or 0))
+        tn = type(node).__name__
+        if tn == 'MapStage':
+            # A map data chain's stage names its connection by its qualifier (`reports.visits.total`), and
+            # `flow` reads and writes it with the rules a query meets (_flow_read/_flow_write ask
+            # _statement_db). Checked here too, so a governed table on a named connection refuses at check
+            # and not only when the flow runs (6.0.5.8).
+            q = str(getattr(node, 'qualifier', '') or '')
+            if q in declared and q != 'db' and q != default:
+                governed(node, q, str(getattr(node, 'path', '') or '').partition('.')[0] or None)
+            return
+        src = source_of(node) if tn != 'JoinBlock' else None
+        conn = conn_of(src) if src is not None else None
+        if conn:
+            parts = getattr(src, 'parts', None) or []
+            table = str(parts[1]) if len(parts) > 1 else None
+            governed(node, conn, table)
+            if tn in WRITES and txn is not None and txn != conn:
+                refuse(node, conn, table,
+                       f"it writes to `{conn}` inside a transaction on `{txn or default}`. One transaction "
+                       f"commits on one database, so the writes could not be kept or undone together.",
+                       "Make every write in the transaction go to one connection.")
+            if tn in ('FindBlock', 'RetrieveBlock') and (tagged_tables or loose_tags[0]) and any(
+                    type(b).__name__ == 'SqlBlock' for b in (getattr(node, 'body', None) or [])):
+                refuse(node, conn, table,
+                       "raw sql can reach any table on the connection, and this program classifies fields, so "
+                       "whether it touches a protected column cannot be known.",
+                       "Use find, retrieve and save on the named connection, or run raw sql on the default one.")
+            if tn in ('FindBlock', 'RetrieveBlock'):
+                todo = list(getattr(node, 'body', None) or [])
+                while todo:
+                    b = todo.pop()
+                    if type(b).__name__ == 'JoinBlock':
+                        jc = conn_of(getattr(b, 'source', None)) or ''
+                        if jc != conn:
+                            refuse(node, conn, table,
+                                   f"it joins `{conn}` to `{jc or default}`, and a join runs as one query on "
+                                   f"one database.",
+                                   "Join tables on the same connection, or read the two separately.")
+                        todo.extend(getattr(b, 'body', None) or [])
+        elif conn == '' and tn in WRITES and txn:
+            refuse(node, default, None,
+                   f"it writes to `{default}` inside a transaction on `{txn}`. One transaction commits on one "
+                   f"database, so the writes could not be kept or undone together.",
+                   "Make every write in the transaction go to one connection.")
+        if tn == 'TransactionBlock':      # a saga is not one transaction: each step commits with its compensation
+            walk(getattr(node, 'body', None), '' if txn is None else txn)
+            return
         for f in fields(node):
-            walk(getattr(node, f.name, None))
+            walk(getattr(node, f.name, None), txn)
 
-    for st in (getattr(program, 'statements', None) or []):
-        collect(st)
-    for st in (getattr(program, 'statements', None) or []):
-        walk(st)
+    def handler_writes(node):
+        """The connections a handler's own writes go to; [] for a handler that opens its own transaction or
+        saga, which the run does not wrap."""
+        conns = []
+        own = [False]
+        followed = set()
+
+        def w(x):
+            if x is None or isinstance(x, (str, int, float, bool)):
+                return
+            if isinstance(x, (list, tuple)):
+                for c in x:
+                    w(c)
+                return
+            if not is_dataclass(x):
+                return
+            if type(x).__name__ in ('TransactionBlock', 'SagaDecl'):
+                own[0] = True
+            if type(x).__name__ in WRITES:
+                c = conn_of(source_of(x))
+                if c is not None and c not in conns:
+                    conns.append(c)
+            if type(x).__name__ == 'RunBlock':
+                # The writes a called task makes are the handler's writes too, each task once, transitively:
+                # the run's _handler_write_connections and _walk_write_profile follow `call` the same way. A
+                # task's writes to a second connection were refused only at run (6.0.5.8).
+                _tn = str(getattr(x, 'task_name', '') or '')
+                if _tn in tasks and _tn not in followed:
+                    followed.add(_tn)
+                    w(getattr(tasks[_tn], 'body', None))
+            for f in fields(x):
+                w(getattr(x, f.name, None))
+        w(getattr(node, 'body', None))
+        return [] if own[0] else conns
+
+    from mohio_ast import top_handlers
+    stmts = getattr(program, 'statements', None) or []
+    walk(stmts, None)
+    for h in top_handlers(stmts):
+        conns = handler_writes(h)
+        if len(conns) > 1:
+            line = getattr(h, 'line', 0) or 0
+            names = " and ".join(f"`{c or default}`" for c in conns)
+            errors.append(CompileError(
+                f"Line {line}: this handler writes to {names}. Its writes are kept or undone together (a "
+                f"refusal after a write undoes it), and one transaction commits on one database, so writes to "
+                f"two connections could not be.",
+                line=line, hint="Write to one connection in a handler, or split the work into two handlers.",
+                code="named_connection_refused"))
     return errors
 
 
@@ -4361,13 +4622,14 @@ def scan_multi_database_reference(program):
         # which is what it did until this was probed on the real path.
         _kind = type(node).__name__
         _multi = None
+        _root = 'db'
         if _kind == 'DbRef':
             tbl = str(getattr(node, 'table', '') or '')
             if '.' in tbl and '*' not in tbl:
                 _multi = tbl
         elif _kind == 'DottedName':
             _parts = [str(x) for x in (getattr(node, 'parts', None) or [])]
-            if len(_parts) >= 3 and _parts[0] == 'db' and '*' not in _parts:
+            if len(_parts) >= 3 and _table_root(_parts[0]) and '*' not in _parts:
                 # PHASE 2 ITEM 2 RECONCILIATION. This scanner refused EVERY `db.a.b`, and the
                 # ruled design assigns that exact shape to the canonical field reference:
                 # `db.<table>.<field>` is how table content is reached, and the multi-database
@@ -4383,6 +4645,7 @@ def scan_multi_database_reference(program):
                 #     Four or more is the multi-database form and is still unresolved.
                 if pos in ('source', 'target') or len(_parts) >= 4:
                     _multi = '.'.join(_parts[1:])
+                    _root = _parts[0]
         if _multi:
                 tbl = _multi
                 head = tbl.split('.', 1)[0]
@@ -4393,12 +4656,16 @@ def scan_multi_database_reference(program):
                 # suggested fix reproduces the refusal sends the reader in a circle, which is
                 # worse than a refusal with no advice at all, because they trust it once first.
                 table_only = tbl.rsplit('.', 1)[-1]
+                # The first word is the connection the author wrote (`reports.sales.visits`, C06), so
+                # the refusal and its advice name that connection, never `db` in its place.
+                _resolves = ("the single default connection" if _root == 'db'
+                             else f"the one database the `{_root}` connection opens")
                 errors.append(CompileError(
-                    f"`db.{tbl}` names a database and a table, and the query layer does not "
-                    f"resolve a database name yet -- it resolves the single default "
-                    f"connection. Left alone this reaches the database as a table called "
+                    f"`{_root}.{tbl}` names a database and a table, and the query layer does not "
+                    f"resolve a database name yet -- it resolves {_resolves}. "
+                    f"Left alone this reaches the database as a table called "
                     f"`{head}`, which is not something you wrote, and the error you would get "
-                    f"says `no such table: {head}`. Use `db.{table_only}` against the "
+                    f"says `no such table: {head}`. Use `{_root}.{table_only}` against the "
                     f"connection you declared. Naming several databases on one connection is a "
                     f"real declared part of the design that is not wired through the query "
                     f"layer yet; this is not a rule that there can only ever be one.",
@@ -4810,7 +5077,7 @@ def scan_reference_rule(program):
             parts = [str(x) for x in (getattr(node, 'parts', None) or [])]
             ln = getattr(node, 'line', 0) or 0
             if '*' not in parts and pos not in ('source', 'target'):
-                if len(parts) == 3 and parts[0] == 'db':
+                if len(parts) == 3 and _table_root(parts[0]):
                     tbl, fld = parts[1], parts[2]
                     if tbl not in tables:
                         errors.append(CompileError(
@@ -4836,7 +5103,7 @@ def scan_reference_rule(program):
                             f"`db.{tbl}.{fld}` reads a field `{fld}` that the table `{tbl}` "
                             f"does not declare. {where} declares `{tbl}` with: {real}.",
                             line=ln))
-                elif len(parts) >= 2 and parts[0] not in ('db', 'sh') and parts[0] not in bound \
+                elif len(parts) >= 2 and parts[0] != 'sh' and not _table_root(parts[0]) and parts[0] not in bound \
                         and parts[0] not in inside:
                     head = parts[0]
                     if head in tables:
@@ -7498,6 +7765,15 @@ def _sector_classified_names(program):
     return out
 
 
+def _table_root(word):
+    """True for the first word of a table reference: `db`, or a connection this program declares
+    (`reports.visits`, C06). A table's shape, fields and rules are the same whichever connection holds it,
+    so a check keyed on `db.<table>` asks this instead of comparing to `db` (outside a check pass, only
+    `db` counts, as before)."""
+    w = str(word)
+    return w == 'db' or w in (getattr(_KEPT_NODES_TLS, 'connections', None) or ())
+
+
 @_pass_fact
 def _classified_field_names(program):
     """{field name: tag} for every shape field tagged [phi], [pci] or [pii]. Tags apply by field
@@ -7849,7 +8125,7 @@ def _protected_value_tracker(program, tagged, sector=None):
             src = getattr(n, 'source', None)
             _parts = [str(x) for x in (getattr(src, 'parts', None) or [])]
             _tbl = (str(getattr(src, 'table', '')) if kind(src) == 'DbRef'
-                    else _parts[1] if len(_parts) == 2 and _parts[0] == 'db' else '')
+                    else _parts[1] if len(_parts) == 2 and _table_root(_parts[0]) else '')
             if _tbl in table_fields:
                 for nm in (getattr(n, 'name', None), getattr(n, 'alias', None)):
                     if nm:
@@ -7884,7 +8160,7 @@ def _protected_value_tracker(program, tagged, sector=None):
             # A source is a DbRef, or a `db.<table>` DottedName (the check pipeline's reading).
             _parts = [str(x) for x in (getattr(src, 'parts', None) or [])]
             _tbl = (str(getattr(src, 'table', '')) if kind(src) == 'DbRef'
-                    else _parts[1] if len(_parts) == 2 and _parts[0] == 'db' else '')
+                    else _parts[1] if len(_parts) == 2 and _table_root(_parts[0]) else '')
             if _tbl and _tbl in tagged_tables:
                 for nm in (getattr(n, 'name', None), getattr(n, 'alias', None)):
                     if nm:
@@ -8122,7 +8398,7 @@ def scan_protected_into_untagged_field(program):
         dest = getattr(n, 'target', None) if k == 'SaveBlock' else getattr(n, 'source', None)
         _parts = [str(x) for x in (getattr(dest, 'parts', None) or [])]
         table = (str(getattr(dest, 'table', '')) if type(dest).__name__ == 'DbRef'
-                 else _parts[1] if len(_parts) == 2 and _parts[0] == 'db' else '')
+                 else _parts[1] if len(_parts) == 2 and _table_root(_parts[0]) else '')
         if not table:
             continue
         fvs = (getattr(n, 'fields', None) or []) if k != 'UpdateBlock' else \
@@ -9089,7 +9365,7 @@ def scan_save_from_record_undeclared(program):
         tgt = getattr(n, 'target', None)
         tparts = [str(p) for p in (getattr(tgt, 'parts', None) or [])]
         table = (str(getattr(tgt, 'table', '')) if kind(tgt) == 'DbRef'
-                 else tparts[1] if len(tparts) >= 2 and tparts[0] == 'db' else '')
+                 else tparts[1] if len(tparts) >= 2 and _table_root(tparts[0]) else '')
         if not table or table in shaped:
             continue
         src = getattr(n, 'source', None)
@@ -9254,10 +9530,12 @@ def scan_password_field_without_format(program):
     warnings = []
 
     def fields_of(shape):
-        out = list(getattr(shape, 'fields', None) or [])
-        for _t in (getattr(shape, 'tables', None) or {}).values():
-            out += list(getattr(_t, 'fields', None) or [])
-        return out
+        # FORM-INPUT fields only (RULED by Ron, .8). A field under `... as table` is persisted
+        # storage, not a form input: a stored password hash is never re-rendered into a failed
+        # form, so the `format "password"` advisory -- which is entirely about form re-render --
+        # does not apply to it. The lint fires on the plain shape fields a request contract
+        # carries (the form/API inputs), never on table-bound columns.
+        return list(getattr(shape, 'fields', None) or [])
 
     def walk(node):
         if node is None or isinstance(node, (str, int, float, bool)):
@@ -9308,7 +9586,7 @@ def scan_join_key_protection_mismatch(program):
         parts = [str(x) for x in (getattr(src, 'parts', None) or [])]
         if type(src).__name__ == 'DbRef':
             return str(getattr(src, 'table', '') or '')
-        if len(parts) == 2 and parts[0] == 'db':
+        if len(parts) == 2 and _table_root(parts[0]):
             return parts[1]
         if isinstance(src, str) and src.startswith('db.') and src.count('.') == 1:
             return src[3:]
@@ -9445,7 +9723,7 @@ def scan_grant_role_client_source(program):
             parts = ref.split('.')
         else:
             parts = [str(p) for p in (getattr(ref, 'parts', None) or [])]
-        return parts[1] if len(parts) >= 2 and parts[0] == 'db' else None
+        return parts[1] if len(parts) >= 2 and _table_root(parts[0]) else None
 
     def column_origin(expr, recs):
         """The writable column an expression reads through a looked-up record, as a sentence, or None."""
@@ -10899,7 +11177,7 @@ def resolve_condition_words(program, rewrite=False):
             parts = src.split('.')
         else:
             parts = [str(p) for p in (getattr(src, 'parts', None) or [])]
-        if len(parts) >= 2 and parts[0] == 'db':
+        if len(parts) >= 2 and _table_root(parts[0]):
             return parts[1]
         return str(getattr(src, 'table', '') or '') or None
 
@@ -11270,18 +11548,19 @@ class _ColumnRef:
         self.kind = kind
 
 
-def table_shape_field_message(table, shape, declared, extra, verb):
+def table_shape_field_message(table, shape, declared, extra, verb, root='db'):
     """The refusal for a write that carries a field the table's shape does not declare (Q13), one
-    wording for `mio check` and the run (T1-Q13-SHAPED-TABLE-EXTRA-FIELD)."""
-    lead = {'update': f"Can't update db.{table}", 'upsert': f"Can't upsert into db.{table}",
-            'flow': f"Can't flow into db.{table}"}.get(
-        verb, f"Can't save to db.{table}")
+    wording for `mio check` and the run (T1-Q13-SHAPED-TABLE-EXTRA-FIELD). `root` is the connection the
+    write named (`reports.visits`, C06), so the message names the table the way the program wrote it."""
+    lead = {'update': f"Can't update {root}.{table}", 'upsert': f"Can't upsert into {root}.{table}",
+            'flow': f"Can't flow into {root}.{table}"}.get(
+        verb, f"Can't save to {root}.{table}")
     first = extra[0]
     more = (" (and " + ", ".join(f'"{e}"' for e in extra[1:]) + ")") if len(extra) > 1 else ""
     return (f"{lead}: it has no field \"{first}\"{more}.\n"
-            f"shape {shape} declares db.{table} with {', '.join(sorted(declared))}, "
+            f"shape {shape} declares {root}.{table} with {', '.join(sorted(declared))}, "
             f"and a write carries only what the shape declares, so nothing was written.\n"
-            f"Fix one of: add \"{first}\" to db.{table} in shape {shape}; or leave it out of this {verb}.")
+            f"Fix one of: add \"{first}\" to {root}.{table} in shape {shape}; or leave it out of this {verb}.")
 
 
 def scan_write_field_outside_table_shape(program):
@@ -11299,13 +11578,19 @@ def scan_write_field_outside_table_shape(program):
     if not tables:
         return []
 
+    def root_of(n):
+        """The connection a write names (`reports` in `reports.visits`), `db` when it names none."""
+        ref = getattr(n, 'target', None) if kind(n) == 'SaveBlock' else getattr(n, 'source', None)
+        parts = [str(p) for p in (getattr(ref, 'parts', None) or [])] if ref is not None else []
+        return parts[0] if len(parts) >= 2 and _table_root(parts[0]) else 'db'
+
     def table_of(ref):
         if ref is None:
             return ''
         if kind(ref) == 'DbRef':
             return str(getattr(ref, 'table', '') or '')
         parts = [str(p) for p in (getattr(ref, 'parts', None) or [])] or str(ref).split('.')
-        return parts[1] if len(parts) >= 2 and parts[0] == 'db' else ''
+        return parts[1] if len(parts) >= 2 and _table_root(parts[0]) else ''
 
     errors = []
     for n in _all_nodes(program):
@@ -11322,7 +11607,7 @@ def scan_write_field_outside_table_shape(program):
                 if h in ('reverse', 'bidirectional'):
                     written.add(i)
             for st in [stages[i] for i in sorted(written) if kind(stages[i]) == 'MapStage']:
-                if str(st.qualifier) != 'db' or str(st.path).count('.') == 0:
+                if not _table_root(st.qualifier) or str(st.path).count('.') == 0:
                     continue
                 table, fld = str(st.path).split('.', 1)
                 declared = tables.get(table)
@@ -11330,7 +11615,8 @@ def scan_write_field_outside_table_shape(program):
                     line = getattr(st, 'line', 0) or getattr(n, 'line', 0) or 0
                     errors.append(CompileError(
                         f"Line {line}: " + table_shape_field_message(table, owner.get(table, ''), declared,
-                                                                    [fld], 'flow'), line=line))
+                                                                    [fld], 'flow', root=str(st.qualifier)),
+                        line=line))
             continue
         if k == 'SaveBlock':
             table, items, verb = table_of(getattr(n, 'target', None)), getattr(n, 'fields', None), 'save'
@@ -11355,7 +11641,8 @@ def scan_write_field_outside_table_shape(program):
             line = next((getattr(f, 'line', 0) for nm, f in named if nm == extra[0]), 0) \
                 or getattr(n, 'line', 0) or 0
             errors.append(CompileError(
-                f"Line {line}: " + table_shape_field_message(table, owner.get(table, ''), declared, extra, verb),
+                f"Line {line}: " + table_shape_field_message(table, owner.get(table, ''), declared, extra, verb,
+                                                            root=root_of(n)),
                 line=line))
     return errors
 
@@ -11401,7 +11688,7 @@ def scan_update_guard_forms(program):
         if kind(ref) == 'DbRef':
             return str(getattr(ref, 'table', '') or '')
         parts = [str(p) for p in (getattr(ref, 'parts', None) or [])]
-        return parts[1] if len(parts) >= 2 and parts[0] == 'db' else ''
+        return parts[1] if len(parts) >= 2 and _table_root(parts[0]) else ''
 
     errors = []
     for n in _all_nodes(program):
@@ -11508,7 +11795,7 @@ def scan_update_empty_test_untyped(program):
         if kind(ref) == 'DbRef':
             return str(getattr(ref, 'table', '') or '')
         parts = [str(p) for p in (getattr(ref, 'parts', None) or [])]
-        return parts[1] if len(parts) >= 2 and parts[0] == 'db' else ''
+        return parts[1] if len(parts) >= 2 and _table_root(parts[0]) else ''
 
     warnings = []
     for n in _all_nodes(program):
@@ -11560,7 +11847,7 @@ def scan_update_new_column(program):
         if kind(ref) == 'DbRef':
             return str(getattr(ref, 'table', '') or '')
         parts = [str(p) for p in (getattr(ref, 'parts', None) or [])]
-        return parts[1] if len(parts) >= 2 and parts[0] == 'db' else ''
+        return parts[1] if len(parts) >= 2 and _table_root(parts[0]) else ''
 
     shaped, saved, known, bulk, updates = set(), set(), {}, set(), []
     for n in _all_nodes(program):
@@ -11914,7 +12201,7 @@ def _write_table(ref):
     if type(ref).__name__ == 'DbRef':
         return str(getattr(ref, 'table', '') or '')
     parts = [str(p) for p in (getattr(ref, 'parts', None) or [])] or str(ref).split('.')
-    return parts[1] if len(parts) >= 2 and parts[0] == 'db' else ''
+    return parts[1] if len(parts) >= 2 and _table_root(parts[0]) else ''
 
 
 def _flow_destinations(map_decl):
@@ -11926,7 +12213,7 @@ def _flow_destinations(map_decl):
         for i, st in enumerate(stages):
             arrives = i > 0 and hops[i - 1] in ('forward', 'bidirectional')
             leaves_back = i < len(hops) and hops[i] in ('reverse', 'bidirectional')
-            if not (arrives or leaves_back) or str(getattr(st, 'qualifier', '')) != 'db':
+            if not (arrives or leaves_back) or not _table_root(getattr(st, 'qualifier', '')):
                 continue
             parts = str(getattr(st, 'path', '') or '').split('.')
             if len(parts) >= 2:
@@ -14819,9 +15106,9 @@ def _save_table_name(target):
     parts = getattr(target, 'parts', None)
     if parts:
         parts = [str(p).replace('__USERVAR__', '') for p in parts]
-        return parts[-1] if len(parts) >= 2 and parts[0] == 'db' else ''
+        return parts[-1] if len(parts) >= 2 and _table_root(parts[0]) else ''
     text = str(target or '')
-    return text.split('.', 1)[1] if text.startswith('db.') else ''
+    return text.split('.', 1)[1] if '.' in text and _table_root(text.split('.', 1)[0]) else ''
 
 
 def scan_default_not_on_ungoverned_save(program):
@@ -14903,7 +15190,80 @@ def scan_timespan_end_becomes_inclusive(program):
     return out
 
 
+def scan_mioconnect_result_unchecked(program):
+    """A connector call whose result is read for its DATA without ever checking whether the call
+    succeeded, and with no failure handling, is a silent failure: a failed call (an HTTP error, or a
+    connectivity break) flows on as if it had worked.
+
+    `Stripe.charge with payload as result` binds `result`, which carries `.ok` and `.status` for the
+    outcome and `.body` / `.json` for the data. Reading `result.json.name` while never reading
+    `result.ok` or `result.status`, with no `on.failure` on the connector and the call not inside a
+    `try`, uses the body of a call that may have failed as if it succeeded, with nothing said.
+
+    CONSERVATIVE BY DESIGN, GLOBAL rather than scope-precise (the same trade this project makes in
+    scan_state_op_requires_held): a result name is treated as checked if `.ok` or `.status` is read
+    anywhere for that name, and as handled if its connector declares `on.failure` anywhere or the call
+    sits inside a `try` with an `on.failure`. This can MISS a genuine same-named-but-different case,
+    but it never FALSE-POSITIVES on code that does check the outcome -- the cost this project weighs
+    far higher. A WARNING, not a refusal: a call whose outcome genuinely does not matter is legitimate
+    and silences this by naming the fix.
+    """
+    from mohio_ast import MioconnectCall, MioconnectDecl, DottedName, TryBlock, OnFailure
+    out = []
+    # Connectors (by declared name AND alias) that declare an on.failure handler.
+    conns_with_failure = set()
+    for n in _all_nodes(program):
+        if isinstance(n, MioconnectDecl) and any(isinstance(h, OnFailure) for h in (n.handlers or [])):
+            if n.name:
+                conns_with_failure.add(str(n.name))
+            if getattr(n, 'alias', None):
+                conns_with_failure.add(str(n.alias))
+    # Calls that sit inside a try whose on.failure handles a break (the whole subtree, conservatively).
+    handled_ids = set()
+    for n in _all_nodes(program):
+        if isinstance(n, TryBlock) and getattr(n, 'on_failure', None) is not None:
+            for m in _all_nodes(n):
+                if isinstance(m, MioconnectCall):
+                    handled_ids.add(id(m))
+    # Every field read off each name, program-wide: `result.status` -> {'status'}, `result.json.name`
+    # -> {'json'}. A name read as `.ok` or `.status` anywhere is a checked outcome.
+    fields_by_name = {}
+    for n in _all_nodes(program):
+        if isinstance(n, DottedName) and n.parts:
+            base = str(n.parts[0])
+            field0 = str(n.parts[1]) if len(n.parts) > 1 else ''
+            fields_by_name.setdefault(base, set()).add(field0)
+    for n in _all_nodes(program):
+        if not isinstance(n, MioconnectCall):
+            continue
+        r = str(getattr(n, 'result', '') or '')
+        if not r:
+            continue    # no binding -> nothing reads the result
+        if str(getattr(n, 'connector', '') or '') in conns_with_failure or id(n) in handled_ids:
+            continue    # failure is handled
+        fields = fields_by_name.get(r, set())
+        if not fields:
+            continue    # the result's data is never read -- a different concern, not this one
+        if fields & {'ok', 'status'}:
+            continue    # the outcome IS checked somewhere -- safe
+        ln = getattr(n, 'line', 0) or 0
+        conn = str(getattr(n, 'connector', '') or '')
+        op = str(getattr(n, 'operation', '') or '')
+        out.append(CompileWarning(
+            f"Line {ln}: `{conn}.{op} ... as {r}` reads `{r}` for its data but never checks "
+            f"whether the call succeeded, and the call has no failure handling. A failed call -- an "
+            f"HTTP error, or a connectivity break -- would be used as if it worked, with nothing said.",
+            ln,
+            f"Check the outcome before reading the data: `check {r}.ok` / `when {r}.ok` (or read "
+            f"`{r}.status`), add `on.failure` to the `{conn}` connector, or wrap the call in a "
+            f"`try` with an `on.failure`.",
+            code="mioconnect_result_unchecked",
+        ))
+    return out
+
+
 WARNING_SCANS = (
+    scan_mioconnect_result_unchecked,
     scan_undeclared_top_level_reads,
     scan_update_new_column,
     scan_timespan_end_becomes_inclusive,
@@ -14989,6 +15349,15 @@ _SEGMENT_SCANS = {
 }
 _SEGMENT_FINDINGS = {}
 _SEGMENT_DEPS = {}       # what each kept segment's findings were built from (mohio_check_cache)
+# THE PAGE FACTS A KEPT SEGMENT IS KEYED ON (v6.0.5.8). Since C06 a query's first word counts as a
+# connection when the PAGE declares one by that name (_table_root), so scan_multi_database_reference and
+# scan_join_match_must_connect judge a journey line against the page it is checked for. Keyed on the
+# journey's text and lines alone, the first page's answer was reused for every later page: a page that
+# declares `reports` checked clean in a folder check after a page that does not. Each page-wide fact a
+# segment-kept scanner can read is named here and is part of the key, so pages that share it share the
+# verdict and pages that differ are judged apart. tests/test_battery_segment_cache_page_connections.py
+# fails if a segment-kept scanner can reach a page fact not named here.
+_SEGMENT_PAGE_FACTS = ('connections',)
 # EVERY SCANNER IS CLASSED, by reading it, scanner by scanner (2026-11-28). LOCAL judges each node by the
 # node alone; CONTEXT judges a node against facts gathered across the program; FLOW follows a value from
 # one statement to another; WHOLE answers once for the whole program. Only LOCAL may be scanned a shared
@@ -15066,7 +15435,8 @@ _SCANNER_CLASS = {
     'scan_table_name_collision': 'FLOW', 'scan_undeclared_top_level_reads': 'FLOW',
     'scan_unreachable': 'FLOW', 'scan_update_new_column': 'FLOW', 'scan_upload_storage_durability': 'FLOW',
     'scan_webhook_secret_rotation': 'FLOW',
-    # WHOLE, 12
+    # WHOLE, 13
+    'scan_mioconnect_result_unchecked': 'WHOLE',
     'scan_ai_decide_declared_but_never_invoked': 'WHOLE', 'scan_ai_decide_never_invoked': 'WHOLE',
     'scan_audit_store_reachable': 'WHOLE', 'scan_compliance_shape_no_marker': 'WHOLE',
     'scan_connection_names_share_target': 'WHOLE', 'scan_not_idempotent_line': 'WHOLE',
@@ -15125,7 +15495,8 @@ def _scan_by_segment(scan, program, runs):
         if key is None:
             parts.append(list(scan(_run_program(program, run))))
             continue
-        mkey = (name, key, tuple(int(getattr(s, 'line', 0) or 0) for s in stmts))
+        mkey = (name, key, tuple(int(getattr(s, 'line', 0) or 0) for s in stmts),
+                tuple(getattr(_KEPT_NODES_TLS, f, None) for f in _SEGMENT_PAGE_FACTS))
         kept = _SEGMENT_FINDINGS.get(mkey)
         if kept is None:
             # What a scanner read to judge a shared segment (a render include it opened) is kept with
@@ -15172,12 +15543,17 @@ def run_scans(program, only=None):
     prev_runs = getattr(_KEPT_NODES_TLS, 'runs', None)
     prev_facts = getattr(_KEPT_NODES_TLS, 'facts', None)
     _KEPT_NODES_TLS.kept = (program, list(_walk_nodes(program)))
+    prev_conns = getattr(_KEPT_NODES_TLS, 'connections', None)
+    _KEPT_NODES_TLS.connections = frozenset(
+        str(getattr(n, 'name', '') or '') for n in _KEPT_NODES_TLS.kept[1]
+        if type(n).__name__ == 'ConnectDecl' and getattr(n, 'name', None))
     _KEPT_NODES_TLS.runs = {}
     _KEPT_NODES_TLS.facts = {None: _fact_memo_mode()}   # this pass's facts (_pass_fact), and its mode
     try:
         return _run_scans(program, only)
     finally:
         _KEPT_NODES_TLS.kept = prev
+        _KEPT_NODES_TLS.connections = prev_conns
         _KEPT_NODES_TLS.runs = prev_runs
         _KEPT_NODES_TLS.facts = prev_facts
 

@@ -6720,6 +6720,13 @@ class DbRuntime(_QueryableRuntime):
         # index would leave the declaration a lie again.
         for c in [_c for _c in _unique_cols_for(self, table)
                   if _c in existing]:
+            # An equivalent column-unique the database already holds under ANY name -- a unique index
+            # an administrator built, or the table's own PRIMARY KEY on this column -- already enforces
+            # the declaration, so a second index under Mohio's name is redundant. Asked by column
+            # (has_unique_index_on), which `IF NOT EXISTS` on Mohio's own index name cannot see
+            # (FINDING-unique-vs-existing-constraints-2026-12-12, finding 2).
+            if self.has_unique_index_on(table, c):
+                continue
             _idx = _index_name('ux', table, c)
             try:
                 self.conn.execute(
@@ -8440,6 +8447,11 @@ class PostgresRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRunti
             # write verb. Fail loud if existing data already violates it rather than skipping.
             for c in [_c for _c in _unique_cols_for(self, table)
                       if _c in _existing and _c != 'id']:
+                # See the SQLite path: an equivalent column-unique under ANY name, or this column's
+                # own PRIMARY KEY, already enforces it, so a second index under Mohio's name is
+                # redundant (FINDING-unique-vs-existing-constraints-2026-12-12, finding 2).
+                if self.has_unique_index_on(table, c):
+                    continue
                 _idx = _index_name('ux', table, c)
                 try:
                     cur.execute(
@@ -8723,6 +8735,17 @@ class PostgresRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRunti
         clause, no expression. Asked by COLUMN, never by Mohio's own index name, so an index an
         administrator built under any name counts. pg_catalog is readable by every role, which is
         what lets an INSERT-only audit role ask (T1-AUDIT-RESTRICTED-ROLE-INDEX)."""
+        import psycopg2.extensions as _pgx
+        # END ONLY THE TRANSACTION THIS READ ITSELF OPENED. The read runs on self.conn; when the
+        # connection is IDLE on entry, this SELECT is the whole transaction and the rollback below
+        # just closes the idle snapshot it opened. But _ensure_table_once runs CREATE TABLE on
+        # self.conn OUTSIDE a program transaction (self._in_transaction is False) and commits only at
+        # the end, so when the owned-unique loop calls this helper the connection is already INTRANS
+        # with an uncommitted CREATE. Rolling back there WIPED that CREATE, and the next CREATE UNIQUE
+        # INDEX hit "relation does not exist" -- every Postgres audit/tagged-write app failed to boot
+        # (FINDING-unique-vs-existing-constraints, the audit-boot regression). A catalogue read must
+        # never end a transaction it did not open, so it rolls back only what was idle on entry.
+        _was_idle = (self.conn.info.transaction_status == _pgx.TRANSACTION_STATUS_IDLE)
         cur = self.raw_cursor()
         try:
             cur.execute("SELECT 1 AS found FROM pg_index i "
@@ -8735,8 +8758,8 @@ class PostgresRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRunti
             return bool(cur.fetchall())
         finally:
             cur.close()
-            if not self._in_transaction:
-                self.conn.rollback()      # a catalogue read leaves no transaction open
+            if not self._in_transaction and _was_idle:
+                self.conn.rollback()      # end only the transaction this read itself opened
 
     def table_identity(self, table):
         """The columns that identify a row in this table, straight from the database.
@@ -9460,6 +9483,11 @@ class MySQLRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRuntime)
             # Parse URL: mysql://user:pass@host:port/dbname
             import urllib.parse as _up
             p = _up.urlparse(url)
+            # The options a `mysql://` address carries (TLS, timeouts), as PyMySQL's own connect
+            # parameters; any other refuses, naming it. The connect below is built from the address's
+            # parts, so they were dropped silently before (v6.0.5.8, the sibling of the Oracle drop).
+            from mohio_db_drivers import address_options
+            _opts = address_options('mysql', url)
             _min, _max, _timeout = _pool_settings()
             self._init_pool(_min, _max, _timeout)
             # MOHIO_DB_STATEMENT_TIMEOUT_MS (off by default, 0): MySQL's session max_execution_time
@@ -9489,6 +9517,7 @@ class MySQLRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRuntime)
                     # (2026-11-23). MySQL's default counts only rows whose value moved, so a row written
                     # with the value it already held answered `when nothing changed` here alone.
                     client_flag=pymysql.constants.CLIENT.FOUND_ROWS,
+                    **_opts,
                 )
                 # READ COMMITTED, AS POSTGRES AND ORACLE READ (0z0, RULED by Ron 2026-11-27: align to Postgres).
                 # MySQL's default, REPEATABLE READ, read every statement of a transaction through the snapshot
@@ -9788,6 +9817,13 @@ class MySQLRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRuntime)
         # UNIQUE INDEX has no IF NOT EXISTS on MySQL, so a duplicate-name create is tolerated.
         for c in [_c for _c in _unique_cols_for(self, table)
                   if _c in existing]:
+            # See the SQLite path: an equivalent column-unique under ANY name, or this column's own
+            # PRIMARY KEY, already enforces it, so a second index under Mohio's name is redundant.
+            # MySQL has no IF NOT EXISTS here, so this by-column check is also what keeps a re-run
+            # from erroring on a duplicate name (FINDING-unique-vs-existing-constraints-2026-12-12,
+            # finding 2).
+            if self.has_unique_index_on(table, c):
+                continue
             _idx = _index_name('ux', table, c)
             try:
                 cur.execute(f'CREATE UNIQUE INDEX `{_idx}` ON `{table}` ({self._mysql_index_key(cur, table, c)})')
@@ -11717,6 +11753,10 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
         # is open -- see _ddl_cursor for why Oracle's implicit DDL commit forces a separate session.
         self._conn_params = (dict(user=user, password=password, dsn=dsn) if user is not None
                              else dict(dsn=dsn))
+        # The options an `oracle://` address carries (TLS, wallet, retries), as the driver's own connect
+        # parameters. The dsn is rebuilt as host:port/service, so they reach the driver only from here.
+        from mohio_db_drivers import address_options
+        self._conn_params.update(address_options('oracle', url))
         self._relay_lock_guard = _threading.Lock()   # the relay claim's dedicated conn is per-process
         self._relay_claimed = False                   # which thread (if any) holds that claim now
         _min, _max, _timeout = _pool_settings()
@@ -11791,10 +11831,16 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
     @staticmethod
     def _parse_url(url):
         """(user, password, dsn) from `oracle://user:password@host:port/service`, or (None, None,
-        raw) for an easy-connect string the driver parses itself."""
+        raw) for an easy-connect string the driver parses itself.
+
+        The dsn is rebuilt from the address's parts, so its query is not in it: the connect carries the
+        options (address_options) beside the dsn. An option it does not carry refuses HERE, naming it, so
+        no caller of this parser can connect with one dropped (v6.0.5.8: they were dropped silently)."""
         from urllib.parse import urlparse, unquote
+        from mohio_db_drivers import address_options
         s = (url or '').strip()
         if s.lower().startswith('oracle://'):
+            address_options('oracle', s)
             p = urlparse(s)
             service = (p.path if p.path else '/').lstrip('/')
             host = p.hostname if p.hostname else 'localhost'
@@ -12162,6 +12208,42 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
         cur.execute("SELECT 1 FROM user_indexes WHERE index_name = :1", [str(idx).upper()])
         return cur.fetchone() is not None
 
+    def _install_audit_append_only(self, cur, table):
+        """THE DATABASE REFUSES TOO (audit append-only, step 3, Oracle). Installed with an audit
+        relation when Mohio creates it: a BEFORE UPDATE OR DELETE row trigger that
+        RAISE_APPLICATION_ERRORs, for every client of the database, not only Mohio -- the Oracle
+        sibling of the Postgres and MySQL triggers. NAMED GAPS (the same shape they carry, Ron
+        2026-10-14): TRUNCATE is DDL and a row trigger never fires on it, and DROP TABLE needs a
+        schema-level DDL trigger (elevated privilege), so neither is refused; an audit table
+        created before this release has no trigger; and an Oracle server before 12.2 caps an
+        identifier at 30, so a long audit name's trigger name is truncated (the same identifier
+        limit ensure_table already refuses the table itself over). A server that refuses the
+        trigger (no CREATE TRIGGER privilege) is said LOUDLY, naming what is not enforced; the
+        program-level guard still refuses every Mohio write regardless."""
+        # Oracle folds an unquoted name to upper and stores it so in user_triggers, so build and
+        # look the name up upper-cased, the same convention quote_ident and _table_exists use.
+        name = ('mohio_ao_%s' % table).upper()[:getattr(self, '_id_limit', 128)]
+        try:
+            cur.execute("SELECT 1 FROM user_triggers WHERE trigger_name = :1", [name])
+            if cur.fetchone():
+                return
+            # CREATE TRIGGER is DDL and auto-commits on its own; it runs on the DDL sibling cursor
+            # beside the table's own CREATE, so a failure here (no privilege) does not poison the
+            # main transaction, and no savepoint is needed as Postgres needs one. The table name is
+            # already _check_ident'd, so embedding it in the message literal is safe.
+            cur.execute(
+                f'CREATE TRIGGER "{name}" BEFORE UPDATE OR DELETE ON {self.quote_ident(table)} '
+                f'FOR EACH ROW BEGIN RAISE_APPLICATION_ERROR(-20901, '
+                f"'audit relation {table[:40]} is append-only: ' || "
+                f"CASE WHEN UPDATING THEN 'UPDATE' WHEN DELETING THEN 'DELETE' ELSE 'write' END || "
+                f"' refused'); END;")
+        except self._oracledb.DatabaseError as e:
+            import sys as _sys
+            print(f"[mohio.audit] WARNING: the database refused to install the append-only "
+                  f"trigger on {table} ({str(e).strip().splitlines()[0]}). UPDATE and DELETE on "
+                  f"this audit relation are NOT refused by the database; Mohio's own writes are "
+                  f"still refused. Grant CREATE TRIGGER to enable it.", file=_sys.stderr)
+
     def ensure_table(self, table, columns, id_value=None, allow_new_columns=False):
         _check_ident(table, 'table name')
         for _col in (columns or []):
@@ -12223,6 +12305,12 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
                 except self._oracledb.DatabaseError as e:
                     if getattr(e.args[0], 'code', None) != 955:   # name already used -> lost a race
                         raise
+                # THE DATABASE REFUSES TOO: an audit relation gets the append-only trigger at
+                # create, gated by the shared classifier so a plain data table never does. The
+                # call is idempotent (checks user_triggers), so a lost create-race above -- where
+                # another process already made the table and its trigger -- is harmless here.
+                if _AUDIT_TABLE_PREDICATE(table):
+                    self._install_audit_append_only(cur, table)
             else:
                 existing = self._existing_cols(cur, table)
                 drift = [c for c in columns
@@ -13867,6 +13955,10 @@ class MohioInterpreter:
         self._index_compliance_markers(program)
         self._index_timezone_default(program)
         self._index_sector_idempotency(program)
+        # Several connections and none called `db` (RULED by Ron, 6.0.5.8): read once here, refused at the
+        # first connect (_exec_ConnectDecl) before anything opens, in the words check uses.
+        from mohio_reachability import connections_without_db
+        self._unnamed_default = connections_without_db(program)
         self._indexed_program = program
 
     _CM_MARKER_NODES = ('CmPurgeBlock', 'CmRetainStmt', 'CmReportStmt',
@@ -14426,6 +14518,16 @@ class MohioInterpreter:
                     continue
             if frozenset(str(c).lower() for c in cols) in sets:
                 continue
+            # The declared key may already BE the table's PRIMARY KEY (of ANY name, single or
+            # composite), which `unique_index_sets` excludes. The database's own identity for the
+            # table (`table_identity`) reads that key, so a declared key equal to it is already
+            # enforced and is accepted here instead of being refused
+            # (FINDING-unique-vs-existing-constraints-2026-12-12, finding 1).
+            _ident = getattr(db, 'table_identity', None)
+            if _ident is not None:
+                _pk = frozenset(str(c).lower() for c in (_ident(table) or ()))
+                if _pk and _pk == frozenset(str(c).lower() for c in cols):
+                    continue
             # A store whose collection and key are two steps says when the key is still on its way: the
             # writer builds it before the first document (T1-MONGO-KEY-WINDOW). This is not an existing
             # table missing its key, and refusing here answered a deployed app's first requests with a 500.
@@ -14498,6 +14600,15 @@ class MohioInterpreter:
                 if have is not None and str(col).lower() not in have:
                     continue                # a column the table lacks: its first write says so
                 if frozenset({str(col).lower()}) in sets:
+                    continue
+                # The column may already be unique under a name `unique_index_sets` does not return --
+                # notably the table's PRIMARY KEY, of ANY name (not only `id`), which that method
+                # excludes. `has_unique_index_on` asks by column and counts the primary key, so a
+                # `unique` the key already enforces is accepted here instead of being refused as a
+                # schema a deployed app must change (FINDING-unique-vs-existing-constraints-2026-12-12,
+                # finding 1).
+                _hon = getattr(db, 'has_unique_index_on', None)
+                if _hon is not None and _hon(table, col):
                     continue
                 said = f"`{field}` is `unique` in the shape for db.{table}"
                 marker = getattr(self, 'deploy_marker', None)
@@ -15439,9 +15550,12 @@ class MohioInterpreter:
         would quietly write emptiness into the destination and report success.
         """
         q, path = stage.qualifier, stage.path
-        if q == 'db':
+        if q == 'db' or q in (ctx.open_connection_names() if hasattr(ctx, 'open_connection_names') else ()):
+            # A stage on a connection other than `db` reads that connection (C06), with the rules a
+            # query on it follows (_statement_db).
             table, _, column = path.partition('.')
-            db = ctx.get_connection('db')
+            db = (ctx.get_connection('db') if q == 'db' or not table
+                  else self._statement_db(stage, ctx, 'flow', source=q + '.' + table))
             if not db or not table:
                 # `tolerant` is what separates INSPECTING from EXECUTING (see the docstring), and
                 # this early return used to ignore it entirely: a `flow` -- which reads with
@@ -15494,6 +15608,15 @@ class MohioInterpreter:
             self._audit_data_access('flow', table, [{column: row.get(column)} if column else row],
                                     ctx)
             return row.get(column) if column else row
+        if not tolerant and not ctx.exists(q):
+            # A qualifier that names no connection and no value used to read as nothing, and the flow
+            # carried that downstream: `reports.visits.page -> db.pages.name` with `reports` unknown
+            # here wrote an empty row into pages and exited 0 (measured with mio run, 6.0.5.8).
+            raise MohioRuntimeError(
+                "flow: `" + stage.full + "` reads `" + q + "`, which is no open connection and no value "
+                "in scope, so there is nothing to read. Refusing to carry nothing downstream, which would "
+                "write an empty value into the destination and report success. Name an open connection "
+                "(`connect " + q + " as ...`) or a value set before the flow.")
         holder = ctx.get(q)
         raw = holder.to_python() if isinstance(holder, MohioValue) else holder
         if isinstance(raw, dict):
@@ -15508,9 +15631,10 @@ class MohioInterpreter:
     def _flow_write(self, stage, value, ctx):
         """Put `value` at a stage. Returns a short description for the trace."""
         q, path = stage.qualifier, stage.path
-        if q == 'db':
+        if q == 'db' or q in (ctx.open_connection_names() if hasattr(ctx, 'open_connection_names') else ()):
             table, _, column = path.partition('.')
-            db = ctx.get_connection('db')
+            db = (ctx.get_connection('db') if q == 'db' or not table
+                  else self._statement_db(stage, ctx, 'flow write', source=q + '.' + table))
             if not db or not table:
                 raise MohioRuntimeError(
                     "flow: `" + stage.full + "` needs an open database connection to write to.")
@@ -16362,7 +16486,50 @@ class MohioInterpreter:
             hint=("Connect to a durable database, for example `connect db as postgres from "
                   "env.DATABASE_URL`, or a SQLite file on a persistent disk."))
 
+    # What one open connection keeps on the interpreter while it is being opened. `self._db` is THE
+    # DEFAULT connection: the one the governed ledger, the audit envelope, the field register and every
+    # startup guard use. It was simply the LAST connection declared, so `connect db` then
+    # `connect reports` put the envelope and the field register on reports while the data went to db
+    # (measured with mio run, 6.0.5.8). A connection that is not the default now opens with its own copy
+    # of this state, and the default's is put back after it.
+    _CONNECT_STATE = ('_db', '_db_target', '_db_connect', '_db_engine')
+
     def _exec_ConnectDecl(self, node, ctx):
+        """The default is the connection named `db`, or the only one a program declares. A `db` declared
+        after another takes over from it. Several connections with none named `db` refuse (RULED by Ron,
+        6.0.5.8): the first declared used to be taken silently as the governed ledger's home."""
+        name = str(getattr(node, 'name', '') or 'db')  # SILENT-SHAPE-OK: the grammar gives every connect a name; `db` is the language's own default name
+        default = getattr(self, '_default_connection', None)
+        _unnamed = getattr(self, '_unnamed_default', None)
+        if _unnamed and name != 'db':
+            from mohio_reachability import no_db_connection_message
+            _msg, _hint = no_db_connection_message(_unnamed)
+            raise _Raise(error_name='connection_error', message=_msg, line=getattr(node, 'line', None),
+                         hint=_hint)
+        named = self.__dict__.setdefault('_named_connection_state', {})
+        if default is None or default == name:
+            self._default_connection = name
+            return self._exec_connect_one(node, ctx)
+        if name == 'db':
+            # `connect db` after another connection: db takes over as the default, and the one that held
+            # it keeps its own runtime under its own name.
+            named[default] = {a: getattr(self, a, None) for a in self._CONNECT_STATE}
+            own = named.pop('db', {})
+            for a in self._CONNECT_STATE:
+                setattr(self, a, own.get(a))
+            self._default_connection = 'db'
+            return self._exec_connect_one(node, ctx)
+        saved = {a: getattr(self, a, None) for a in self._CONNECT_STATE}
+        for a in self._CONNECT_STATE:
+            setattr(self, a, named.get(name, {}).get(a))
+        try:
+            return self._exec_connect_one(node, ctx)
+        finally:
+            named[name] = {a: getattr(self, a, None) for a in self._CONNECT_STATE}
+            for a, v in saved.items():
+                setattr(self, a, v)
+
+    def _exec_connect_one(self, node, ctx):
         from mohio_ast import EnvRef, SecretRef
         # The RAW declared engine: "" when the program wrote no `as` (then the engine is read from
         # the address), the engine name when it wrote `as <engine>`.
@@ -16513,6 +16680,10 @@ class MohioInterpreter:
         # `db2://` address, and `as sqlite` with one, both used to read it as SQLite.
         try:
             _sniffed = _sniff_driver(_declared_url, _address_from) if _declared_url else None
+            # AN OPTION THE ADDRESS CARRIES AND MOHIO DOES NOT refuses here too, naming the setting the
+            # address came from; the runtime refuses it again for a caller that is not a connect line.
+            from mohio_db_drivers import address_options
+            address_options(_sniffed, _declared_url, _address_from)
         except RuntimeError as _bad_scheme:
             _what, _, _fix = str(_bad_scheme).partition("\n    To proceed: ")
             raise _Raise(error_name='connection_error', message=f"connect {node.name}: {_what}",
@@ -18954,8 +19125,17 @@ class MohioInterpreter:
         raise _Raise(
             error_name='undeclared_field',
             message=table_shape_field_message(table, self._shaped_table_shape.get(str(table), ''),
-                                              names, extra, verb),
+                                              names, extra, verb, root=self._written_root(node)),
             line=getattr(node, 'line', None))
+
+    def _written_root(self, node):
+        """The connection a write statement names (`reports` in `reports.visits`), `db` when it names none."""
+        src = self._statement_source(node) if node is not None else None
+        parts = [str(p) for p in (getattr(src, 'parts', None) or [])]
+        if len(parts) >= 2 and (parts[0] in (getattr(self, '_named_connection_state', None) or {})
+                                or parts[0] == getattr(self, '_default_connection', None)):
+            return parts[0]
+        return 'db'
 
     def _enforce_shaped_write(self, table, fields, node=None, verb='write'):
         """A write to a table a shape DESCRIBES must satisfy that description. Q42, binding half.
@@ -22751,7 +22931,7 @@ class MohioInterpreter:
         # wrapped one write: a caught failure answered `give back [200] "handled"` is the author's choice,
         # not a receipt for writes that were undone. With two or more writes it still answers as not kept.
         _only_write = _idem is None and self._handler_write_profile(node, exec_ctx)[0] == 1
-        self._txn_begin(_atomic_db)
+        self._txn_begin(_atomic_db, None if _idem is not None else getattr(self, '_atomic_wrap_conn', None))
         # AN IDEMPOTENT ROUTE CLAIMS ITS KEY INSIDE THIS TRANSACTION, before the body runs, so the
         # key and the work commit or roll back together (T1-ROUTE-IDEMPOTENCY). A slot already taken
         # is another request with this key: nothing here runs, and it is answered from the record.
@@ -24487,7 +24667,8 @@ class MohioInterpreter:
                 continue
             plan, why = _select(site, n)
             if plan == 'MultiInsertPlan':
-                db = ctx.get_connection('db') if hasattr(ctx, 'get_connection') else None
+                db = (self._statement_db(save, ctx, 'save', source=getattr(save, 'target', None))
+                      if hasattr(ctx, 'get_connection') else None)
                 _keep = None
                 if getattr(save, 'alias', None):
                     _keep = 'the save names its row (as ...), and a batch hands back no row per save'
@@ -24824,7 +25005,7 @@ class MohioInterpreter:
         from mohio_ast import SqlBlock as _SqlBlock
         _inner_sql = next((b for b in (node.body or []) if isinstance(b, _SqlBlock)), None)
         if _inner_sql is not None:
-            _res = self._exec_SqlBlock(_inner_sql, ctx)
+            _res = self._exec_SqlBlock(_inner_sql, ctx, source=node.source)   # on the connection retrieve names
             _val = _res if isinstance(_res, MohioValue) else MohioValue(_res)
             if getattr(node, 'name', None):
                 ctx.set(node.name, _val)
@@ -26474,7 +26655,7 @@ class MohioInterpreter:
         _inner = next((b for b in (getattr(node, 'body', None) or [])
                        if isinstance(b, _SqlBlock)), None)
         if _inner is not None:
-            _res = self._exec_SqlBlock(_inner, ctx)
+            _res = self._exec_SqlBlock(_inner, ctx, source=node.source)   # on the connection find names
             _val = _res if isinstance(_res, MohioValue) else MohioValue(_res)
             if getattr(node, 'name', None):
                 ctx.set(node.name, _val)
@@ -33707,8 +33888,16 @@ class MohioInterpreter:
                 # breach after the fact, so skipping never opens a silent gap, only a less
                 # eager one.
                 if cost_ceiling:
+                    from mohio_ai import AiAnswerRepeatsKey
                     try:
                         _est_in = self.ai.estimate_input_tokens(model, messages, tools=tool_schemas or None)
+                    except AiAnswerRepeatsKey as _refused:
+                        # The provider ANSWERED, naming a key twice (Gemini's countTokens): a refused
+                        # answer, not an estimate that could not be had, so never a skip. It takes the
+                        # agent's failure path the way a provider call that failed does (v6.0.5.8).
+                        agent_error = str(_refused)
+                        agent_exc = _refused
+                        break
                     except Exception:
                         _est_in = None
                     if _est_in is not None:
@@ -34829,7 +35018,7 @@ class MohioInterpreter:
                 "unintended table. Mutating a held list (save/update/remove/modify) is real, "
                 "wanted, NOT YET BUILT work, tracked as the T1-QUERY-HELD follow-on. Connect a "
                 "real database and `save all to db.<table>` to write rows today.")
-        db    = ctx.get_connection('db')
+        db    = self._statement_db(node, ctx, 'save all', source=node.target)
         table = self._resolve_write_target(node.target, ctx, 'save all')
         if not db:
             raise _Raise(error_name='db_error',
@@ -35399,7 +35588,7 @@ class MohioInterpreter:
         return None
 
     def _exec_RemoveAllBlock(self, node, ctx):
-        db    = ctx.get_connection('db')
+        db    = self._statement_db(node, ctx, 'remove all', source=node.source)
         table = self._resolve_write_target(node.source, ctx, 'remove all')
         if not db:
             raise _Raise(error_name='remove_all_no_db',
@@ -35430,7 +35619,7 @@ class MohioInterpreter:
         self._handle_success(handlers, ctx)
         return None
 
-    def _txn_begin(self, db):
+    def _txn_begin(self, db, connection=None):
         """Enter a transaction; begin on the backend only at the OUTERMOST boundary (depth 0->1).
         A nested begin just deepens the count, so an inner transaction is subsumed into the one that
         encloses it -- the backend never sees a nested begin, so no per-backend depth counter is
@@ -35438,6 +35627,9 @@ class MohioInterpreter:
         if self._txn_depth == 0:
             db.begin_transaction()
             _note_served_txn(True)
+            # The named connection this transaction is on (None: the default); a write to another one
+            # inside it refuses (_statement_db), since one transaction commits on one database.
+            self._txn_connection = connection
             self._txn_wrote = False        # no write has landed in this transaction yet (_first_write_may_retry)
         self._txn_depth += 1
 
@@ -35560,6 +35752,53 @@ class MohioInterpreter:
     _WRITE_NODE_NAMES = ('SaveBlock', 'UpdateBlock', 'SaveOrUpdateBlock', 'SaveAllBlock',
                          'RemoveBlock', 'RemoveAllBlock', 'ModifyBlock', 'FlowStmt')
     _SQL_WRITE_WORDS = ('insert', 'update', 'delete', 'merge', 'replace', 'upsert')
+
+    def _handler_write_connections(self, node, ctx):
+        """The named connections a handler's writes go to (None standing for the default), through the
+        tasks it calls, the way _walk_write_profile counts them."""
+        # Read once per handler while served, like the write profile (T2-HANDLER-WRITE-PROFILE-PER-REQUEST):
+        # the handler does not change, and the tasks it calls are checked still to be the same ones.
+        cache = self.__dict__.setdefault('_write_connections', {})
+        hit = cache.get(id(node))
+        if (hit is not None and hit[0] is node and ctx is not None
+                and all(ctx.get_task(_n) is _t for _n, _t in hit[1])):
+            return hit[2]
+        from mohio_dc import is_dataclass as _isdc, fields as _flds
+        conns, seen, tasks = set(), set(), {}
+
+        def w(x):
+            if x is None or isinstance(x, (str, int, float, bool)):
+                return
+            if isinstance(x, (list, tuple)):
+                for c in x:
+                    w(c)
+                return
+            if not _isdc(x):
+                return
+            tn = type(x).__name__
+            if tn in self._WRITE_NODE_NAMES and tn != 'FlowStmt' and ctx is not None:
+                # Only a write to a table counts: a modify of a held list names no connection.
+                _src = self._statement_source(x)
+                _named = self._named_connection(_src, ctx)
+                _head = str((getattr(_src, 'parts', None) or [''])[0])
+                if _named is not None:
+                    conns.add(_named)
+                elif type(_src).__name__ == 'DbRef' or _head == 'db' or self._connection_word(_src, ctx):
+                    conns.add(None)
+            if tn == 'RunBlock' and ctx is not None:
+                _name = str(getattr(x, 'task_name', '') or '')
+                if _name and _name not in seen:
+                    seen.add(_name)
+                    _task = ctx.get_task(_name)
+                    tasks[_name] = _task
+                    if _task is not None:
+                        w(getattr(_task, 'body', None))
+            for fld in _flds(x):
+                w(getattr(x, fld.name, None))
+        w(getattr(node, 'body', None))
+        if ctx is not None:
+            cache[id(node)] = (node, tuple(tasks.items()), conns)   # holds node, so its id stays its own
+        return conns
 
     def _handler_write_profile(self, node, ctx=None):
         """The handler's write profile, read once (T2-HANDLER-WRITE-PROFILE-PER-REQUEST). The walk visits the
@@ -35821,12 +36060,29 @@ class MohioInterpreter:
         measured through mio serve. Inside the request transaction the answer decides what is kept (HC-127):
         a 4xx or 5xx rolls the write back, a 2xx or 3xx commits it. (An upload's object is deferred to after
         the body succeeds, separately, so an upload alone does not need a transaction.)"""
+        self._atomic_wrap_conn = None
         db = getattr(self, '_db', None)
         if db is None:
             return None
         count, own = self._handler_write_profile(node, ctx)
         if count < 1 or own:
             return None
+        # THE WRAP IS ON THE CONNECTION THE WRITES GO TO (C06). A handler's writes are kept or undone
+        # together, and one transaction commits on one database, so they must all name one connection.
+        conns = self._handler_write_connections(node, ctx)
+        if len(conns) > 1:
+            _named = " and ".join(f"`{c or 'db'}`" for c in sorted(conns, key=lambda c: c or ''))  # SILENT-SHAPE-OK: display only; None stands for the default connection, called db
+            raise _Raise(
+                error_name='named_connection_refused',
+                message=(f"this handler writes to {_named}. Its writes are kept or undone together (a "
+                         f"refusal after a write undoes it), and one transaction commits on one database, so "
+                         f"writes to two connections could not be. Nothing was written."),
+                line=getattr(node, 'line', None),
+                hint="Write to one connection in a handler, or split the work into two handlers.")
+        conn = next(iter(conns)) if conns else None
+        if conn is not None and ctx is not None:
+            db = ctx.get_connection(conn) or db
+            self._atomic_wrap_conn = conn
         if count == 1 and not getattr(db, 'supports_transactions', True):
             # ONE WRITE ON A BACKEND WITH NO PROGRAM TRANSACTION (MongoDB, T1-MONGO-PROGRAM-TRANSACTION)
             # runs as it did before 0v: the write is atomic, and a refusal after it keeps it. Refusing
@@ -35988,7 +36244,7 @@ class MohioInterpreter:
             if db is None:
                 return early
         else:
-            db = ctx.get_connection('db')
+            db = self._statement_db(node, ctx, 'check', source=node.source)
         if not db or not table:
             raise MohioRuntimeError(
                 "check exists/count/unique needs a database source -- e.g. "
@@ -36746,7 +37002,7 @@ class MohioInterpreter:
             stmts.append(''.join(cur))
         return [s.strip() for s in stmts if s.strip()]
 
-    def _exec_SqlBlock(self, node, ctx):
+    def _exec_SqlBlock(self, node, ctx, source=None):
         """
         sql
             SELECT * FROM rooms WHERE id = {{ current_room }}
@@ -36811,7 +37067,9 @@ class MohioInterpreter:
 
         # An empty list here is a LIE: it says the query ran and matched nothing. It never
         # ran. The only trace was a --verbose print nobody reads in production.
-        db, _early = self._db_or_fail(ctx, 'sql', node)
+        # A raw sql body of `find rows in reports.visits` runs on the connection the find names (C06);
+        # it ran on `db` whatever the find said (measured with mio run, 6.0.5.8).
+        db, _early = self._db_or_fail(ctx, 'sql', node, source=source)
         if db is None: return _early
 
         # Interpolate {{ variable }} from context
@@ -39672,10 +39930,13 @@ message=(f"Raw sql cannot run on this connection: "
         limits = self._ai_ceiling_for(node, ctx)
         if not limits or not getattr(limits, 'cost_ceiling', 0.0):
             return False
+        from mohio_ai import AiAnswerRepeatsKey
         try:
             self._enforce_ai_precall(limits, model, prompt_text, ctx, verb,
                                      getattr(node, 'line', None))
-        except _Raise as _refusal:
+        # A provider answer refused while estimating (a repeated key in countTokens) is a refusal
+        # like the ceiling's own, so it reaches on.failure the same way, at stage response validation.
+        except (_Raise, AiAnswerRepeatsKey) as _refusal:
             _of = next((b for b in (getattr(node, 'body', None) or [])
                         if type(b).__name__ in ('OnFailure', 'OnFailureHandler')), None)
             if _of is None:
@@ -39700,9 +39961,18 @@ message=(f"Raw sql cannot run on this connection: "
         max_tokens = getattr(limits, 'max_tokens', 0) or 0
         ai = getattr(self, 'ai', None)
         if cost_ceiling and ai is not None:
+            from mohio_ai import AiProviderError
             est_in = None
             try:
                 est_in = ai.estimate_input_tokens(model, [{"role": "user", "content": prompt_text or ""}])
+            except AiProviderError:
+                # The provider ANSWERED and the answer is UNUSABLE -- it named a key twice (Gemini's
+                # countTokens, AiAnswerRepeatsKey) or returned no token count at all. It used to land
+                # in the except below, so the ceiling check was skipped and the paid call went ahead
+                # unchecked (v6.0.5.8). A refused answer is never a skipped estimate: an estimate that
+                # cannot be had is not the same as an estimate of zero. A genuinely transient failure
+                # (a network blip during the estimate) still falls through below, as before.
+                raise
             except Exception:
                 est_in = None
             if est_in is not None:
@@ -40782,10 +41052,10 @@ message=(f"Raw sql cannot run on this connection: "
         is_db = isinstance(source, DbRef) or (
             isinstance(source, DottedName)
             and getattr(source, 'parts', None)
-            and str(source.parts[0]) == 'db'
+            and (str(source.parts[0]) == 'db' or self._connection_word(source, ctx))
         )
         if is_db:
-            db = ctx.get_connection('db')
+            db = self._statement_db(source, ctx, 'random', source=source)
             if not db:
                 return None
             table = self._resolve_source(source, ctx)
@@ -44284,38 +44554,79 @@ message=(f"Raw sql cannot run on this connection: "
 
     # ── ParseStmt ───────────────────────────────────────────────────────
     # parse "2026-03-31" as date
+    # The type words parse reads, each with how it is written when it is read. Any other type word is
+    # refused, never answered with the input unchanged.
+    _PARSE_READS = {
+        'text': 'any text', 'text.long': 'any text',
+        'int': 'a whole number, like 42', 'integer': 'a whole number, like 42',
+        'number': 'a number, like 42 or 4.5',
+        'dec': 'a number, like 42 or 4.5', 'decimal': 'a number, like 42 or 4.5',
+        'bool': 'true or false (also yes / no, 1 / 0)', 'boolean': 'true or false (also yes / no, 1 / 0)',
+        'date': 'a date, like 2026-03-31', 'datetime': 'a date and time, like 2026-03-31T14:30:00',
+        'json': 'JSON text, like {"id": 1}',
+    }
+    _PARSE_WHOLE = re.compile(r'[+-]?[0-9]+')
+    _PARSE_NUMBER = re.compile(r'[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)')
+
     def _exec_ParseStmt(self, node, ctx):
         val = self._eval(node.value, ctx) if node.value else MohioValue('')
         raw = str(val.to_python() if isinstance(val, MohioValue) else val)
         type_name = str(getattr(node, 'type_name', 'text')).lower()
+        line = getattr(node, 'line', None)
+        expected = self._PARSE_READS.get(type_name)
+        if expected is None:
+            # It used to hand back the input unchanged, so `parse x as email` carried on with text that
+            # was never read as anything.
+            raise _Raise(error_name='coercion_error',
+                         message=(f"parse: `{type_name}` is not a type parse reads, so there is nothing to "
+                                  f"read this value as. Returning it unchanged is what this used to do."),
+                         line=line,
+                         hint=("Parse reads text, int, decimal, boolean, date, datetime or json: "
+                               "`parse value as decimal as amount`."))
+        shown = raw if len(raw) <= 60 else raw[:57] + '...'
         try:
-            if type_name in ('date', 'datetime'):
+            if type_name in ('text', 'text.long'):
+                result = MohioValue(raw)
+            elif type_name in ('date', 'datetime'):
                 from datetime import datetime
                 # The offset is KEPT here: storage reads it to place the moment (a value without one
                 # is read in the field's or the journey's zone), and folding it in early made that
                 # zone apply a second time. Comparisons put both sides on UTC themselves.
-                parsed = datetime.fromisoformat(raw)
+                parsed = datetime.fromisoformat(raw.strip())
                 result = MohioValue(_datetime_as_written(parsed.isoformat(), self._resolve_app_tz()), 'datetime')
-            elif type_name in ('number', 'decimal', 'integer', 'int'):
-                result = MohioValue(Decimal(raw) if '.' in raw else int(raw), 'number')   # exact
-            elif type_name == 'boolean':
-                result = MohioValue(raw.lower() in ('true', '1', 'yes'))
-            elif type_name == 'json':
+            elif type_name in ('int', 'integer'):
+                if not self._PARSE_WHOLE.fullmatch(raw.strip()):
+                    raise ValueError(raw)
+                result = MohioValue(int(raw.strip()), 'number')
+            elif type_name in ('number', 'dec', 'decimal'):
+                text = raw.strip()
+                if not self._PARSE_NUMBER.fullmatch(text):
+                    raise ValueError(raw)
+                result = MohioValue(Decimal(text) if '.' in text else int(text), 'number')   # exact
+            elif type_name in ('bool', 'boolean'):
+                word = raw.strip().lower()
+                if word not in ('true', 'false', 'yes', 'no', '1', '0'):
+                    raise ValueError(raw)
+                result = MohioValue(word in ('true', 'yes', '1'))
+            else:   # json
                 result = MohioValue(strict_json_loads(raw, parse_float=Decimal))   # exact numbers
-            else:
-                result = MohioValue(raw)
         except DuplicateJSONKey as _d:
             # A repeated key is never resolved (C03): the text cannot be read one way.
             raise _Raise(error_name='duplicate_json_key',
                          message=(f"parse as json: the text names the key \"{_d.key}\" twice in one JSON "
                                   f"object. A repeated key is ambiguous: one reader keeps the first value "
                                   f"and another the last, so it is refused rather than read either way."),
-                         line=getattr(node, 'line', None),
+                         line=line,
                          hint=f"Give \"{_d.key}\" once in the text being parsed.")
-        except Exception as e:
-            result = MohioValue(raw)
-            if self.verbose:
-                print(f"  [parse] could not parse as {type_name}: {e}")
+        except (ValueError, TypeError, ArithmeticError):
+            # It used to hand back the input unchanged, so a program carried on with text it believed
+            # had been read as a number, a date or a structure.
+            raise _Raise(error_name='coercion_error',
+                         message=(f"parse as {type_name}: expected {expected}, and this value is "
+                                  f"\"{shown}\", which is not. Nothing was read."),
+                         line=line,
+                         hint=(f"Check the value before parsing it, or catch the refusal with on.failure "
+                               f"inside a try."))
         alias = getattr(node, 'alias', '')
         if alias:
             ctx.set(alias, result)
@@ -48406,9 +48717,13 @@ message=(f"Raw sql cannot run on this connection: "
             # it here rather than trusting it whole.
             table, column = self._split_table_ref(source.table)
         elif isinstance(source, DottedName):
-            table, column = self._split_table_ref('.'.join(str(p) for p in (source.parts or [])))
+            _parts = [str(p) for p in (source.parts or [])]
+            if self._connection_word(source, ctx):
+                _parts = _parts[1:]     # `reports.visits`: the connection's name, then the table
+            table, column = self._split_table_ref('.'.join(_parts))
         elif isinstance(source, str):
-            table, column = self._split_table_ref(source)
+            table, column = self._split_table_ref(
+                source.split('.', 1)[1] if self._connection_word(source, ctx) else source)
         elif source:
             table, column = self._split_table_ref(str(source))
         else:
@@ -48424,7 +48739,142 @@ message=(f"Raw sql cannot run on this connection: "
                 "This is a compiler bug; please report the operation that triggered it.")
         return table, column
 
-    def _db_or_fail(self, ctx, verb, node):
+    # ── NAMED CONNECTIONS (C06, 6.0.5.8) ───────────────────────────────────────────────────
+    # A statement names its connection by the first word of its table: `find rows in reports.visits`
+    # reads the connection declared `connect reports as ...`. Every query verb used to resolve the
+    # default name `db` whatever the statement said. The default connection (`db`, or the first one
+    # declared when none is called `db`) carries the governed ledger: the audit trail, the write
+    # envelope, the field register and every tag. Governance bound to another connection is 6.1 (RULED
+    # by Ron for 6.0.5.8), so a named connection serves only what nothing governs, and refuses the rest.
+    _WRITE_VERBS = frozenset(('save', 'save or update', 'update', 'remove', 'modify', 'save all',
+                              'remove all', 'transaction', 'flow write'))
+
+    @staticmethod
+    def _statement_source(node):
+        for attr in ('source', 'target', 'collection'):
+            src = getattr(node, attr, None)
+            if src is not None:
+                return src
+        return None
+
+    @staticmethod
+    def _connection_word(source, ctx):
+        """The first word of a dotted source when it is the name of an open connection other than `db`,
+        else None. A table reference starts with its connection's name when it names one."""
+        parts = getattr(source, 'parts', None)
+        if not parts and isinstance(source, str):
+            parts = source.split('.')
+        if not parts or len(parts) < 2 or ctx is None or not hasattr(ctx, 'open_connection_names'):
+            return None
+        head = str(parts[0])
+        return head if head != 'db' and head in ctx.open_connection_names() else None
+
+    def _named_connection(self, source, ctx):
+        """The connection a source names by its first word, when that word is an open connection that
+        is not the default; None for the default (`db.<table>`, or the default's own name)."""
+        parts = getattr(source, 'parts', None)
+        if not parts and isinstance(source, str):
+            parts = source.split('.')
+        if not parts or len(parts) < 2:
+            return None
+        head = str(parts[0])
+        if head == 'db' or head == getattr(self, '_default_connection', None):
+            return None
+        names = ctx.open_connection_names() if hasattr(ctx, 'open_connection_names') else ()
+        return head if head in names else None
+
+    def _statement_db(self, node, ctx, verb, source=None):
+        """The open connection a statement reads or writes, or None. A named connection is checked
+        against what it may serve (_refuse_on_named_connection) before it is handed back."""
+        src = source if source is not None else self._statement_source(node)
+        conn = self._named_connection(src, ctx)
+        if conn is None:
+            if (getattr(self, '_txn_depth', 0) > 0 and verb in self._WRITE_VERBS
+                    and getattr(self, '_txn_connection', None) is not None):
+                self._refuse_on_named_connection(
+                    node, verb, 'db', None,
+                    f"this transaction runs on `{self._txn_connection}`, and this {verb} writes to `db`. "
+                    f"One transaction commits on one database, so the two writes could not be kept or "
+                    f"undone together.",
+                    f"Write both to `{self._txn_connection}`, or move this {verb} out of the transaction.")
+            # `db.<table>`, a bare table, or the default connection named by its own name.
+            return ctx.get_connection(self._connection_word(src, ctx) or 'db')  # SILENT-SHAPE-OK: a source with no connection word is on the default connection, called db, by rule
+        db = ctx.get_connection(conn)
+        if db is None:
+            return None
+        table = self._table_word(src)
+        if getattr(self, '_compliance_active', False) or scoped_attr(ctx, '_sector_profile') is not None:
+            self._refuse_on_named_connection(
+                node, verb, conn, table,
+                f"this program is under a sector (or a .cm marker), so every read and write is governed, "
+                f"and governance lives on the default connection in this release.",
+                "Use the default connection for this table. Whether an untagged table may live on a named "
+                "connection under a sector is an open ruling (6.0.5.8).")
+        if verb == 'sql' and (self.classification.any_classified() or self._tagged_tables):
+            # Raw sql can touch any table, so which columns it reads or writes is not known here.
+            self._refuse_on_named_connection(
+                node, verb, conn, table,
+                "raw sql can reach any table on the connection, and this program classifies fields, so "
+                "whether it touches a protected column cannot be known.",
+                "Use find, retrieve and save on the named connection, or run raw sql on the default one.")
+        if table and (table in self._tagged_tables or self.classification.table_is_classified(table)
+                      or (not self.classification.governs(table) and self.classification.any_by_name())):
+            self._refuse_on_named_connection(
+                node, verb, conn, table,
+                (f"`{table}` carries classified fields (a tag such as [pii]), and tags, encryption and "
+                 f"their audit live on the default connection in this release."
+                 if self.classification.governs(table) or table in self._tagged_tables
+                 or self.classification.table_is_classified(table) else
+                 f"this program classifies fields by name (a tag on a shape with no `as table`), and "
+                 f"`{table}` is not declared by a shape, so which of its columns are protected cannot be "
+                 f"known."),
+                (f"Keep `{table}` on the default connection." if self.classification.table_is_classified(table)
+                 else f"Declare `{table}` with `{table} as table` inside a shape, so its columns say "
+                      f"whether they are classified."))
+        if getattr(self, '_txn_depth', 0) > 0 and verb in self._WRITE_VERBS \
+                and getattr(self, '_txn_connection', None) != conn:
+            self._refuse_on_named_connection(
+                node, verb, conn, table,
+                f"this {verb} writes to `{conn}` inside a transaction on "
+                f"`{getattr(self, '_txn_connection', None) or 'db'}`. One transaction commits on one "  # SILENT-SHAPE-OK: display only; no recorded connection is the default, called db
+                f"database, so the writes could not be kept or undone together.",
+                f"Make every write in the transaction (or the handler) go to one connection.")
+        for join in self._joins_in(node):
+            jconn = self._named_connection(getattr(join, 'source', None), ctx) or 'db'  # SILENT-SHAPE-OK: a join source with no connection word is on the default connection, by rule
+            if jconn != conn:
+                self._refuse_on_named_connection(
+                    node, verb, conn, table,
+                    f"it joins `{conn}` to `{jconn}`, and a join runs as one query on one database.",
+                    f"Join tables on the same connection, or read the two separately.")
+        return db
+
+    @staticmethod
+    def _table_word(source):
+        parts = getattr(source, 'parts', None)
+        if not parts and isinstance(source, str):
+            parts = source.split('.')
+        return str(parts[1]) if parts and len(parts) > 1 else None
+
+    @staticmethod
+    def _joins_in(node):
+        from mohio_ast import JoinBlock
+        out, todo = [], list(getattr(node, 'body', None) or [])
+        while todo:
+            b = todo.pop()
+            if isinstance(b, JoinBlock):
+                out.append(b)
+                todo.extend(getattr(b, 'body', None) or [])
+        return out
+
+    def _refuse_on_named_connection(self, node, verb, conn, table, why, fix):
+        raise _Raise(
+            error_name='named_connection_refused',
+            message=(f"`{verb}` on `{conn}{('.' + table) if table else ''}` is refused: {why} "
+                     f"Nothing was read or written."),
+            line=getattr(node, 'line', None),
+            hint=fix)
+
+    def _db_or_fail(self, ctx, verb, node, source=None):
         """The ONE door for "this verb needs a database".
 
         A missing connection is a FAILURE. It is never an empty result, and it is never
@@ -48451,7 +48901,7 @@ message=(f"Raw sql cannot run on this connection: "
 
         Returns (db, early_result). If db is None the caller returns early_result at once.
         """
-        db = ctx.get_connection('db')
+        db = self._statement_db(node, ctx, verb, source=source)
         if db:
             # WHAT THIS RUN ACTUALLY GOT DONE. Counted here because this is the one door every
             # database verb passes through, so it is one line rather than a line per verb, and a
@@ -48472,18 +48922,16 @@ message=(f"Raw sql cannot run on this connection: "
         # called `db`.
         _open = sorted(n for n in ctx.open_connection_names() if n)
         if _open:
+            # A statement names its connection by the first word of its table (`reports.visits`);
+            # `db.<table>` names the connection called `db`, and none is open here.
             _named = ", ".join(f"`{n}`" for n in _open)
             raise _Raise(
                 error_name='connection_name_not_resolved',
-                message=(f"`{verb}` could not reach a database connection. {_named} "
-                         f"{'is' if len(_open) == 1 else 'are'} open, but the query layer does "
-                         f"not resolve a connection name other than the default yet."),
+                message=(f"`{verb}` names the connection `db`, and no connection called `db` is open: "
+                         f"{_named} {'is' if len(_open) == 1 else 'are'}."),
                 line=getattr(node, 'line', None),
-                hint="Today, name the connection you query `db` "
-                     "(`connect db as sqlite from env.DATABASE_URL default \"app.db\"`) and refer to it as "
-                     "`db.<table>`. Naming connections and querying them by name is a real "
-                     "declared form that is not wired through the query layer yet -- this is "
-                     "not a rule that connections must be called `db`.")
+                hint=(f"A statement names its connection by the first word of its table: write "
+                      f"`{_open[0]}.<table>` to use `{_open[0]}`, or declare `connect db as ...`."))
         raise _Raise(
             error_name='no_db_connection',
             message=f"`{verb}` needs a database connection, but none is open.",

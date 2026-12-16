@@ -1218,6 +1218,15 @@
       "message": "An update claims a field only where it is empty, and nothing reads whether it did.",
       "fix": "Name the count with `update db.x as claimed` and branch on it with `check claimed`."
     },
+    "mioconnect_result_unchecked": {
+      "type": [
+        "warning"
+      ],
+      "class": "advisory",
+      "suppressible": true,
+      "message": "A connector call's result is read for its data, but nothing checks whether the call succeeded and the call has no failure handling.",
+      "fix": "Check the outcome first with `check result.ok` / `when result.ok` (or read `result.status`), add `on.failure` to the connector, or wrap the call in a `try` with `on.failure`."
+    },
     "between_bounds_reversed": {
       "type": [
         "error"
@@ -1577,6 +1586,51 @@
       "suppressible": false,
       "message": "A `status.allowed` line gives allowed values to the field `status`, but it follows another field or a group of fields, so the values would land on the wrong field.",
       "fix": "Put the line under `status` declared on its own line, or write the values after the type: `status as text allowed open, closed`."
+    },
+    "parse_type_not_read": {
+      "type": [
+        "error"
+      ],
+      "class": "advisory",
+      "suppressible": false,
+      "message": "`parse VALUE as TYPE` names a type parse does not read (email, uuid, a precision such as dec.2, a currency, a shape).",
+      "fix": "Parse to text, int, decimal, boolean, date, datetime or json, for example `parse value as decimal as amount`; precision and currency belong to the field the value is stored in."
+    },
+    "named_connection_refused": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "A read or write on a named connection (`reports.visits`) touches what only the default connection serves in this release: a tagged table, a table under a sector, a write inside a transaction or handler on another connection, or a join across connections.",
+      "fix": "Keep governed tables on the default connection, write to one connection per transaction or handler, and join tables on the same connection."
+    },
+    "default_connection_unnamed": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "A program declares two or more connections and none is called `db`, so which one keeps the governed ledger (the audit trail, the envelope a write and its audit share, and the field register) cannot be told.",
+      "fix": "Name the primary connection `db` (`connect db as <engine> from env.YOUR_VAR`) and read its tables as db.<table>."
+    },
+    "connect_address_option": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "An `oracle://` or `mysql://` address carries an option Mohio does not carry into the connection, names one twice, or gives one a value that is not its kind, so nothing is connected: a dropped TLS or wallet option could bring the connection up unprotected.",
+      "fix": "Use the driver's own option names Mohio carries (for Oracle protocol, ssl_server_dn_match, wallet_location and the others the message lists; for MySQL ssl_ca, ssl_verify_cert and the others), name each once, or remove the option."
+    },
+    "connect_address_scheme": {
+      "type": [
+        "error"
+      ],
+      "class": "governance",
+      "suppressible": false,
+      "message": "The `default` on a connect line is an address whose scheme (the word before `://`) is not a database Mohio opens, so nothing could be connected.",
+      "fix": "Start the address with a scheme Mohio opens (postgres://, mysql://, oracle://, mongodb:// or sqlite://, as the message lists), give a file path for SQLite, or read the address from the environment with `from env.YOUR_VAR`."
     }
   }
 }

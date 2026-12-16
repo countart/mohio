@@ -2,7 +2,7 @@
 <!-- Licensed under the Mohio Business Source License 1.1 (BSL). See LICENSE and LICENSE-SCOPE.md. -->
 # Mohio Language Reference
 
-*Generated from the grammar on 2026-12-05. Do not edit by hand -- edit `tools/langref/langref_meta.json` and regenerate.*
+*Generated from the grammar on 2026-12-14. Do not edit by hand -- edit `tools/langref/langref_meta.json` and regenerate.*
 
 ## How to use this reference
 
@@ -1863,6 +1863,20 @@ Example:
 send #form to "/signup"
 ```
 Serialize a form and POST it, with the parsed response in `result` inside `on.success` / `on.failure`; a `send` with branches closes with `send: done`. Step by step (from the emitter): it serializes the named form with the browser's `FormData` and POSTs; it reads the body as TEXT then tries `JSON.parse`, so `result` is the parsed object (`result.field`) when the body is JSON and the raw text otherwise; an HTTP-ok status runs `on.success`, a non-ok status (4xx/5xx) runs `on.failure`, and a NETWORK exception also runs `on.failure` with `result.error` set to the message; when the listener's event is `submit` the native form submit is suppressed automatically (no `prevent default`); and the in-flight `mio-swirl` overlay is cleared on BOTH success and failure, never left spinning. `result` fields render as TEXT through `put`, never markup; to place a server-rendered fragment use `inject result` (see put / inject). ONE FAILURE SHAPE (Batch 40): every failure path -- an HTTP error OR a network exception -- reaches `on.failure` as one normalized `result` carrying `ok` (false), `status`, `message`, `error`, `json` and `kind`, with documented empties (status null when there was no response, message/error "" when none, json {}). The `kind` matches the server's `failure.kind` vocabulary EXACTLY where a status maps 1:1 -- `conflict` reads `conflict` on both sides, likewise `authorization_error` (403), `not_found` (404), `provider_error` (502), `connection_error` (503), `timeout` (504). Two caveats a developer needs: a 500 stays `unknown` because the server maps both a database error and a generic runtime error onto 500, so the client cannot tell them apart from the status alone; and the 400 family collapses to `validation_error` for the same reason -- unless the server names the exact kind in the response body's `code`, which the client then uses. A NETWORK exception carries kind `network` with a null status (a client-only kind); an undeterminable kind is an explicit `unknown`, never blank. NESTED SEND: a `send` may be nested inside an `on.failure` (or `on.success`) branch -- send, and on failure send again to a deterministic fallback -- and it compiles and emits correctly. The inner send has its OWN `on.success` / `on.failure`, and inside the inner branches `result` refers to the INNER send's response (each inner branch re-declares it). The OUTER branch's `result` is SHADOWED inside the inner branches (the inner callback re-declares `result`), so it is NOT reachable there by name -- capture what you need from the outer failure first (for example into a `hold`) before the inner send.
+
+### ✅ `send (form-less, current form)`  
+*canonical*
+
+```
+send to "/path"   (no selector, inside a submit handler)
+```
+Example:
+```mohio
+listen for submit on #signup
+    send to "/signup"
+listen: done
+```
+The form-less variant of `send` (see `send (server bridge)` for the shared behavior): with no selector it submits the form that FIRED the submit (`event.currentTarget`), not the first match. It exists because a named `send ".cls" to "/x"` resolves its selector with `querySelector` and so always posts the FIRST element of a class even when a second form of that class fired; the form-less `send to "/x"` posts the one actually submitted (verified by running). Because it needs a live submitted form it is valid ONLY inside a `listen for submit on <form>` handler: outside one (a click listener, a delayed or follow-up block) it REFUSES at check, naming both fixes -- give the form a selector (`send "#f" to "/x"`) or move the send into the form's submit handler. The named selector form is UNCHANGED, and everything else -- `result` in `on.success` / `on.failure`, the one normalized failure shape, the suppressed native submit, the `mio-swirl` overlay -- is exactly as in `send (server bridge)`. Battery: `tests/test_battery_mioscript_current_form_send.py`.
 
 ### ✅ `notify / go to / go back / reload / scroll to`  
 *canonical*
@@ -3980,10 +3994,3 @@ Family-covered, no entry of its own but a `<prefix>.*` entry already teaches it 
 ### everything else
 
 Mentioned in a note but with no entry of its own (16): `context`, `define`, `fields`, `nav to`, `nav.back`, `nav.forward`, `nav.root`, `on.close`, `permanent`, `range`, `rerun.after`, `rerun.max`, `rerun.until`, `section`, `until`, `while.active`
-
-
-## Status disagreements (harvest vs this catalog)
-
-Harvest is authoritative for whether a word EXISTS. This catalog is authoritative for its STATUS and content. Where they differ the difference is reported here and never resolved automatically. A curated `reserved` or `retired` sitting against a harvested `canonical` is usually correct: the word is still in the grammar but is not for use.
-
-- threshold: meta says reserved, harvest says canonical

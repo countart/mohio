@@ -559,10 +559,17 @@ class ClientDomOp(Node):
 
 @dataclass
 class ClientRequest(Node):
-    """request "/path" into "#target" — browser GET, drop response into target."""
-    url:    str = ""
-    target: str = ""
-    method: str = "GET"
+    """request "/path" into "#target" — browser GET, drop response into target.
+
+    Optional completion branches (Ron ruling, triage #4): on.success runs AFTER the response is
+    placed into target (_moInject/_moPut), with `result` exposing the body; on.failure runs on an
+    HTTP error (403/500) or a network exception, with the same normalized failure shape as send.
+    The bare `request ... into` (no branches) is unchanged."""
+    url:     str = ""
+    target:  str = ""
+    method:  str = "GET"
+    success: list = field(default_factory=list)
+    failure: list = field(default_factory=list)
 
 @dataclass
 class ClientSend(Node):

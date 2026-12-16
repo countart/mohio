@@ -3693,11 +3693,20 @@ class MohioTransformer(Transformer):
 
     def client_request(self, children):
         from mohio_ast import ClientRequest
+        open_tok = next((c for c in children
+                         if isinstance(c, Token) and c.type == 'REQUEST'), None)
         ordered = [c for c in children
                    if isinstance(c, Token) and c.type in ('STRING', 'SELECTOR')]
         url = _unquote(str(ordered[0])) if ordered else ''
         target = _seltext(ordered[1]) if len(ordered) > 1 else ''
-        return ClientRequest(url=url, target=target)
+        success, failure = [], []
+        for c in children:
+            if isinstance(c, tuple) and c and c[0] == '__on_success__':
+                success = c[1]
+            elif isinstance(c, tuple) and c and c[0] == '__on_failure__':
+                failure = c[1]
+        return ClientRequest(url=url, target=target,
+                             success=success, failure=failure, line=_line(open_tok))
 
     def _cond_str_op(self, children, opname):
         # Two shapes reach here: the explicit-subject form

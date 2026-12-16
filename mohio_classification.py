@@ -216,6 +216,19 @@ class ClassificationResolver:
             self._memo[key] = hit
         return hit
 
+    def table_is_classified(self, table: Optional[str]) -> bool:
+        """True when any field of `table` carries a kind by its own table-qualified declaration."""
+        return bool(table) and any(tbl == str(table) and kinds for (tbl, _f), kinds in self._qualified.items())
+
+    def any_classified(self) -> bool:
+        """True when any field anywhere carries a kind (by table or by name)."""
+        return any(self._qualified.values()) or self.any_by_name()
+
+    def any_by_name(self) -> bool:
+        """True when some kind is attached to a field NAME rather than to a table's field (a loose shape's
+        tag, or a sector profile's rule): such a kind reaches any table no shape governs."""
+        return any(self._bare.values()) or any(self._everywhere.values())
+
     def fields_with(self, kind: str, table: Optional[str] = None):
         """Every field name carrying `kind`, for a message that has to list them."""
         out = set()

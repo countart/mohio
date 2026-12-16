@@ -67,13 +67,27 @@ def _unknown_key_message(listener):
             f'        listen for {listener.event} "{fix}"')
 
 
-# Implicit event-data reads. The listened element is the subject (event.target).
-_DATUM = {
-    'value': 'event.target.value',
-    'key':   'event.key',
-    'x':     'event.clientX',
-    'y':     'event.clientY',
-}
+# Implicit event-data reads, by name; _datum_expr gives each one's JS.
+_DATUM = ('key', 'value', 'x', 'y')
+
+
+def _datum_expr(name):
+    """The JS for an event datum. The listened element is the subject: `value` is the value of the element
+    the listener is bound to, captured as _moEl when the event fires (see _LISTENED). It used to read
+    event.target, which is where the event LANDED: a mouse click on a button whose label is nested markup
+    lands on the <strong> inside it, which has no value, so the click read empty while Enter on the same
+    button read its value (v6.0.5.8). A listener bound to something that carries no value of its own (the
+    page, for a page-wide key listener, or a container holding fields) still reads the field the event
+    came from, as it always did. key, x and y belong to the event, not to an element, so they are unchanged."""
+    if name == 'value':
+        return "((_moEl && 'value' in _moEl) ? _moEl.value : event.target.value)"
+    return {'key': 'event.key', 'x': 'event.clientX', 'y': 'event.clientY'}[name]
+
+
+# The first line of every listener function: the element the listener is bound to, taken while the event
+# is being dispatched. event.currentTarget is null once dispatch ends, so a body that runs later (an
+# on.pause timer, an `after`, a send's on.success) reads this, never event.currentTarget itself.
+_LISTENED = "var _moEl = event.currentTarget;"
 
 # Page-level client values -- every declared name (fluid, via `name value`, or held, via
 # `hold`) reads from here. _HELD_VARS is the subset currently eligible for the five state
@@ -90,7 +104,21 @@ def _name_expr(name):
     if name == 'result':
         return "result"
     if name in _DATUM:
-        return _DATUM[name]
+        if _IDLE_LINE[0] is not None:
+            # on.idle runs when the page has been quiet, so there is no event and no element to read.
+            # It used to emit an event read that threw in the browser when the timer fired: the body
+            # did nothing, and mio check said nothing (v6.0.5.8).
+            raise ValueError(
+                f"Line {_IDLE_LINE[0]}: `on.idle` has no event, so `{name}` has nothing to read: it runs "
+                f"when the page has gone quiet, not when something happened. Read it in a listener and "
+                f"keep it, then use what you kept:\n"
+                f"        listen for change on #draft\n"
+                f"            draft {name}\n"
+                f"        listen: done\n"
+                f"        on.idle 5 minutes\n"
+                f"            put draft into #saved\n"
+                f"        on.idle: done")
+        return _datum_expr(name)
     # T1-SILENT-SWEEP-BATCH7 (2026-08-15): an unrecognized name used to silently fall back to
     # 'event.target.value' -- wrong JS shipped to real browsers with no error at compile or
     # runtime, for e.g. a typo'd event datum or a `hold`-declared var referenced before its
@@ -100,7 +128,7 @@ def _name_expr(name):
     # event datum nor `result`).
     raise ValueError(
         f"'the {name}' is not a recognized client value. Expected one of: "
-        f"{', '.join(sorted(_DATUM.keys()))}, 'result' (inside a send branch), or a "
+        f"{', '.join(sorted(_DATUM))}, 'result' (inside a send branch), or a "
         f"page value declared with plain assignment (`{name} <value>`) or 'hold'.")
 
 # Human-intent event names mapped to DOM events. Unknown names pass through raw,
@@ -330,8 +358,24 @@ _INTENT_JS = r"""  // ONE IDEMPOTENCY KEY PER INTENT (SEAM 8, 2026-11-02). A rou
   }
 """
 
-_PRELUDE_TAIL = r"""  function _moSend(formSel, url, event){
-    var f = document.querySelector(formSel);
+_PRELUDE_TAIL = r"""  function _moFormKey(f){
+    // The intent/idempotency slot for a form-less `send`. A named `send #f` keys off its
+    // selector; a form-less `send` has none, so it keys off the form it actually resolved to --
+    // its id, or a once-generated marker stamped on the element -- so two form-less sends on one
+    // page never share one key and never dedup each other's genuinely different submissions.
+    if (!f) return '';
+    if (f.id) return '#' + f.id;
+    var k = f.getAttribute('data-mio-fkey');
+    if (!k) { k = _moNewKey(); f.setAttribute('data-mio-fkey', k); }
+    return 'fkey:' + k;
+  }
+  function _moSend(formSel, url, event){
+    // A named selector resolves by querySelector as before. A form-less send (empty formSel,
+    // ruled valid only inside a submit handler) submits event.currentTarget -- the form the
+    // listener is bound to and that actually fired -- so a class matching two forms sends the
+    // one submitted, not the first in the document. formSel is then set to that form's own key.
+    var f = formSel ? document.querySelector(formSel) : ((event && event.currentTarget) || null);
+    if (!formSel) formSel = _moFormKey(f);
     var data = f ? new FormData(f) : new FormData();
     _moStampRow(data, event);
     var _sw = _moSwirlStart();
@@ -526,7 +570,9 @@ def _emit_cond(cond):
     if kind == 'maxlen':
         return f"_v.length <= {int(cond[1])}"
     if kind == 'checked':
-        return "(event.target.checked === true)"
+        # The listened element, as `value` reads it (_datum_expr): _emit_check has already refused a subject
+        # other than `value`, so this asks the element the listener is bound to.
+        return "(((_moEl && 'checked' in _moEl) ? _moEl.checked : event.target.checked) === true)"
     if kind == 'morethan':
         return f"(parseFloat(_v) > {cond[1]})"
     if kind == 'lessthan':
@@ -544,8 +590,30 @@ def _emit_cond(cond):
     return "false"
 
 
+def _uses_checked(cond):
+    if cond[0] == 'checked':
+        return True
+    if cond[0] in ('all', 'any'):
+        return any(_uses_checked(c) for c in cond[1])
+    return False
+
+
 def _emit_check(node):
     subj = _name_expr(node.subject)
+    if node.subject != 'value' and any(_uses_checked(cond) for cond, _stmts in node.branches):
+        # `is checked` asks a checkbox or radio whether it is ticked, so its subject is the element the
+        # listener is bound to (`value`). Under any other subject it read the clicked element's
+        # checked state and ignored the subject entirely: a wrong answer with no error (v6.0.5.8).
+        raise ValueError(
+            f"Line {getattr(node, 'line', 0)}: `is checked` asks whether the element the listener is "
+            f"bound to is ticked, so it does not apply to `{node.subject}`, which is a value, not an "
+            f"element. Check the listened element instead:\n"
+            f"        listen for change on #agree\n"
+            f"            check value\n"
+            f"                when is checked\n"
+            f"                    show #next\n"
+            f"            check: done\n"
+            f"        listen: done")
     lines = [f"var _v = {subj};"]
     first = True
     for cond, stmts in node.branches:
@@ -562,6 +630,9 @@ def _emit_check(node):
 
 # Depth of `every` bodies being emitted: a request emitted inside one is a poll.
 _POLLING = [0]
+# The line of the on.idle block whose body is being emitted, else None. on.idle fires on no event, so an
+# event datum read inside it (value, key, x, y) refuses (_name_expr) instead of throwing in the browser.
+_IDLE_LINE = [None]
 
 
 def _emit_stmt(s):
@@ -628,8 +699,33 @@ def _emit_stmt(s):
                     f"t.style.display = (t.style.display === 'none') ? '' : 'none'; }});")
     if isinstance(s, ClientRequest) and _POLLING[0]:
         # Inside an `every`: the poll helper carries the four polling defaults (see the prelude).
+        # A poll has no completion branches -- that is refused at check (_request_handler_errors),
+        # so by here a polling request never carries success/failure.
         return (f"_moPollInto({json.dumps(s.url)}, {json.dumps(s.target)}, "
                 f"(typeof event !== 'undefined' ? event : null));")
+    if isinstance(s, ClientRequest) and (s.success or s.failure):
+        # request WITH completion branches (Ron ruling, triage #4). Same GET + fragment-marker
+        # placement as the bare form, then: on an ok response the body is placed into target FIRST
+        # (_moInject for a server fragment, _moPut otherwise), THEN on.success runs with `result`
+        # exposing the body (the parsed JSON when the response is JSON, else the text). on.failure
+        # runs on an HTTP error (403/500/...) and on a network exception, built through the SAME
+        # _moFailure shape send uses, so result.ok/status/kind/message/error are reliable on every
+        # path. The bare `request ... into` (no branches) stays byte-identical, just below.
+        succ = "\n      ".join(js for js in (_emit_stmt(x) for x in s.success) if js)
+        fail = "\n      ".join(js for js in (_emit_stmt(x) for x in s.failure) if js)
+        return (f"fetch(_moReqUrl({json.dumps(s.url)}, (typeof event !== 'undefined' ? event : null)))"
+                f".then(function(r){{ "
+                f"var _frag = (r.headers.get('X-Mohio-Rendered') === 'fragment'); "
+                f"var _ct = r.headers.get('Content-Type') || ''; "
+                f"return r.text().then(function(t){{ "
+                f"var _json = null; "
+                f"if (_ct.indexOf('application/json') >= 0) {{ try {{ _json = JSON.parse(t); }} catch(_e){{ _json = null; }} }} "
+                f"if (r.ok) {{ "
+                f"if (_frag) {{ _moInject({json.dumps(s.target)}, t); }} else {{ _moPut({json.dumps(s.target)}, t); }} "
+                f"var result = (_json !== null) ? _json : t;\n      {succ} }}"
+                f" else {{ var result = _moFailure(r.status, _json, t, null);\n      {fail} }} }}); }})"
+                f".catch(function(_err){{ var result = _moFailure(null, null, null, (_err && _err.message) || _err);\n      "
+                f"{fail} }});")
     if isinstance(s, ClientRequest):
         # request (a browser GET) honours the SAME fragment marker as send (Batch 30): a response the
         # Mohio server marked `X-Mohio-Rendered: fragment` -- server-rendered markup that has been
@@ -876,7 +972,7 @@ def _emit_key_listener(listener, body):
     guard = f"if (event.key !== {json.dumps(key)}) return;"
     if listener.event == 'key.press':
         guard += " if (event.repeat) return;"
-    fn = f"function(event){{\n      {guard}\n      {body}\n  }}"
+    fn = f"function(event){{\n      {_LISTENED}\n      {guard}\n      {body}\n  }}"
     if listener.selector:
         return f"  _moBind({json.dumps(listener.selector)}, {json.dumps(ev)}, {fn});"
     return f"  document.addEventListener({json.dumps(ev)}, {fn});"
@@ -895,11 +991,13 @@ def _emit_listener(listener):
     ev = _EVENT_INTENTS.get(listener.event, listener.event)
     if getattr(listener, 'debounce_ms', 0) and listener.debounce_ms > 0:
         # on.pause: reset the timer on every event; run once after the quiet gap.
+        # The listened element is captured before the timer: by the time the body runs, the event's
+        # dispatch is over and the browser has set event.currentTarget back to null.
         return (f"  _moBind({json.dumps(listener.selector)}, {json.dumps(ev)}, "
-                f"(function(){{ var _t; return function(event){{ clearTimeout(_t); "
+                f"(function(){{ var _t; return function(event){{ {_LISTENED} clearTimeout(_t); "
                 f"_t = setTimeout(function(){{\n      {body}\n  }}, {int(listener.debounce_ms)}); }}; }})());")
     return (f"  _moBind({json.dumps(listener.selector)}, {json.dumps(ev)}, "
-            f"function(event){{\n      {body}\n  }});")
+            f"function(event){{\n      {_LISTENED}\n      {body}\n  }});")
 
 
 # What counts as a person still being there. A pointer moving, a key pressed, the page
@@ -922,7 +1020,11 @@ def _emit_idle(idle):
     bubbling. `passive` promises nothing here calls preventDefault, which lets the browser
     keep scrolling smoothly while it watches.
     """
-    body = "\n        ".join(js for js in (_emit_stmt(s) for s in idle.body) if js)
+    _IDLE_LINE[0] = getattr(idle, 'line', 0)
+    try:
+        body = "\n        ".join(js for js in (_emit_stmt(s) for s in idle.body) if js)
+    finally:
+        _IDLE_LINE[0] = None
     events = ", ".join(json.dumps(e) for e in _IDLE_EVENTS)
     return ("  (function(){\n"
             "    var _t;\n"
@@ -949,6 +1051,92 @@ def compile_listeners(listeners):
     other's names. Every compile holds _COMPILE_LOCK (tests/process_state_table.txt)."""
     with _COMPILE_LOCK:
         return _compile_listeners(listeners)
+
+
+def _formless_send_errors(stmts, submit, live, errors):
+    """Collect a refusal for every form-less `send` that has no live submitted form to take.
+
+    `submit` is True while lexically inside a submit handler; `live` is True while the submit is
+    still being dispatched (currentTarget is the form). A `check` branch stays synchronous, so it
+    keeps both; `after`/`every` bodies and a `send`'s own `on.success`/`on.failure` run later, so
+    they drop `live`; `on.idle` and a non-submit listener are never a submit handler at all.
+    """
+    for s in stmts or []:
+        if isinstance(s, ClientSend):
+            if not getattr(s, 'form_selector', ''):
+                url = getattr(s, 'url', '')
+                if not url:
+                    url = '<url>'   # only for the example in the message; a real send always has a url
+                line = getattr(s, 'line', 0)
+                if not submit:
+                    errors.append(
+                        f"Line {line}: `send to \"{url}\"` has no form to send here. A form-less "
+                        f"`send` submits the form that fired the submit, so it belongs inside a "
+                        f"`listen for submit on <form>` handler; this one is not in a submit "
+                        f"handler, so there is no submitted form to take.\n"
+                        f"    Name the form to send:\n"
+                        f"        send \"#myform\" to \"{url}\"\n"
+                        f"    or move this into the form's submit handler:\n"
+                        f"        listen for submit on #myform\n"
+                        f"            send to \"{url}\"\n"
+                        f"        listen: done")
+                elif not live:
+                    errors.append(
+                        f"Line {line}: `send to \"{url}\"` has no form to send here. A form-less "
+                        f"`send` submits the form that fired the submit, but this one runs later "
+                        f"(a delayed or follow-up block), by which time that form is no longer the "
+                        f"active one.\n"
+                        f"    Name the form to send instead:\n"
+                        f"        send \"#myform\" to \"{url}\"")
+            _formless_send_errors(s.success, submit, False, errors)
+            _formless_send_errors(s.failure, submit, False, errors)
+        elif isinstance(s, ClientCheck):
+            for _cond, body in s.branches:
+                _formless_send_errors(body, submit, live, errors)
+            _formless_send_errors(s.otherwise, submit, live, errors)
+        elif isinstance(s, ClientAfter):
+            _formless_send_errors(s.body, submit, False, errors)
+        elif isinstance(s, ClientEvery):
+            _formless_send_errors(s.body, submit, False, errors)
+        elif isinstance(s, ClientIdle):
+            _formless_send_errors(s.body, False, False, errors)
+
+
+def _request_handler_errors(stmts, polling, errors):
+    """Collect a refusal for every `request ... into` that carries on.success/on.failure inside an
+    `every`. A request inside `every` is a poll (the poll helper carries its own defaults), and a
+    poll has no single completion to branch on, so the branches would be silently dropped -- refused
+    here rather than left to do nothing."""
+    for s in stmts or []:
+        if isinstance(s, ClientRequest):
+            if polling and (getattr(s, 'success', None) or getattr(s, 'failure', None)):
+                line = getattr(s, 'line', 0)
+                errors.append(
+                    f"Line {line}: `request \"{s.url}\" into \"{s.target}\"` inside `every` is a "
+                    f"poll, so it has no single response to branch on -- `on.success`/`on.failure` "
+                    f"do not apply to a poll and would be ignored.\n"
+                    f"    Drop the branches to poll:\n"
+                    f"        every 30 seconds as refresh\n"
+                    f"            request \"{s.url}\" into \"{s.target}\"\n"
+                    f"        every: done\n"
+                    f"    or make a single request outside `every` to branch on the result:\n"
+                    f"        request \"{s.url}\" into \"{s.target}\"\n"
+                    f"            on.success\n"
+                    f"                ...\n"
+                    f"        request: done")
+        elif isinstance(s, ClientSend):
+            _request_handler_errors(s.success, polling, errors)
+            _request_handler_errors(s.failure, polling, errors)
+        elif isinstance(s, ClientCheck):
+            for _cond, body in s.branches:
+                _request_handler_errors(body, polling, errors)
+            _request_handler_errors(s.otherwise, polling, errors)
+        elif isinstance(s, ClientAfter):
+            _request_handler_errors(s.body, polling, errors)
+        elif isinstance(s, ClientEvery):
+            _request_handler_errors(s.body, True, errors)
+        elif isinstance(s, ClientIdle):
+            _request_handler_errors(s.body, polling, errors)
 
 
 def _compile_listeners(listeners):
@@ -992,6 +1180,21 @@ def _compile_listeners(listeners):
                 f"value, not held, so {op} does not apply to it.\n"
                 f"    Use plain assignment instead: `{ref_name} <value>`.\n"
                 f"    Or hold it first if you want {op} to apply: `hold {ref_name} <value>`.")
+    # A form-less `send to "<url>"` submits event.currentTarget -- the form that fired the submit --
+    # so it only has a form to send directly inside a `listen for submit on <form>` handler, while
+    # that submit is still being handled. Outside a submit handler there is no submitted form; inside
+    # a delayed or follow-up block (after/every/on.success/on.failure, or a debounced submit) the
+    # dispatch is over and currentTarget is gone. Either way it would post an empty form with nothing
+    # said, so it is refused at check -- the named form stays available for those cases.
+    for L in listeners:
+        if isinstance(L, ClientIdle):
+            _formless_send_errors(L.body, False, False, errors)
+        elif isinstance(L, ClientListener):
+            is_submit = (L.event == 'submit')
+            live = is_submit and not getattr(L, 'debounce_ms', 0)
+            _formless_send_errors(L.body, is_submit, live, errors)
+    for L in listeners:
+        _request_handler_errors(L.body, False, errors)
     if errors:
         raise ValueError("\n\n".join(errors))
     parts = [_PRELUDE] + [_emit_idle(L) if isinstance(L, ClientIdle) else _emit_listener(L)
