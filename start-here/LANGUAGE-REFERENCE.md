@@ -2,7 +2,7 @@
 <!-- Licensed under the Mohio Business Source License 1.1 (BSL). See LICENSE and LICENSE-SCOPE.md. -->
 # Mohio Language Reference
 
-*Generated from the grammar on 2026-12-14. Do not edit by hand -- edit `tools/langref/langref_meta.json` and regenerate.*
+*Generated from the grammar on 2026-12-19. Do not edit by hand -- edit `tools/langref/langref_meta.json` and regenerate.*
 
 ## How to use this reference
 
@@ -700,7 +700,7 @@ shape Signup
     age as int min 0 max 120
 shape: done
 ```
-Declared with a bare name. Reference it elsewhere with sh.NAME. Declaring `shape sh.Name` is an error. A shape can GOVERN a table with `<name> as table`, binding its field types to that table -- the TYPE-SAFE path. A governed column reads back at its DECLARED type: an `as text` column keeps its stored STRING (verified: `5.50` stays `5.50`, `+1` keeps its sign, `1e3` and `007` are unchanged), while an `as int` column coerces to int. A LOOSE-FIELD shape (fields declared WITHOUT `<name> as table`) does NOT bind its types to the table it writes, so a read GUESSES the type from the value and coerces (`5.50` comes back `5.5`) -- the same guess a read with no shape at all makes. Choose `as table` for data you read back and then compare or display.
+Declared with a bare name. Reference it elsewhere with sh.NAME. Declaring `shape sh.Name` is an error. A shape can GOVERN a table with `<name> as table`, binding its field types to that table -- the TYPE-SAFE path. A governed column reads back at its DECLARED type: an `as text` column keeps its stored STRING (verified: `5.50` stays `5.50`, `+1` keeps its sign, `1e3` and `007` are unchanged), while an `as int` column coerces to int. A LOOSE-FIELD shape (fields declared WITHOUT `<name> as table`) does NOT bind its types to the table it writes, so a read GUESSES the type from the value and coerces (`5.50` comes back `5.5`) -- the same guess a read with no shape at all makes. Choose `as table` for data you read back and then compare or display. A shape-typed field in a request body -- `one as sh.X`, or an element of `as list sh.X` -- is validated against `sh.X` as of 6.0.5.9: the nested object must satisfy that shape's own field rules, an unknown nested key is refused rather than dropped, and an error is named by path (`one.id`, `lines[1].id`). A tagged nested field is accepted at the boundary and its class still masks on the way out.
 
 ### ✅ `field modifiers`  
 *canonical*
@@ -1944,7 +1944,26 @@ listen for click on #load
     request "/items" into "#list"
 listen: done
 ```
-A browser GET from inside a listener: it fetches the URL and places the response in the target. It honours the SAME fragment marker as `send` (Batch): a response the Mohio server marked `X-Mohio-Rendered: fragment` is placed as MARKUP (`_moInject`, innerHTML), and anything else -- ordinary text, or any unmarked response -- is placed as TEXT (`_moPut`, `textContent`), exactly as before. So a GET can now receive a server-rendered fragment, which it could not until this. TRUST BOUNDARY: `request` trusts the marker exactly as `send` does; the protection is that it is normally SAME-ORIGIN -- only the application's own Mohio server sets that header, and only on a `render fragment` handler, so an unmarked response can never become markup. A cross-origin server would have to expose the header through CORS to forge it, which is a trust decision the developer makes when they choose that URL. It has NO success/failure branches -- for those, or to POST a form, use `send`.
+A browser GET from inside a listener: it fetches the URL and places the response in the target. It honours the SAME fragment marker as `send` (Batch): a response the Mohio server marked `X-Mohio-Rendered: fragment` is placed as MARKUP (`_moInject`, innerHTML), and anything else -- ordinary text, or any unmarked response -- is placed as TEXT (`_moPut`, `textContent`), exactly as before. So a GET can now receive a server-rendered fragment, which it could not until this. TRUST BOUNDARY: `request` trusts the marker exactly as `send` does; the protection is that it is normally SAME-ORIGIN -- only the application's own Mohio server sets that header, and only on a `render fragment` handler, so an unmarked response can never become markup. A cross-origin server would have to expose the header through CORS to forge it, which is a trust decision the developer makes when they choose that URL. For completion branches on the result (`on.success` / `on.failure`), see `request (completion branches)`; to POST a form, use `send`.
+
+### ✅ `request (completion branches)`  
+*canonical*
+
+```
+request "/path" into #SEL   (optional on.success / on.failure, closes request: done)
+```
+Example:
+```mohio
+listen for click on #load
+    request "/items" into "#list"
+        on.success
+            notify "loaded"
+        on.failure
+            notify "failed"
+    request: done
+listen: done
+```
+The `request` GET (see `request (GET into a target)` for the shared placement behavior) may carry `on.success` / `on.failure` completion branches and close with `request: done`, the SAME words `send` uses, no new word. On an OK response the body is placed into the target FIRST, then `on.success` runs with `result` exposing that body (the parsed JSON when the response is JSON, the text otherwise). `on.failure` runs on an HTTP error OR a network exception, through the one normalized failure shape `send` uses (`result` carrying `ok`, `status`, `message`, `error`, `json`, `kind`; see `send (server bridge)`). The bare `request "/path" into #sel` with no branches is UNCHANGED. A `request` inside `every` is a poll with no single completion, so completion branches on it REFUSE at check, naming both fixes -- drop the branches to keep polling, or make a single `request` outside `every` to branch on its result. Battery: `tests/test_battery_mioscript_request_completion.py`.
 
 ### ✅ `check / when / otherwise (client)`  
 *canonical*
@@ -2247,7 +2266,7 @@ Structured logging.
 ```
 mioconnect NAME [as ALIAS] / address URL / auth ... / operation OP / path "..." / method VERB [/ sends sh.PAYLOAD] / operation: done / mioconnect: done   (shorthand: mioconnect NAME from env.X). Call: Connector.operation with PAYLOAD as RESULT.
 ```
-BUILT and tested (`tests/test_mioconnect_patterns.py`, `tests/test_agent_tools.py`): the connection declaration, the `Connector.operation with PAYLOAD as RESULT` call, and the agent-tools grant on `ai.agent` all run. Inside an `operation`, `method` is the HTTP verb (`method POST`) and `sends sh.PAYLOAD` names the payload shape -- two different lines, both verified. It also has the field-mapping and middleware layer described under the flow arrows. `timeout N seconds` (ruled 2026-10-05, verified at check) is the real timeout on every call the connector makes: the duration is converted to seconds at check, an operation's OWN `timeout` overrides the connector's, and a call that exceeds it fails into `on.failure` with the failure detail (`failure.provider` = the connector, `failure.stage` = call, `failure.error` naming the timeout). `retry N times` IS executed, on a connectivity failure only. A `webhook` setting is accepted by the grammar but NOT executed, so it refuses at check with a teaching message.
+BUILT and tested (`tests/test_mioconnect_patterns.py`, `tests/test_agent_tools.py`): the connection declaration, the `Connector.operation with PAYLOAD as RESULT` call, and the agent-tools grant on `ai.agent` all run. Inside an `operation`, `method` is the HTTP verb (`method POST`) and `sends sh.PAYLOAD` names the payload shape -- two different lines, both verified. It also has the field-mapping and middleware layer described under the flow arrows. `timeout N seconds` (ruled 2026-10-05, verified at check) is the real timeout on every call the connector makes: the duration is converted to seconds at check, an operation's OWN `timeout` overrides the connector's, and a call that exceeds it fails into `on.failure` with the failure detail (`failure.provider` = the connector, `failure.stage` = call, `failure.error` naming the timeout). `retry N times` IS executed, on a connectivity failure only. A `webhook` setting is accepted by the grammar but NOT executed, so it refuses at check with a teaching message. A connector call that binds a result and reads its DATA (`result.json` / `result.body`) while NEVER reading its outcome (`result.ok` / `result.status`), with no `on.failure` on the connector and the call not inside a handled `try`, earns a check-time WARNING (`mioconnect_result_unchecked`): a failed call -- an HTTP error or a connectivity break -- would otherwise flow on as if it had worked, a silent failure. The message names three fixes: check the outcome (`check result.ok` / `when result.ok`, or read `result.status`), add `on.failure` to the connector, or wrap the call in a `try` with an `on.failure`. It is an ADVISORY (not an error; exit 0), conservative and global -- a result whose outcome is read as `.ok` or `.status` ANYWHERE, or a connector that declares `on.failure` anywhere, is exempt, so correct code is never warned -- and a call whose outcome genuinely does not matter silences it with `suppress mioconnect_result_unchecked reason "..."`. Verified by running (6.0.5.8).
 
 ### ✅ `retry (mioconnect)`  
 *canonical*
@@ -2424,7 +2443,7 @@ Example:
 ```mohio
 colors as list "red", "green", "blue"
 ```
-Declare a list. Inline populated: `colors as list "red", "green"` (comma-separated values). Empty and growable: `errors as list text` (a bare type word gives an empty typed list). The old `[a, b, c]` bracket literal is RETIRED -- brackets are for field tags ([phi]) and facets. Grow with `add`.
+Declare a list. Inline populated: `colors as list "red", "green"` (comma-separated values). Empty and growable: `errors as list text` (a bare type word gives an empty typed list). The old `[a, b, c]` bracket literal is RETIRED -- brackets are for field tags ([phi]) and facets. Grow with `add`. A field typed `as list sh.X` is a list of a nested shape in a request body: as of 6.0.5.9 each element is VALIDATED against `sh.X` -- the nested object must satisfy that shape's own field rules, an unknown nested key is refused (not dropped), and an error is named by path such as `lines[1].id` (1-based). Before 6.0.5.9 it passed `mio check` and then returned 422 on the POST. `as list sh.X` is the only parsing spelling; `as list sh.[X]` does not parse.
 
 ### ✅ `create list`  
 *canonical*
@@ -2749,7 +2768,7 @@ Remainder after division, inside math grouping parentheses. `(10 % 3)` is 1. A r
 *canonical*
 
 ```
-(VALUE round.to N) | (VALUE round.up [N]) | (VALUE round.down [N])
+(VALUE round.to N) | (VALUE round.up) | (VALUE round.up N) | (VALUE round.down) | (VALUE round.down N)
 ```
 Example:
 ```mohio
@@ -2776,7 +2795,7 @@ Every number is EXACT, on every engine (the Decimal root fix, ruled 2026-10-05).
 *canonical*
 
 ```
-stop [NAME] [when CONDITION]
+stop | stop NAME | stop when CONDITION
 ```
 Example:
 ```mohio
@@ -2938,7 +2957,7 @@ id uuid()
 show created_at
 show id
 ```
-The producing call forms: `now()` builds the current datetime, `uuid()` builds a new unique id. Both belong in a value position (a field, a default). Bare `now` names the moment only in a temporal context (`now - 2 days`). Bare `now` as a VALUE is now refused AT CHECK (verified: `x now` no longer merely 500s at run, it fails `mio check` with `` `now` on its own is not a value. Write `now()` to produce the current moment.``); bare `uuid` alone is refused the same way. In a TEMPORAL position bare `now` is the live anchor (verified at check): a timespan may end `until now`, and a query may filter `where <field> is after now` or `since now` -- `now` resolves to the current moment there, so these need no `now()`. WHAT `now()` RETURNS (verified by running on 6.0.4, 52071556): an instant that is always UTC, UNAFFECTED by a journey/app `timezone`. On the way out it carries an explicit `+00:00` offset on EVERY surface -- `show`, `&`, a render `{{ }}`, `as.json`, and a `give back` body all emit e.g. `2026-11-07T15:48:15.876612+00:00` (ruled 2026-11-06, breaking change 1 in the 6.0.4 upgrade note: a datetime leaves a program as UTC in one form everywhere, superseding the older split that showed the app zone on `show`/`&`/`{{ }}`/`render`, `+00:00` on JSON, and a naive clock reading on a plain `give back` body). `in.timezone` is the one way to show a local time. Comparing a stored datetime with `now` compares INSTANTS: a value written with an offset (`...Z`, `...+03:00`, `...-04:00`) is converted to UTC before the compare, so `where <field> is after now` is correct even when a text or wall-clock reading would flip it (datetime-instant probe reports/DATETIME-INSTANT-PROBE-2026-10-14).
+The producing call forms: `now()` builds the current datetime, `uuid()` builds a new unique id. Both belong in a value position (a field, a default). Bare `now` names the moment only in a temporal context (`now - 2 days`). Bare `now` as a VALUE is now refused AT CHECK (verified: `x now` no longer merely 500s at run, it fails `mio check` with `` `now` on its own is not a value. Write `now()` to produce the current moment.``); bare `uuid` alone is refused the same way. In a TEMPORAL position bare `now` is the live anchor (verified at check): a timespan may end `until now`, and a query may filter `where <field> is after now` or `since now` -- `now` resolves to the current moment there, so these need no `now()`. WHAT `now()` RETURNS (verified by running on 6.0.4): an instant that is always UTC, UNAFFECTED by a journey/app `timezone`. On the way out it carries an explicit `+00:00` offset on EVERY surface -- `show`, `&`, a render `{{ }}`, `as.json`, and a `give back` body all emit e.g. `2026-11-07T15:48:15.876612+00:00` (ruled 2026-11-06, breaking change 1 in the 6.0.4 upgrade note: a datetime leaves a program as UTC in one form everywhere, superseding the older split that showed the app zone on `show`/`&`/`{{ }}`/`render`, `+00:00` on JSON, and a naive clock reading on a plain `give back` body). `in.timezone` is the one way to show a local time. Comparing a stored datetime with `now` compares INSTANTS: a value written with an offset (`...Z`, `...+03:00`, `...-04:00`) is converted to UTC before the compare, so `where <field> is after now` is correct even when a text or wall-clock reading would flip it (datetime-instant probe reports/DATETIME-INSTANT-PROBE-2026-10-14).
 
 ### ✅ `as.days / as.hours / as.minutes / as.seconds / as.weeks`  
 *canonical*
@@ -3055,13 +3074,13 @@ find: done
 ```
 Page a query's results. `paginate by N` REQUIRES a page size via `up to N` beside it: the bare `paginate by N` with no `up to` REFUSES at check and at run (T1-PAGINATE-WITHOUT-PAGE-SIZE, ruled 2026-10-23), naming `up to`, rather than silently returning every row; N is the 1-based PAGE NUMBER and `up to N` is the page size. `paginate by N` takes a whole number of 1 or more, and since Batch 38 also a VARIABLE or expression (`paginate by page_number`). An INVALID value -- not a whole number, or below 1 -- FAILS LOUD at run (`400 validation_error: ... paginate by needs a whole number of 1 or more`), naming the line; the old silent page-one fallback is gone. A MISSING value takes the clause's own `default`: `paginate by request.page default 1` (ruled 2026-09-22, grammar landed 2026-10-05, verified at check) uses 1 when `?page=` is absent, while an invalid page is still refused, never clamped. The `up to N` page size is required (above); pairs also with `skip` and `cursor`. The paged RESULT is read through `rows.page.*`: `current`, `total`, `more`, `count`, `size`, `next`, `prev`, `cursor` (plus `rows.page.unmatched.count` / `.start` on a `with.all` join). THREE snake_case spellings are RETIRED and refuse at check with a teaching message naming the replacement (verified): `page.has_more` -> `page.more`, `page.per_page` -> `page.size`, `page.next_cursor` -> `page.cursor`.
 
-### ✅ `rate limit`  
-*canonical*
+### 🚧 `rate limit`  
+*not-built*
 
 ```
 rate limit N per UNIT
 ```
-Rate limiting as a language primitive.
+Declared in the grammar, NOT built in this release. The executor refuses it rather than run it: an unenforced rate limit would silently allow all traffic, so Mohio names it before you deploy instead of giving false security. It refuses at both `mio check` and `mio run` with `rate limit is declared in the grammar but not built in this release`. Remove it for now, or use a built alternative, until the enforcing executor lands.
 
 ### ✅ `random.*`  
 *canonical*
@@ -3414,26 +3433,26 @@ flow Ledger
 ```
 A map declares a data route: one or more chains, each a line of stages joined by `->`, read left to right. It only describes the route; `flow` runs it and `walk` inspects it. The value-to-value alias form (`map N / "a" -> "b" / map: done`) is a different, not-built construct and fails loud, so use the `data` chain form shown here. PENDING (HC-099, 6.0.0, build lane in progress): three map-access gaps are slated to become `mio check` refusals -- a chain-less `grab first stage from <map>` with no `.chain` (today it misparses as a quick-read `grab` block and errors asking for `grab: done`), a map name colliding with a variable, task or shape (today allowed with no warning), and a SILENT DOTTED READ of `<map>.<chain>` after such a collision (today it returns empty with no error once a variable shadows the map name). The dotted form itself, `grab first stage from <map>.<chain> as NAME`, does not change. Exact refusal messages will be filled in here when the build lands.
 
-### ✅ `pack`  
-*canonical*
+### 🚧 `pack`  
+*not-built*
 
 ```
 load pack NAME [version N]
 ```
 Load a language/feature pack.
 
-### ✅ `applang`  
-*canonical*
+### 🚧 `applang`  
+*not-built*
 
 ```
-applang [NAME]
+applang NAME
     ...
 applang: done
 ```
 App-language localization declaration (managed translation surface).
 
-### ✅ `enterprise`  
-*canonical*
+### 🚧 `enterprise`  
+*not-built*
 
 ```
 enterprise
@@ -3513,6 +3532,14 @@ A CLI command. `mio schema generate` describes an app's tables and `mio schema c
 mio migrate typed-storage <file.mho> [--dry-run]   (CLI)
 ```
 A CLI command (verified: `mio migrate typed-storage <file.mho> [--dry-run]`). It converts a table created BEFORE typed storage -- whose declared int / boolean / decimal / currency fields sit in TEXT columns -- into the types its shape now declares, through the same encoder a write uses (see `typed storage`). ALL-OR-NOTHING: nothing moves unless every value converts. `--dry-run` lists the plan and every value that would not convert (table, column, row id, value, reason) and changes nothing; a real run with an unconvertible value refuses the same way. Each converted column leaves one audit record. Verified on SQLite (always) and on Postgres / MySQL / Oracle through the shared test isolation helper.
+
+### ✅ `mio migrate widen-ints (CLI)`  
+*canonical*
+
+```
+mio migrate widen-ints <program.mho> [--write]   (CLI; dry run by default, --write applies)
+```
+A CLI command in the schema-correction family beside `mio migrate typed-storage`. Mohio `int` is a signed 64-bit integer; this widens every program-DECLARED int column that a table still stores in a narrower (32-bit) type -- a column created before `int` mapped to 64 bits, where a bank-scale value would be refused on a write -- to the 64-bit type, on a table that already exists narrow. It scans the whole program (`<program.mho>`) and checks each declared-int column against the live table, the way `typed-storage` does; a column the program does not declare (an auto `id`) is left alone. DRY RUN BY DEFAULT: with no flag it lists each column (`db.<table>.<column>  <current type> -> BIGINT  (N row(s))`) and the exact per-engine DDL (on Postgres `ALTER TABLE <table> ALTER COLUMN <column> TYPE BIGINT`), notes that applying rewrites and locks the table, and changes nothing. `--write` performs the widening (the perform-instead-of-preview flag, as `mio translate` uses `--write`); there is no `--dry-run` flag because dry run is the default. After `--write` it verifies the catalogue shows the wide type, the row count is unchanged, and values round-trip exactly, and it records one append-only audit record per column (event `int_column_widened`, naming the table, column, the two types, and the row count). It changes a column's TYPE, not its protection, so it records no field-register (tag) change. Verified end to end on Postgres (dry run, --write, and the audit record); on SQLite it reports Nothing to widen because a SQLite integer is already 64-bit.
 
 
 ## Services (mio*) — managed, commercial, or partial
@@ -3696,7 +3723,7 @@ Reserved, declared but NOT enforced (ruled 2026-09-21 as reserve and hold for se
 ```
 timezone "Zone"   (declaration)   |   VALUE in.timezone "Zone" | VALUE in.timezone FIELD   (display)
 ```
-Ruled 2026-10-05. The `timezone` keyword works in FOUR contexts (each verified at check): (1) a JOURNEY DEFAULT -- `timezone "Asia/Bahrain"` inside a journey sets the zone for the app; (2) a FIELD OVERRIDE -- `created as datetime timezone "Asia/Bahrain"` on a shape field; (3) the `timezone` TYPE -- `z as timezone`, a field that holds a zone name; and (4) DISPLAY conversion via `in.timezone` -- `show payment.created in.timezone "Asia/Bahrain"` or `... in.timezone customer.zone` (a dotted field), which renders a stored datetime in that zone. ZONE NAMES are standard only: a real IANA `Area/Location` name or the bare word `UTC`; a fixed offset and an `Etc/GMT...` name BOTH refuse (even though `Etc/GMT+3` is a loadable zoneinfo key, it is explicitly excluded). STORAGE: datetimes are stored in UTC; a datetime that arrives WITHOUT an offset is read in the field's declared zone, otherwise UTC -- never guessed, never refused. SCOPE (6.0.4, ruled 2026-11-06): a journey `timezone` reads text with no offset on a write and in a match, and it SETS THE DAYS of the calendar words -- `today`, `this_month`, the other `this_*`/`last_*` forms, and `is.in <period>`. Verified by running on 52071556 over a served request: a handler that gives back `today` answered `2026-11-08` under `timezone "Pacific/Kiritimati"` and `2026-11-07` under `timezone "UTC"` (UTC clock 16:09); `is.in` and `this_month` resolve against that same app-zone day boundary. It does NOT move `now()` (always UTC), and it no longer changes how a datetime reads on the way out. With NO journey, the calendar words follow the `MOHIO_APP_TIMEZONE` environment setting (default UTC), verified by running: top-level `show today` prints `2026-11-07` under UTC and `2026-11-08` under `MOHIO_APP_TIMEZONE=Pacific/Kiritimati`. DISPLAY (verified by running on 6.0.4, 52071556): a datetime now leaves the program as UTC with an explicit `+00:00` on EVERY surface -- `show`, `&`, a render `{{ }}`, a `give back` body, and `as.json` all emit e.g. `2026-11-07T15:48:15.876612+00:00`. `in.timezone` is the one way to show a local time: `show payment.created in.timezone "Asia/Tokyo"` renders `...+09:00`. This supersedes the older three-way split (the app zone on `show`/`&`/`{{ }}`/`render`, `+00:00` on JSON, a naive clock reading on a plain `give back` body).
+Ruled 2026-10-05. The `timezone` keyword works in FOUR contexts (each verified at check): (1) a JOURNEY DEFAULT -- `timezone "Asia/Bahrain"` inside a journey sets the zone for the app; (2) a FIELD OVERRIDE -- `created as datetime timezone "Asia/Bahrain"` on a shape field; (3) the `timezone` TYPE -- `z as timezone`, a field that holds a zone name; and (4) DISPLAY conversion via `in.timezone` -- `show payment.created in.timezone "Asia/Bahrain"` or `... in.timezone customer.zone` (a dotted field), which renders a stored datetime in that zone. ZONE NAMES are standard only: a real IANA `Area/Location` name or the bare word `UTC`; a fixed offset and an `Etc/GMT...` name BOTH refuse (even though `Etc/GMT+3` is a loadable zoneinfo key, it is explicitly excluded). STORAGE: datetimes are stored in UTC; a datetime that arrives WITHOUT an offset is read in the field's declared zone, otherwise UTC -- never guessed, never refused. SCOPE (6.0.4, ruled 2026-11-06): a journey `timezone` reads text with no offset on a write and in a match, and it SETS THE DAYS of the calendar words -- `today`, `this_month`, the other `this_*`/`last_*` forms, and `is.in <period>`. Verified by running over a served request: a handler that gives back `today` answered `2026-11-08` under `timezone "Pacific/Kiritimati"` and `2026-11-07` under `timezone "UTC"` (UTC clock 16:09); `is.in` and `this_month` resolve against that same app-zone day boundary. It does NOT move `now()` (always UTC), and it no longer changes how a datetime reads on the way out. With NO journey, the calendar words follow the `MOHIO_APP_TIMEZONE` environment setting (default UTC), verified by running: top-level `show today` prints `2026-11-07` under UTC and `2026-11-08` under `MOHIO_APP_TIMEZONE=Pacific/Kiritimati`. DISPLAY (verified by running on 6.0.4): a datetime now leaves the program as UTC with an explicit `+00:00` on EVERY surface -- `show`, `&`, a render `{{ }}`, a `give back` body, and `as.json` all emit e.g. `2026-11-07T15:48:15.876612+00:00`. `in.timezone` is the one way to show a local time: `show payment.created in.timezone "Asia/Tokyo"` renders `...+09:00`. This supersedes the older three-way split (the app zone on `show`/`&`/`{{ }}`/`render`, `+00:00` on JSON, a naive clock reading on a plain `give back` body).
 
 ### ✅ `toggle`  
 *canonical*

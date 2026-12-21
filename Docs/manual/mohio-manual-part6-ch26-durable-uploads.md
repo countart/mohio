@@ -17,7 +17,9 @@ stamped on the file; it is the HANDLER GATE in front of the read:
 - A read goes through `miofile.read` INSIDE a handler, and that handler's `require role` (or `authorize:`)
   refuses FIRST, with an audited denial. Measured: 403 unauthenticated, 403 wrong role, 200 authorized.
 - A file tagged `[phi]`, `[pci]` or `[pii]`, or carrying the `encrypted` classification, is encrypted at rest: an
-  uploaded file is sealed by the same classes that seal a written value.
+  uploaded file is sealed by the same classes that seal a written value. A protected upload written by an
+  earlier release is re-sealed with `mio migrate protect`, the same command that re-seals protected field
+  values (run it with `--dry-run` first to see what it would change).
 
 THE ONE LIMIT, stated so nobody over-claims it: for a CLOUD area, Mohio sets no ACL on the object, so whether
 that object is fetchable by its raw storage URL is the BUCKET'S own policy and the provider's configuration, NOT
@@ -163,6 +165,10 @@ WebP, BMP, TIFF and PDF. A file whose bytes are one of these must be named by `a
 NAMED as one of them whose bytes are something else is refused: a text file called `logo.png` does
 not land in a `png` area, and nothing is written. A file with no signature to read, such as a text
 or CSV file, is held to its name, as before.
+
+An uploaded image (PNG, JPEG, GIF, WebP, BMP or TIFF) is also held to being WHOLE: a correctly-named,
+correctly-signed image whose bytes are truncated or corrupt is refused, not just one whose signature
+is wrong. A half-uploaded or damaged image never replaces the file already there.
 
 This one rule runs at every door a file comes in by: `miofile.write` (text and bytes), `miofile.copy`
 and `miofile.move` into an area, an upload field typed `as file`, and an upload into a cloud `vault`.

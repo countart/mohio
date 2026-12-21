@@ -235,7 +235,7 @@ def find_schema_file(source_file):
 # field assignment from any other "word value"-shaped line (a `show`, a nested clause, a
 # continuation), and had no entry in its ad-hoc keyword-exclusion list for every verb this
 # language has grown. An incomplete exclusion list turning a working program into false
-# refusals is exactly the standing-rule failure CLAUDE.md names: "an incomplete list turns
+# refusals is exactly the standing-rule failure named: "an incomplete list turns
 # working features into FALSE REFUSALS... harder to catch because it looks like caution."
 #
 # This version walks the REAL parsed AST instead -- the same parser/transformer every other

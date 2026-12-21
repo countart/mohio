@@ -39,7 +39,7 @@ from __future__ import annotations
 # .mho in the repo that you RAN. If you cannot cite one, you are writing from
 # memory. Stop, say "unverified", and ask Ronnie.
 #
-# Go through the door: mohio_enforce.enforce(). See TESTING.md and DRIFT.md.
+# Go through the door: mohio_enforce.enforce().
 # ============================================================================
 
 def enforce(tree, source: str, filename: str = "", *, build_ast: bool = True, scan: bool = True):
@@ -106,7 +106,8 @@ def enforce_scans(ctx, program):
     if program is None:
         return ctx
     _take_carried_findings(ctx, program)
-    from mohio_reachability import run_scans
+    # PROTOTYPE (scan_store.patch): one scanner run shared by check and serve when MOHIO_SCAN_STORE is set
+    from mohio_scan_store import run_scans
     scan_errors, scan_warnings = run_scans(program)
     ctx.errors.extend(scan_errors)
     ctx.warnings.extend(scan_warnings)

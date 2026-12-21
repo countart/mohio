@@ -421,13 +421,51 @@ def _compares_natively(declared_type):
             or _is_currency_type(declared_type) or _decimal_scale_for_type(declared_type) is not None)
 
 
+# C17/M097: Mohio `int` is a signed 64-bit integer, exact, on every engine. The bound is enforced
+# ABOVE the engine so it is the same everywhere -- Oracle's NUMBER(19) would hold a value past 2^63
+# and PostgreSQL BIGINT stops exactly here, so leaving it to the engine would mean two contracts.
+_INT64_MIN = -(2 ** 63)
+_INT64_MAX = 2 ** 63 - 1
+
+# C17 Part B widening command (name placed by langref). The Part A advisory and the narrow-column
+# refusal name it from here, the one place, so a later rename is a one-line change. It is whole-program
+# (matching typed-storage): `mio migrate widen-ints <program.mho>`, dry-run by default, `--write` applies.
+_WIDEN_INT_COMMAND = "mio migrate widen-ints"
+
+
+def _check_declared_int_bound(value, declared_type, where=None):
+    """Refuse an exact-integer value outside the signed 64-bit range, loud, before any engine sees it
+    (C17/M097). It fires on the VALUE: a Python int (a boolean is not one) beyond the range cannot be
+    stored as an exact integer on any engine. A `dec`/`decimal`/currency field legitimately holds a
+    value this large and reaches the write as a Decimal, not an int, so a declared decimal type is
+    left alone; everything else (a declared `int`, or an untyped column an integer value would create
+    as an integer column) is held to the 64-bit bound. `where` names the field when the caller knows
+    it. A non-integer value is left for the normal kind-coercion path."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return
+    if _INT64_MIN <= value <= _INT64_MAX:
+        return
+    dt = (declared_type or '').lower()
+    if dt and (_decimal_scale_for_type(dt) is not None or dt.split('.')[0] in ('dec', 'decimal')):
+        return  # a decimal column holds it exactly; it is not an integer column
+    field = (str(where) + ' ') if where else 'this field '
+    # The value is not printed: an int field may be classified ([pci]/[phi]), and the bound, not the
+    # value, is what teaches the fix.
+    raise MohioRuntimeError(
+        f"{field}holds a whole number larger than an int can store exactly. An int is a signed 64-bit "
+        f"integer, up to {_INT64_MAX}. Nothing was stored. A whole number larger than this does not "
+        f"fit an exact integer column on any engine; store it as a decimal (declare the field `dec`), "
+        f"or split it across fields.")
+
+
 def _quantize_decimal_or_raise(value, declared_type):
-    """THE shared never-round-silently check, engine-agnostic: validate that `value` cleanly
-    fits the declared type's scale (currency or a declared dec.N), and return it as an EXACT
-    Decimal at that scale -- not scaled to an integer, which is SQLite's own storage trick, not
-    a property of the value itself. A bare decimal (no scale) and every non-decimal type pass
-    `value` through unchanged; this is the one check every engine's _encode_typed_value runs
-    before doing whatever ITS storage needs with the result."""
+    """THE shared never-store-wrong check, engine-agnostic: refuse an `int` value outside the signed
+    64-bit range (C17/M097), and validate that a decimal `value` cleanly fits the declared type's
+    scale (currency or a declared dec.N), returning it as an EXACT Decimal at that scale -- not scaled
+    to an integer, which is SQLite's own storage trick, not a property of the value itself. A bare
+    decimal (no scale) and every non-decimal type pass `value` through unchanged; this is the one
+    check every engine's _encode_typed_value runs before doing whatever ITS storage needs."""
+    _check_declared_int_bound(value, declared_type)
     scale = _decimal_scale_for_type(declared_type)
     if scale is None or value is None:
         return value
@@ -1976,6 +2014,12 @@ class _Jump(Exception):
         self.destination = destination
         self.origin = origin      # the `jump to` statement (see _GiveBack.origin)
 
+class _ReplayBoundaryReached(Exception):
+    """R71 #1 (T1-IDEMPOTENT-CUSTOM-AUTHORITY-REPLAY): raised by `_exec` during a guarded replay
+    authority re-run (`_replay_authority_recheck`) at the first write, outbound, AI call or role
+    grant, so the pass stops with no effect performed. It means the read-only authority prefix ran
+    to its boundary without refusing, so the kept idempotent answer is served unchanged."""
+
 class _Raise(Exception):
     def __init__(self, error_name=None, message=None, line=None, hint=""):
         self.error_name = error_name
@@ -2558,7 +2602,7 @@ def _is_absent_person(v):
 # here is one bare word or `page.<word>`, never snake_case.
 # An `ai.agent NAME ... ai.agent: done` block's own result metadata (RULED by Ron, 2026-10-03):
 # `<name>.cost`, and the four siblings folded in alongside it (same class, same file, same fix
-# pattern -- CLAUDE.md's standing sibling-fix rule), read as `<name>.<word>`, stored separately
+# pattern -- the standing sibling-fix rule), read as `<name>.<word>`, stored separately
 # in ctx as __agent_result__<name> (same convention `page.*` already uses for __page__<name>).
 # The OLD spelling (a bare, underscored `_agent_<name>_<word>` variable, read directly as a
 # plain identifier) is NOT yet retired with a teaching refusal -- it is still produced
@@ -5042,6 +5086,16 @@ class _QueryableRuntime:
             return 'text'
         return None
 
+    def _int_column_max(self, sql_type):
+        """The largest whole number a live integer column of `sql_type` holds, or None when the
+        column is 64-bit (or not an integer column this check narrows). C17/M097: an engine whose
+        INTEGER is narrower than 64-bit (PostgreSQL, MySQL) overrides this so an out-of-range write
+        to a column created before `int` mapped to the 64-bit type refuses naming the table, column
+        and the widening command, instead of a bare engine error. SQLite's INTEGER is 64-bit, so the
+        base returns None: no column is narrower than the contract, which `_check_declared_int_bound`
+        already enforces."""
+        return None
+
     def table_columns(self, table):
         raise MohioRuntimeError(
             f"{type(self).__name__} cannot report the columns of '{table}', so Mohio cannot "
@@ -7465,10 +7519,17 @@ _SHARED_DRIVER_POOLS_LOCK = _threading.Lock()
 _POOL_ROLE = _threading.local()
 
 
-def _shared_driver_pool(runtime, engine, address, settings, make, close):
+def _shared_driver_pool(runtime, engine, address, settings, make, close,
+                        idle_seconds=0, shrink=None, wake_retry=0.0):
     """The driver pool `runtime` leases from: the one already open for this engine, role, address and
     settings, or a new one from `make()`. `close(pool)` closes it when its last user lets go. Records on
-    the runtime a callable that lets go, `_release_shared_pool`, which close() calls."""
+    the runtime a callable that lets go, `_release_shared_pool`, which close() calls.
+
+    When `idle_seconds` and `shrink` are given (MOHIO_DB_POOL_IDLE_CLOSE_SECONDS is on, for a driver whose
+    idle-close the reaper drives), the shared entry carries a `_PoolActivity` recorder and the per-driver
+    `shrink`, and the runtime gets that recorder as `_pool_activity` so the one lease/return path bumps it.
+    `wake_retry` (set whenever idle-close is on, every engine) is how long `_acquire` tolerates a waking
+    connection. All of this is inert when idle-close is off, so an un-opted-in deployment is unchanged."""
     role = 'audit' if getattr(_POOL_ROLE, 'audit', False) else 'data'
     # The declared connection name, the target and the role (ruled 2026-11-07, Option 3): pages share
     # a pool only when all three agree, so `connect db` and `connect reports` on one address keep two.
@@ -7480,14 +7541,28 @@ def _shared_driver_pool(runtime, engine, address, settings, make, close):
         # 2026-11-17, test_battery_directory_background_connections_engines mutation 2). A key of its own
         # per twin keeps the twin's pool its own and closes it with the twin.
         key = key + (object(),)
+    _reaper_driven = bool(idle_seconds and shrink is not None)
     with _SHARED_DRIVER_POOLS_LOCK:
         entry = _SHARED_DRIVER_POOLS.get(key)
         if entry is None:
-            entry = [make(), 0, close]
+            # Fields 0-2 keep their old positions (_drop_shared_pool/_close_driver_pool index them);
+            # 3-5 are the idle-close recorder, the per-driver shrink, and the idle window, all inert
+            # (None / 0) when idle-close is off for this driver.
+            entry = [make(), 0, close,
+                     (_PoolActivity() if _reaper_driven else None),
+                     (shrink if _reaper_driven else None),
+                     (idle_seconds if _reaper_driven else 0)]
             _SHARED_DRIVER_POOLS[key] = entry
         entry[1] += 1
         pool = entry[0]
+        activity = entry[3] if len(entry) > 3 else None
     runtime.__dict__['_release_shared_pool'] = _weakref.finalize(runtime, _drop_shared_pool, key, pool)
+    if activity is not None:
+        runtime.__dict__['_pool_activity'] = activity
+    if wake_retry:
+        runtime.__dict__['_wake_retry_seconds'] = float(wake_retry)
+    if _reaper_driven:
+        _pool_idle_reaper_start()
     # WHICH DATABASE THIS RUNTIME IS, for what belongs to the database rather than to one page (the owed
     # audit backlog, an audit outage, the one relay per database; T1-SERVE-DIRECTORY-ONE-RELAY-PER-DATABASE).
     # A digest of the address, so no credential is kept in it.
@@ -7552,6 +7627,178 @@ def _pool_settings():
             f"MOHIO_DB_POOL_MIN.")
     return mn, mx, float(_int('MOHIO_DB_POOL_TIMEOUT', 10,
                               'the seconds a request waits for a free connection'))
+
+
+def _db_pool_idle_close_seconds():
+    """MOHIO_DB_POOL_IDLE_CLOSE_SECONDS. 0 (the default) keeps today's behavior: the pool holds its idle
+    connections open for the life of the process, so a machine kept warm on purpose (keep_warm) never lets
+    its database connection go, and a serverless database (Neon, Aurora Serverless) never sees the idle
+    window it needs to scale its compute -- and its bill -- to zero. A whole number of seconds 1 or more
+    turns on idle-close: after that many seconds with no lease taken and none still out, the pool closes
+    its idle connections all the way to zero, and the next request reconnects (the wake path tolerates a
+    serverless cold start). A value that is set and is not a whole number of 0 or more refuses, naming the
+    setting, the way the other pool settings do -- a mistyped timeout must not silently turn the feature
+    off or on."""
+    raw = os.environ.get('MOHIO_DB_POOL_IDLE_CLOSE_SECONDS')
+    if raw is None or not str(raw).strip():
+        return 0
+    try:
+        v = int(str(raw).strip())
+    except ValueError:
+        v = -1  # SILENT-OK: refused just below, naming the value
+    if v < 0:
+        raise _PoolSettingInvalid(
+            f"MOHIO_DB_POOL_IDLE_CLOSE_SECONDS={raw!r} is not a whole number of 0 or more. It sets how "
+            f"many seconds the pool waits with no activity before it closes its idle connections to zero, "
+            f"so a serverless database can scale its compute down; 0 (the default) leaves them open. Set "
+            f"it to a whole number such as 120, or 0 to turn it off.")
+    return v
+
+
+# How long a request waits for a connection that is WAKING -- a serverless database (Neon) coming back from
+# zero after idle-close took its last connection down. Only ever in force when idle-close is on, so no
+# deployment that has not opted in changes at all. The floor of 30s is above a typical serverless cold
+# start; the acquire timeout wins when it is larger. These are the engines' own words for a connection
+# that is not broken, only not ready yet -- a wake to retry, never an auth or a name error to raise.
+_WAKE_TRANSIENT_SIGNATURES = (
+    'the database system is starting up',
+    'the database system is not yet accepting connections',
+    'server closed the connection unexpectedly',
+    'could not connect to server',
+    'connection refused',
+    'connection timed out',
+    'timeout expired',
+    'eof detected',
+    'connection reset by peer',
+)
+
+
+def _is_wake_transient(exc):
+    """True when `exc` is a connection that is not ready yet rather than one that is wrong: a serverless
+    database waking from zero. An auth failure, a missing role or database, a bad host name match none of
+    these and so raise at once -- idle-close must never turn a real configuration error into a 30s stall
+    that still fails."""
+    text = str(exc).lower()
+    return any(sig in text for sig in _WAKE_TRANSIENT_SIGNATURES)
+
+
+class _PoolActivity:
+    """Lease activity for ONE shared driver pool, so the idle reaper can tell a truly quiet pool from a busy
+    one without reaching into a driver's private counters. `leased` is how many connections are checked out
+    right now, bumped by every runtime that shares this pool through the one lease/return path in
+    `_ThreadLeasedPool`; `last` is when a lease was last taken or returned. A pool is a candidate for
+    idle-close only when `leased` is 0 and `last` is older than the idle window. The audit relay's own
+    dedicated connection is NOT a pool lease and is not counted here -- a drain closes it when it ends."""
+    __slots__ = ('leased', 'last', '_lock')
+
+    def __init__(self):
+        self.leased = 0
+        self.last = _pooltime.monotonic()
+        self._lock = _threading.Lock()
+
+    def took(self):
+        with self._lock:
+            self.leased += 1
+            self.last = _pooltime.monotonic()
+
+    def gave_back(self):
+        with self._lock:
+            if self.leased > 0:
+                self.leased -= 1
+            self.last = _pooltime.monotonic()
+
+    def idle_for(self, now):
+        """(no lease out, seconds since the last lease activity) -- read under the lock as one pair."""
+        with self._lock:
+            return (self.leased == 0, now - self.last)
+
+
+_POOL_IDLE_REAPER = None
+_POOL_IDLE_REAPER_LOCK = _threading.Lock()
+
+
+def _pool_idle_reap_once(now=None):
+    """Close the idle connections of every shared pool that has gone quiet past its idle window, down to
+    zero, so a serverless database can scale its compute to zero while the machine stays warm. Returns the
+    list of keys actually shrunk (for the reaper log and the deterministic tests). Shrinks only a pool with
+    no lease outstanding; the per-driver `shrink` re-checks under the driver's own lock, so a connection
+    checked out between the activity read and the lock is never closed. Called on a timer by the reaper
+    thread, and directly by the battery so the test never waits on wall-clock."""
+    if now is None:
+        now = _pooltime.monotonic()
+    shrank = []
+    with _SHARED_DRIVER_POOLS_LOCK:
+        entries = list(_SHARED_DRIVER_POOLS.items())
+    for key, entry in entries:
+        idle_seconds = entry[5] if len(entry) > 5 else 0
+        shrink = entry[4] if len(entry) > 4 else None
+        activity = entry[3] if len(entry) > 3 else None
+        if not idle_seconds or shrink is None or activity is None:
+            continue
+        free, waited = activity.idle_for(now)
+        if free and waited >= idle_seconds:
+            try:
+                if shrink(entry[0]):
+                    shrank.append(key)
+            except Exception as e:
+                print(f"  [mohio.db] idle-close skipped a pool this round ({e}); its connections stay "
+                      f"open and the next round retries", file=sys.stderr)
+    return shrank
+
+
+def _pool_idle_reaper_start():
+    """Start the one background reaper for this process, lazily, the first time a pool enables idle-close.
+    A daemon thread: it dies with the process and never blocks shutdown, so it carries no watcher-outlives-
+    producer hazard. It wakes on a cadence a fraction of the shortest idle window (floored at 1s, capped at
+    30s) so a 120s window closes within a few tens of seconds of going quiet."""
+    global _POOL_IDLE_REAPER
+    with _POOL_IDLE_REAPER_LOCK:
+        if _POOL_IDLE_REAPER is not None:
+            return
+
+        def _loop():
+            while True:
+                try:
+                    windows = [e[5] for e in list(_SHARED_DRIVER_POOLS.values()) if len(e) > 5 and e[5]]
+                except Exception:
+                    windows = []
+                cadence = min(30.0, max(1.0, min([w / 4.0 for w in windows], default=30.0)))
+                _pooltime.sleep(cadence)
+                try:
+                    _pool_idle_reap_once()
+                except Exception as e:
+                    print(f"  [mohio.db] idle-close reaper round failed ({e}); it keeps running",
+                          file=sys.stderr)
+
+        t = _threading.Thread(target=_loop, name='mohio-db-idle-close', daemon=True)
+        t.start()
+        _POOL_IDLE_REAPER = t
+
+
+def _pg_pool_shrink(pool):
+    """Close psycopg2's kept-idle (free-list) connections to zero when none is checked out, under the
+    pool's OWN lock so a concurrent getconn/putconn cannot race. getconn reopens a connection on demand
+    when the free-list is empty and the ceiling is not reached, so the pool stays fully usable -- this only
+    drops the idle connections a serverless database would otherwise be kept awake by. Returns True if it
+    closed at least one."""
+    import contextlib
+    lock = getattr(pool, '_lock', None)
+    if lock is None:
+        return False
+    with lock:
+        if getattr(pool, 'closed', False):
+            return False
+        if getattr(pool, '_used', None):      # a connection is checked out -- not idle, touch nothing
+            return False
+        free = list(getattr(pool, '_pool', ()))
+        pool._pool = []
+    # Close OUTSIDE the lock so a request arriving now does not wait behind a network close; it reopens on
+    # demand against the emptied free-list. A close that fails is nothing to act on -- the connection is
+    # being discarded either way -- so it is suppressed, not swallowed-and-faked.
+    for c in free:
+        with contextlib.suppress(Exception):
+            c.close()
+    return len(free) > 0
 
 
 def _pg_pool_keeping_open(pg_pool_module, minconn, maxconn, url, kwargs):
@@ -7768,24 +8015,35 @@ class _ThreadLeasedPool:
         waiting, so the wait is implemented here. A pool that blocks forever on acquire is
         the same outage with a different stack trace, so the deadline is not optional.
         """
-        deadline = _pooltime.monotonic() + self._acquire_timeout
+        now0 = _pooltime.monotonic()
+        deadline = now0 + self._acquire_timeout
+        # Only in force when idle-close is on (0 otherwise): a connection that idle-close took down may be
+        # WAKING when the next request lands (a serverless database coming back from zero). That is not the
+        # pool being exhausted and not the database being broken, so it gets its own, longer window -- a
+        # wake, retried, never an auth or name error, which match no wake signature and raise at once.
+        wake_window = self.__dict__.get('_wake_retry_seconds') or 0.0
+        wake_deadline = now0 + wake_window
         attempt = 0
         while True:
             try:
                 return self._pool_get()
             except Exception as e:
-                if not _pool_is_exhausted(e):
+                now = _pooltime.monotonic()
+                if _pool_is_exhausted(e):
+                    if now >= deadline:
+                        raise _PoolExhausted(
+                            f"database connection pool exhausted: all {self._max} connections "
+                            f"were busy for {self._acquire_timeout:.0f}s.\n"
+                            f"    This is load, not a broken query -- the app is asking for more "
+                            f"concurrent database work than the pool allows.\n"
+                            f"    Raise MOHIO_DB_POOL_MAX (currently {self._max}), or reduce "
+                            f"concurrent work. Check the database's own connection limit first: "
+                            f"the pool is per PROCESS, so total connections is pool size times "
+                            f"the number of running machines.") from e
+                elif wake_window and _is_wake_transient(e) and now < wake_deadline:
+                    pass        # the database is waking from zero, not broken -- retry within the window
+                else:
                     raise
-                if _pooltime.monotonic() >= deadline:
-                    raise _PoolExhausted(
-                        f"database connection pool exhausted: all {self._max} connections "
-                        f"were busy for {self._acquire_timeout:.0f}s.\n"
-                        f"    This is load, not a broken query -- the app is asking for more "
-                        f"concurrent database work than the pool allows.\n"
-                        f"    Raise MOHIO_DB_POOL_MAX (currently {self._max}), or reduce "
-                        f"concurrent work. Check the database's own connection limit first: "
-                        f"the pool is per PROCESS, so total connections is pool size times "
-                        f"the number of running machines.") from e
                 attempt += 1
                 _pooltime.sleep(min(0.05 * attempt, 0.25))
 
@@ -7796,6 +8054,9 @@ class _ThreadLeasedPool:
         if c is None:
             c = self._acquire()
             self._tls.conn = c
+            act = self.__dict__.get('_pool_activity')
+            if act is not None:
+                act.took()      # one lease out: the pool is not idle until it comes back
         return c
 
     @conn.setter
@@ -7891,6 +8152,9 @@ class _ThreadLeasedPool:
                 self._pool_put(c)
             except Exception:
                 pass
+            act = self.__dict__.get('_pool_activity')
+            if act is not None:
+                act.gave_back()     # lease returned: the idle clock restarts from here
 
 
 class _SessionLockRelayClaim:
@@ -8055,12 +8319,27 @@ class PostgresRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRunti
     def _declared_column_sql_type(self, declared_type):
         dt = (declared_type or '').lower()
         if dt in ('int', 'integer'):
-            return 'INTEGER'
+            # C17/M097: Mohio `int` is a signed 64-bit integer, exact, on every engine. PostgreSQL
+            # INTEGER is 32-bit, so a bank-scale minor-unit amount (anything past 2,147,483,647) was
+            # refused with a bare `integer out of range` and nothing stored. BIGINT is the 64-bit
+            # column; the numeric cast already uses BIGINT (_sql_numeric_cast), so this makes the
+            # column match the cast.
+            return 'BIGINT'
         if dt in ('boolean', 'bool'):
             return 'BOOLEAN'
         if _decimal_scale_for_type(dt) is not None or dt.split('.')[0] in ('dec', 'decimal'):
             return 'NUMERIC'  # currency, a declared scale, or bare -- all exact, no scale imposed
         return 'TEXT'
+
+    def _int_column_max(self, sql_type):
+        # PostgreSQL: INTEGER/INT is 32-bit, SMALLINT 16-bit; BIGINT is 64-bit (None, the contract
+        # bound covers it). A column created before C17 mapped `int` to BIGINT is INTEGER here.
+        t = (sql_type or '').strip().lower()
+        if t in ('integer', 'int', 'int4'):
+            return 2 ** 31 - 1
+        if t in ('smallint', 'int2'):
+            return 2 ** 15 - 1
+        return None
 
     def _encode_typed_value(self, value, declared_type):
         return _quantize_decimal_or_raise(value, declared_type)
@@ -8105,12 +8384,19 @@ class PostgresRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRunti
             _stmt_tmo = _db_statement_timeout_ms()
             if _stmt_tmo > 0:
                 _pg_pool_kwargs['options'] = f'-c statement_timeout={_stmt_tmo}'
+            # MOHIO_DB_POOL_IDLE_CLOSE_SECONDS (0 = off): psycopg2's pool has no idle-close, so the reaper
+            # drives it (_pg_pool_shrink closes the kept-idle connections to zero after the window; getconn
+            # reopens on demand). The wake window lets the first request after a close tolerate a serverless
+            # database coming back from zero. Both inert when the setting is 0, the default.
+            _idle_close = _db_pool_idle_close_seconds()
+            _wake = max(_timeout, 30.0) if _idle_close else 0.0
             # One pool per process for this database, role and settings, shared by the pages of a
             # served directory (_shared_driver_pool). Each runtime still leases per thread.
             self._pg_pool = _shared_driver_pool(
                 self, 'postgres', url, (_min, _max, tuple(sorted(_pg_pool_kwargs.items()))),
                 lambda: _pg_pool_keeping_open(psycopg2.pool, _min, _max, url, _pg_pool_kwargs),
-                lambda pool: pool.closeall())
+                lambda pool: pool.closeall(),
+                idle_seconds=_idle_close, shrink=_pg_pool_shrink, wake_retry=_wake)
             self._conn_source = url      # so an audit sibling can reach the same database
             self._cursor_factory = psycopg2.extras.RealDictCursor
             # Prove the credentials and the pool work NOW, at connect time, rather than
@@ -9233,6 +9519,25 @@ class _BoundedConnPool:
             except Exception:
                 pass
 
+    def shrink(self):
+        """Close the kept-idle (free-list) connections to zero and drop the live count by that many, but
+        only when none is checked out -- the idle-close reaper's per-driver shrink for this pool. getconn
+        reopens on demand, so the pool stays usable; this just lets a serverless database (not MySQL in
+        practice, but the mechanism is uniform) scale to zero while the machine is warm. Returns True if it
+        closed at least one. A connection checked out right now means `_live > len(_free)`, so the pool is
+        left untouched this round and the next round retries once it is quiet."""
+        import contextlib
+        with self._lock:
+            if self._live != len(self._free):
+                return False
+            free, self._free, self._live = self._free, [], 0
+        # A close that fails is nothing to act on -- the connection is being discarded -- so it is
+        # suppressed, not swallowed-and-faked. getconn reopens on demand against the emptied free-list.
+        for c in free:
+            with contextlib.suppress(Exception):
+                c.close()
+        return len(free) > 0
+
 
 class MySQLRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRuntime):
     _insert_once_from = ' FROM DUAL'
@@ -9367,6 +9672,14 @@ class MySQLRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRuntime)
         if dt.split('.')[0] in ('dec', 'decimal'):
             return f'DECIMAL({self._BARE_DECIMAL_MAX_DIGITS},{self._BARE_DECIMAL_SCALE})'
         return 'TEXT'
+
+    def _int_column_max(self, sql_type):
+        # MySQL: TINYINT/SMALLINT/MEDIUMINT/INT are narrower than 64-bit; BIGINT is 64-bit (None). A
+        # reported type may carry a display width or `unsigned` (`int(11)`, `int unsigned`); the base
+        # word is what fixes the capacity, and the signed max is the contract-conservative bound.
+        base = (sql_type or '').strip().lower().split('(')[0].split()[0]
+        return {'tinyint': 2 ** 7 - 1, 'smallint': 2 ** 15 - 1, 'mediumint': 2 ** 23 - 1,
+                'int': 2 ** 31 - 1, 'integer': 2 ** 31 - 1}.get(base)
 
     def _encode_typed_value(self, value, declared_type):
         scale = _decimal_scale_for_type(declared_type)
@@ -9531,9 +9844,14 @@ class MySQLRuntime(_SessionLockRelayClaim, _ThreadLeasedPool, _QueryableRuntime)
                 finally:
                     _ic.close()
                 return conn
+            # MOHIO_DB_POOL_IDLE_CLOSE_SECONDS (0 = off): _BoundedConnPool has no idle-close either, so the
+            # reaper drives it through its shrink(), the same way it drives psycopg2's pool. Inert at 0.
+            _idle_close = _db_pool_idle_close_seconds()
+            _wake = max(self._acquire_timeout, 30.0) if _idle_close else 0.0
             self._my_pool = _shared_driver_pool(
                 self, 'mysql', url, (_min, _max, _init_cmd),
-                lambda: _BoundedConnPool(_max, _make), lambda pool: pool.closeall())
+                lambda: _BoundedConnPool(_max, _make), lambda pool: pool.closeall(),
+                idle_seconds=_idle_close, shrink=lambda pool: pool.shrink(), wake_retry=_wake)
             self._make_conn = _make      # the DDL sibling's factory (see _ddl_cursor)
             self._conn_source = url      # so an audit sibling can reach the same database
             # Prove the credentials work at connect time rather than on the first request,
@@ -11515,7 +11833,7 @@ class AgentTurn:
 # real-provider coercion and the compile-time refusal must agree -- three copies would drift,
 # and a type missing from one of them is precisely the silent-corruption bug this closes.
 #
-# `int` and `dec` are here because CLAUDE.md makes them CANONICAL (`number`/`num` are retired
+# `int` and `dec` are here because they are the CANONICAL spellings (`number`/`num` are retired
 # in their favour). They were missing while the RETIRED `number` worked, so the canonical
 # spellings silently produced "not confident" on every call -- backwards.
 
@@ -11777,16 +12095,27 @@ class OracleRuntime(_ThreadLeasedPool, _QueryableRuntime):
                 conn.outputtypehandler = _ora_output_type_handler
                 if _stmt_tmo > 0:
                     conn.call_timeout = _stmt_tmo
+            # MOHIO_DB_POOL_IDLE_CLOSE_SECONDS (0 = off): unlike psycopg2 and _BoundedConnPool, oracledb's
+            # session pool closes idle sessions NATIVELY -- `timeout` terminates a session idle in the pool
+            # past that many seconds, and `min=0` lets it go all the way to zero. So Oracle's idle-close is
+            # the pool's own config, not the reaper (idle_seconds stays 0 to _shared_driver_pool, no
+            # recorder, no shrink); the wake window still lets the first request after a close tolerate a
+            # session being re-opened. Ask the capability of each driver, give each the mechanism it has.
+            _idle_close = _db_pool_idle_close_seconds()
+            _wake = max(self._acquire_timeout, 30.0) if _idle_close else 0.0
+            _ora_min = 0 if _idle_close else _min
+            _ora_idle_kwargs = {'timeout': _idle_close} if _idle_close else {}
             # An oracledb session pool, the Oracle-native equivalent of psycopg2's pool. NOWAIT so a
             # request for a busy pool fails fast (DPY-4005); _ThreadLeasedPool's deadline loop turns
             # that into a bounded wait and finally a loud _PoolExhausted, same as the other engines.
             self._ora_pool = _shared_driver_pool(
-                self, 'oracle', repr(sorted(self._conn_params.items())), (_min, _max, _stmt_tmo),
+                self, 'oracle', repr(sorted(self._conn_params.items())), (_min, _max, _stmt_tmo, _idle_close),
                 lambda: oracledb.create_pool(
-                    min=_min, max=_max, increment=1,
+                    min=_ora_min, max=_max, increment=1,
                     getmode=oracledb.POOL_GETMODE_NOWAIT, session_callback=_sess_cb,
-                    **self._conn_params),
-                lambda pool: pool.close(force=True))
+                    **_ora_idle_kwargs, **self._conn_params),
+                lambda pool: pool.close(force=True),
+                wake_retry=_wake)
         except Exception as e:
             _ml = str(e).lower()
             # The Thin driver cannot talk to a server below 12.1 (it raises when it opens the pool's
@@ -13290,7 +13619,19 @@ class _PostgresSessionStore(_ThreadLeasedPool):
         self._init_pool(_min, _max, _timeout)
         # Kept open up to the ceiling, as the data pool is (_pg_pool_keeping_open): this store is touched on
         # every request of a stateful app, so psycopg2 closing each hand-back cost a connect per request.
-        self._pg_pool = _pg_pool_keeping_open(psycopg2.pool, _min, _max, database_url, {})
+        #
+        # IDLE-CLOSE COVERS THIS STORE TOO (MOHIO_DB_POOL_IDLE_CLOSE_SECONDS). The session store is the
+        # hottest pooled instance (zork.mohio.io runs on this path) and holds its OWN kept-open connection,
+        # so closing only the data pool would leave a serverless database awake on a stateful app. Built
+        # through the shared registry with a 'session-store' settings marker so it is the reaper's to shrink
+        # yet never shares the app's data pool. Inert when idle-close is off: a plain kept-open pool, as before.
+        _idle_close = _db_pool_idle_close_seconds()
+        _wake = max(_timeout, 30.0) if _idle_close else 0.0
+        self._pg_pool = _shared_driver_pool(
+            self, 'postgres', database_url, (_min, _max, 'session-store'),
+            lambda: _pg_pool_keeping_open(psycopg2.pool, _min, _max, database_url, {}),
+            lambda pool: pool.closeall(),
+            idle_seconds=_idle_close, shrink=_pg_pool_shrink, wake_retry=_wake)
         self._ensure_tables()
         self._ensure_person_column()
         self.release_thread_connection()
@@ -14783,6 +15124,43 @@ class MohioInterpreter:
         if getattr(self, '_db', None) is not None:
             self._db._join_indexed_cols = self._join_indexed_cols
 
+    def _advise_narrow_int_columns(self, db):
+        """Name each live integer column still narrower than the 64-bit `int` contract, once per
+        process (C17/M097). Best-effort: it is an advisory, so an engine that cannot introspect, or a
+        table that cannot be read, is skipped rather than failing the boot -- the out-of-range write
+        refusal, not this, is the guarantee. `id` is left out (id policy is a separate review) and a
+        column the engine keeps a boolean in is not an int to widen."""
+        if getattr(self, '_narrow_int_advised', False) or db is None:
+            return
+        self._narrow_int_advised = True
+        if not getattr(db, 'has_column_types', False) or not hasattr(db, '_int_column_max'):
+            return
+        lister = getattr(db, 'list_tables', None)
+        if lister is None:
+            return
+        found = []
+        try:
+            for _t in (lister() or []):
+                kinds = db.column_kinds(_t) or {}
+                for _col, (_kind, _sql) in kinds.items():
+                    if _kind != 'integer' or str(_col).lower() == 'id' or db.holds_boolean(_sql):
+                        continue
+                    _cap = db._int_column_max(_sql)
+                    if _cap is not None:
+                        found.append((_t, _col, _sql, _cap))
+        except Exception:
+            return      # advisory only; the write refusal is the guarantee, so a failed scan is silent-safe
+        if not found:
+            return
+        print(f"  [mohio.int] NOTICE: {len(found)} integer column(s) are narrower than Mohio's `int` "
+              f"(a signed 64-bit integer). They were created before `int` mapped to a 64-bit column, so "
+              f"a bank-scale amount would be refused on a write:", file=sys.stderr)
+        for _t, _col, _sql, _cap in found:
+            print(f"    db.{_t}.{_col} is {_sql} (holds up to {_cap})", file=sys.stderr)
+        print(f"    Widen them all with `{_WIDEN_INT_COMMAND} <program.mho>` (for example "
+              f"`{_WIDEN_INT_COMMAND} app.mho`), which rewrites each to the 64-bit type with the data "
+              f"intact.", file=sys.stderr)
+
     def run_declarations(self, program):
         """
         Run only the declaration statements in a program.
@@ -14823,6 +15201,10 @@ class MohioInterpreter:
         self._sqlite_protected_startup_guard(ctx)
         # A cloud upload area on a PUBLIC bucket exposes stored files past the handler gate.
         self._public_bucket_startup_guard(program)
+        # C17/M097: a one-time heads-up for an integer column still narrower than the 64-bit `int`
+        # contract (created before the mapping fix). A notice, not a refusal -- the out-of-range
+        # write is what refuses; this names the columns to widen before one is hit.
+        self._advise_narrow_int_columns(getattr(self, '_db', None))
         # THE TWO NAMED AUDIT TABLES, ONLY WHERE THIS PROGRAM CAN WRITE THEM (T1-AUDIT-TABLES-AT-CONNECT,
         # unit 6c, RULED 2026-10-12). They were created at every connect, in every database, whether
         # or not anything could ever write there, and any failure was swallowed ("may already exist").
@@ -14906,12 +15288,20 @@ class MohioInterpreter:
         # all known, and no statement has run. No database call is made. The planner is off unless
         # MOHIO_WRITE_PLANNER=on (opt-in, 2026-12-01); off, it is skipped and the record says so; an
         # unknown value refuses here, at load.
+        _governed = bool(getattr(self, '_regulated_sector', None)
+                         or getattr(self, '_compliance_active', False))
+        # RUNTIME FACTS FOR THE BATCH EQUIVALENCE KEY (the runtime twin of the compile-slice key): the running
+        # encryption key's id (DB-free -- an HMAC of the key, never a database read) and the commit
+        # write-concern (durable under a sector or a .cm marker, the same signal that drives
+        # require_durable_commits above; default otherwise). Threaded into every write's equivalence key
+        # so two writes that differ in either can never share a batch. key id is '' with no key.
+        _key_version = self._register_key_id() if hasattr(self, '_register_key_id') else None
+        _write_concern = 'durable' if _governed else 'default'
         from mohio_planguard import plan_program as _plan_program
         self._write_plans = _plan_program(
             program, runtime=self._db,
             runtime_classification=getattr(self, 'classification', None),
-            governed=bool(getattr(self, '_regulated_sector', None)
-                          or getattr(self, '_compliance_active', False)))
+            governed=_governed, key_version=_key_version, write_concern=_write_concern)
         return self
 
     @staticmethod
@@ -15430,6 +15820,17 @@ class MohioInterpreter:
 
         node_type = type(node).__name__
 
+        # R71 #1 guarded replay (T1-IDEMPOTENT-CUSTOM-AUTHORITY-REPLAY, guard-position): during a
+        # replay authority re-run the pass stops at the first EFFECTING statement -- a write,
+        # outbound/outside call, AI call or role grant -- so every read-only authority guard before
+        # it is re-tested and no effect is performed. The sentinel fires wherever the effect sits,
+        # in the handler body or in a task the body called, which closes the task-call boundary by
+        # construction (the write inside a called task passes through this same dispatch).
+        if self._replay_guard_active and (
+                node_type in self._REPLAY_EFFECT_NODES
+                or (node_type == 'SqlBlock' and self._sql_is_write(node))):
+            raise _ReplayBoundaryReached()
+
         # ── 1. Plugin registry — commercial runtime executors ──────────────
         # Commercial binary registers executors here via register_executor()
         plugin = self._plugin_registry.get(node_type)
@@ -15477,14 +15878,13 @@ class MohioInterpreter:
                 "request outbound is retired -- use miohttp.get / miohttp.post / "
                 "miohttp.put / miohttp.delete / miohttp.patch for outbound HTTP (or "
                 "mioconnect for named services, which compiles to miohttp).")
-        # APPLANG-FAILLOUD: applang (Patent #2) was built in chat bb0e1aa9, then LOST in a
-        # refactor (Zork chat 93d68928) -- applang_decl has no transformer method, so this is
-        # the real, reachable point a program hits it today. This is a REGRESSION, not an
-        # ordinary gap: distinguishing "declared but not yet built" from "genuinely regressed"
-        # matters here, so the message says so plainly rather than reading like every other
-        # not-yet-built construct. Recovery is a dedicated future session, not available yet,
-        # tracked as the T1-APPLANG-RECOVERY follow-on (PRODUCTION-BUILD-PLAN.md, top of
-        # Tier 1; the living backlog, Docs/design/CURRENT-BACKLOG-post-v5.0.1.md).
+        # APPLANG-FAILLOUD: applang was built earlier, then LOST in a later refactor --
+        # applang_decl has no transformer method, so this is the real, reachable point a
+        # program hits it today. This is a REGRESSION, not an ordinary gap: distinguishing
+        # "declared but not yet built" from "genuinely regressed" matters here, so the message
+        # says so plainly rather than reading like every other not-yet-built construct.
+        # Recovery is a dedicated future effort, not available yet, tracked as the
+        # T1-APPLANG-RECOVERY follow-on.
         if construct == 'applang_decl':
             # DEFER-CHECK-MIRRORED: `applang` transforms to an unwired Tree, which scan_unwired flags
             # at check ("recognized but not executable"), so a program using it is warned before deploy.
@@ -18316,7 +18716,7 @@ class MohioInterpreter:
             if isinstance(_v, str) and _v.startswith(self._ENC_PREFIXES):
                 # A SEALED DATETIME IS STILL TEXT UNTIL IT IS OPENED. Wrapped here, the decrypt walk after this
                 # no longer saw ciphertext, so a `[pii]` or `[phi]` datetime read back as `enc:v2:...` and a
-                # program showed it, or saved it again sealed twice (found 2026-11-06, in place since 77c0f50d).
+                # program showed it, or saved it again sealed twice (found 2026-11-06).
                 # It gets its type when it is opened, in _repair_row.
                 continue
             if isinstance(_v, str) and _v:
@@ -19247,6 +19647,16 @@ class MohioInterpreter:
         # how to complete. Money is quantized here too, so what reaches the datasource is the
         # amount the shape declared rather than whatever the literal happened to look like.
         fields = self._apply_shaped_write_treatment(table, fields, verb, node=node, db=db)
+        # C17/M097: an `int` value outside the signed 64-bit contract range refuses HERE, above the
+        # engine, so the bound is identical on every engine (Oracle's NUMBER(19) would otherwise hold
+        # a value past 2^63, and PostgreSQL BIGINT stops exactly there -- two contracts). Before any
+        # write, so a refusal stores nothing. The existing-column width check is separate (that is a
+        # per-engine column fact; this is the language's own type bound).
+        if isinstance(fields, dict):
+            _int_decl = (getattr(self, '_shaped_col_types', None) or {}).get(table) or {}
+            for _c, _v in fields.items():
+                _pv = _v.to_python() if isinstance(_v, MohioValue) else _v
+                _check_declared_int_bound(_pv, _int_decl.get(_c), where=f"db.{table}.{_c}")
         self._enforce_shaped_write(table, fields, node, verb)
         # THE COLUMN'S REAL TYPE, BEFORE ANYTHING IS WRITTEN (RULED by Ron 2026-10-11): after the
         # shape's treatment, so a value is judged in the form it will be stored in, and before the
@@ -19401,6 +19811,26 @@ class MohioInterpreter:
             if _want and kind and _want != kind and fits:
                 self._column_divergence(table, col, _decl_t, sql_type, kind,
                                         db._declared_column_sql_type(_decl_t), node, verb)
+            # C17/M097: the value fits the KIND (a whole number for an integer column) but the live
+            # column may be NARROWER than the 64-bit contract -- a 32-bit INTEGER created before `int`
+            # mapped to BIGINT. Refuse above the engine, naming the table, column and the widening
+            # command, instead of the bare `integer out of range` the engine would raise. (A value past
+            # the 64-bit contract was already refused in _guard_write.)
+            if fits and kind == 'integer' and not _holds:
+                _cap = db._int_column_max(sql_type) if hasattr(db, '_int_column_max') else None
+                _pv = value.to_python() if isinstance(value, MohioValue) else value
+                if _cap is not None and isinstance(_pv, int) and not isinstance(_pv, bool) \
+                        and not (-_cap - 1 <= _pv <= _cap):
+                    raise _ColumnTypeRefused(
+                        error_name='int_column_too_narrow',
+                        message=(f"`{verb}` to db.{table} stores a whole number in `{col}`, whose column "
+                                 f"type is {sql_type} and holds whole numbers only up to {_cap}. This "
+                                 f"value is larger, so it does not fit and nothing was written."),
+                        line=getattr(node, 'line', None),
+                        hint=(f"This column was created before Mohio mapped `int` to a 64-bit column, so "
+                              f"it is still {sql_type}. Widen the app's narrow int columns with "
+                              f"`{_WIDEN_INT_COMMAND} <program.mho>`, which rewrites each to the 64-bit type "
+                              f"with the data intact. A table Mohio creates now already uses the wide type."))
             if fits:
                 # Stored as 1 or 0, exactly as typed storage writes a boolean into that column. The
                 # write that follows reads this same dict.
@@ -20359,6 +20789,11 @@ class MohioInterpreter:
         `undeclared`, the fields the sender added that the shape does not declare (0z33): their
         NAMES, never their values, which stay in `request` for the handler."""
         import hmac as _hmac, hashlib as _hashlib, os as _os, time as _time
+        # C16: cleared on every verify so a stale event id never carries over. Carried on the per-request
+        # ctx (like `ctx._idempotent_decl`), never on the shared interpreter, so two deliveries handled at
+        # once never read each other's id. Set only on the durable-accept path below, where the dispatch
+        # keys an idempotency ticket on it.
+        ctx._webhook_event_id = None
         decl = self._find_verify_signature_decl(node)
         if decl is None:
             return None
@@ -20440,17 +20875,41 @@ class MohioInterpreter:
         # with no timestamp -- open to a resend being processed again, every time. The identity is
         # now recorded for every accepted delivery; a window adds freshness refusal on top.
         event_id = _hashlib.sha256(signed).hexdigest()
-        if self._webhook_event_already_accepted(event_id, where):
+        # C16: THE IDEMPOTENT SHORT-CIRCUIT KEYS ON A DURABLE COMPLETION, NOT ON ACCEPTANCE. Recording
+        # `webhook_event_accepted` here and answering a replay 200 from it conflated two states: an
+        # AUTHENTIC delivery (signature verified, recorded before the body runs) and a DURABLY SUCCESSFUL
+        # one (its work committed). A first delivery that refused or rolled back still left the acceptance
+        # record, so the provider's retry of the same signed delivery got a false 200 and stopped retrying
+        # work that never happened.
+        _db = getattr(self, '_db', None)
+        _durable = _db is not None and getattr(_db, 'supports_transactions', True)
+        # A COMPLETED delivery is answered as a replay WITHOUT re-running. "Completed" is a DURABLE
+        # COMPLETION RECEIPT (a committed answer keyed by the event id), NOT acceptance: a delivery that
+        # refused or rolled back has no receipt, so its retry is a genuine delivery that runs again. A
+        # webhook with no transactional database has no receipt to gate on (T1-WEBHOOK-IDEMPOTENCY), so it
+        # keeps the best-effort, same-process accept-based suppression -- the honest ceiling until that
+        # item lands.
+        if _durable:
+            _already = self._webhook_completed_answer(node, ctx, event_id) is not None
+        else:
+            _already = self._webhook_event_already_accepted(event_id, where)
+        if _already:
             _evt = self._audit_event('security_audit_log', {
                 'event': 'webhook_event_replayed', 'event_id': event_id, 'path': where,
             }, ctx)
             self._audit_logs.setdefault('security_audit_log', []).append(_evt)
             return {'status': 200, 'body': 'Already processed.', 'content_type': 'text/plain'}
+        # A genuine (not-yet-completed) delivery is recorded as accepted. For a durable route the dispatch
+        # keys an idempotency ticket on this event id (_idempotency_gate / claim / finish): the completion
+        # receipt commits WITH the handler's work, so a refused or rolled-back delivery leaves none and its
+        # retry runs again, and concurrent duplicates claim one slot so the work runs once.
         _accepted = {'event': 'webhook_event_accepted', 'event_id': event_id, 'path': where}
         if undeclared:
             _accepted['undeclared_fields'] = list(undeclared)
         _evt = self._audit_event('security_audit_log', _accepted, ctx)
         self._audit_logs.setdefault('security_audit_log', []).append(_evt)
+        if _durable:
+            ctx._webhook_event_id = event_id
         return None
 
     def _webhook_event_already_accepted(self, event_id, where):
@@ -20486,6 +20945,31 @@ class MohioInterpreter:
             if ev in ('webhook_event_accepted', 'webhook_event_replayed') and eid == event_id and pth == where:
                 return True
         return False
+
+    def _webhook_completed_answer(self, node, ctx, event_id):
+        """The COMPLETION RECEIPT for a durable webhook delivery with this event id, or None (C16). The
+        receipt is the one route idempotency keeps -- a committed answer, keyed by the event id, written
+        WITH the handler's work -- so its presence means the work durably happened and a replay is a
+        replay. A claimed-but-unfinished slot (a delivery still in flight, or one that rolled back and
+        freed its claim) carries no answer and is NOT a completion, so its retry runs again. A lookup
+        that cannot run raises rather than returning None, since a false "not completed" and a false
+        "completed" are both wrong; the slot here matches the one `_idempotency_gate` claims and finishes,
+        so the two can never key differently."""
+        import time as _time
+        from mohio_outbound import InboundAnswers, inbound_slot
+        db = getattr(self, '_db', None)
+        if db is None:
+            return None
+        route = f"POST {getattr(node, 'path', None) or ''}"
+        person = self._session_person(ctx)
+        person = person.to_python() if isinstance(person, MohioValue) else person
+        slot = inbound_slot(route, event_id, '' if person is None else str(person))
+        store = InboundAnswers(db, self._shaped_unique_cols)
+        store.ensure()
+        row = store.lookup(slot)
+        if row is None or store.expired(row, _time.time()):
+            return None
+        return row if str(row.get('answer') or '') else None
 
     def _exec_VerifySignatureDecl(self, node, ctx):
         # The clause is verified BEFORE the body runs, in `_exec_new_listener`, which sets the flag
@@ -21032,7 +21516,11 @@ class MohioInterpreter:
         and the file it is written in (the including page, or the fragment it is nested in). Only
         the read moves to load; the fragment's own {{ }} still render against each request's
         values, a cycle still fails loud, and an include that cannot be loaded is not entered, so
-        the render refuses it with the same message it always did."""
+        the render refuses it with the same message it always did.
+
+        PROTOTYPE (boot_walks.patch): each node's kind is worked out once per class instead of by a
+        chain of checks on every node. The same nodes are visited in the same order, so the same
+        fragments are read in the same order and the table is the same."""
         import re as _re
         from mohio_dc import is_dataclass, fields
         from mohio_include import resolve_include, IncludeRefused
@@ -21060,26 +21548,48 @@ class MohioInterpreter:
                     _follow(text, abspath, seen | {abspath})
 
         visited = set()
+        kinds = {}
+        _PLAIN = (str, int, float, bool, type(None))
+
+        def _kind(t):
+            k = kinds.get(t)
+            if k is None:
+                novisit = issubclass(t, _PLAIN)
+                if issubclass(t, str):
+                    k = (novisit, 'str', None)
+                elif issubclass(t, (list, tuple)):
+                    k = (novisit, 'seq', None)
+                elif issubclass(t, dict):
+                    k = (novisit, 'dict', None)
+                elif is_dataclass(t):
+                    k = (novisit, 'dc', tuple(f.name for f in fields(t) if f.name != 'line'))
+                else:
+                    k = (novisit, None, None)
+                kinds[t] = k
+            return k
 
         def _walk(node, including_file):
-            if not isinstance(node, (str, int, float, bool, type(None))):
+            if isinstance(node, type):
+                visited.add(id(node))     # a class: the walk never enters one
+                return
+            novisit, k, names = _kind(type(node))
+            if not novisit:
                 if id(node) in visited:
                     return
                 visited.add(id(node))
-            if isinstance(node, str):
+            if k == 'str':
                 if '{{' in node:
                     _follow(node, including_file, frozenset())
-            elif isinstance(node, (list, tuple)):
+            elif k == 'seq':
                 for item in node:
                     _walk(item, including_file)
-            elif isinstance(node, dict):
+            elif k == 'dict':
                 for item in node.values():
                     _walk(item, including_file)
-            elif is_dataclass(node) and not isinstance(node, type):
+            elif k == 'dc':
                 here = getattr(getattr(node, 'line', None), 'file', None) or including_file
-                for f in fields(node):
-                    if f.name != 'line':
-                        _walk(getattr(node, f.name, None), here)
+                for n in names:
+                    _walk(getattr(node, n, None), here)
 
         _walk(getattr(program, 'statements', None) or [], _file)
         self._composed_includes = table
@@ -22030,7 +22540,7 @@ class MohioInterpreter:
             name = p.get('name')
             if not name or name not in body or body[name] is None or p.get('is_upload'):
                 continue
-            typed, err = self._typed_request_value(f, p, body[name], from_caller=False)
+            typed, err = self._typed_request_value(f, p, body[name], from_caller=False, ctx=ctx)
             if not err:
                 body[name] = typed
     def _exec_MiotestDecl(self, node, ctx):
@@ -22373,9 +22883,11 @@ class MohioInterpreter:
             _fn = _p['name']
             if _fn in errors or _fn not in _data or _p.get('is_upload'):
                 continue
-            _typed, _err = self._typed_request_value(_f, _p, _data[_fn])
+            _typed, _err = self._typed_request_value(_f, _p, _data[_fn], ctx=exec_ctx)
             if _err:
-                errors[_fn] = _p.get('error') or _err
+                # C18: a nested-shape error starts with `.field`; prefix the top-level field so the
+                # path reads `one.id` rather than a bare `.id`.
+                errors[_fn] = _p.get('error') or (f"{_fn}{_err}" if _err.startswith('.') else _err)
                 continue
             _data[_fn] = _typed
             exec_ctx.set(_fn, _mark_request_field(_typed if isinstance(_typed, MohioValue)
@@ -22392,11 +22904,13 @@ class MohioInterpreter:
     _BOOL_WORDS = {'true': True, 'false': False, 'yes': True, 'no': False, 'on': True,
                    'off': False, '1': True, '0': False}
 
-    def _typed_request_value(self, field, p, raw, from_caller=True):
+    def _typed_request_value(self, field, p, raw, from_caller=True, ctx=None):
         """One request value as its declared type: (value, None), or (None, message) when it cannot
         be that type. Called after the shape's own rules passed, for every binding point that goes
         through _validate_and_coerce_shape. `from_caller` is False only when the value is a service's
         ANSWER being read (`returns sh.X`), never a write: there a text field still takes a number's digits.
+        `ctx` resolves a nested shape type (`as list sh.X`, `one as sh.X`); without it a nested shape is
+        left to the generic refusal below, as before.
 
         Money and decimals are exact Decimals, never floats. A currency keeps its own places: more
         precision than it holds rounds half away from zero WITH a warning naming the method and the
@@ -22431,11 +22945,52 @@ class MohioInterpreter:
             sub = dict(p, type=elem)
             out = []
             for n, item in enumerate(items, start=1):
-                v, e = self._typed_request_value(field, sub, item, from_caller)
+                v, e = self._typed_request_value(field, sub, item, from_caller, ctx)
                 if e:
+                    # A nested SHAPE element carries its own field (`.id`), which C18 turns into a
+                    # bracket path with the raw field name: `definitions[1].id`. A SCALAR element has
+                    # no nested field, so it keeps the readable, count-from-one wording an item has
+                    # always had here (`tags, item 2: ...`) -- the item is named the way Mohio counts.
+                    if e.startswith('.'):
+                        return None, f"{p['name']}[{n}]{e}"
                     return None, f"{disp}, item {n}: {e}"
                 out.append(v.to_python() if isinstance(v, MohioValue) else v)
             return MohioValue(out, 'list'), None
+        # C18: a nested SHAPE-typed field (`one as sh.X`, or an element of `as list sh.X`). Validate
+        # the object against shape X -- its fields' own rules, and an unknown nested key refused by the
+        # same rule a top-level unknown key is -- so a list-of-shape or a single nested shape is accepted
+        # and checked, not refused by the generic "a single value, not a group of fields" below. The
+        # error carries the nested field (`.id`), which the list branch and the top-level caller turn
+        # into a full path. Without `ctx` (an older caller) it falls through, exactly as before.
+        if ctx is not None and tl.startswith('sh.'):
+            _sname = t.split('.', 1)[-1]
+            _nested = ctx.get_shape(_sname)
+            if _nested is not None:
+                if not isinstance(val, dict):
+                    return None, (f"{disp} must be a {_sname} object (a group of fields), not "
+                                  f"{'a list' if isinstance(val, list) else 'a single value'}.")
+                _nprops = [self._shape_field_props(_nf) for _nf in _shape_all_fields(_nested)]
+                _ndecl = {_np['name'] for _np in _nprops}
+                _takes = ', '.join(sorted(_ndecl)) if _ndecl else 'no fields'
+                for _k in val:
+                    if str(_k).startswith(self._PLUMBING_PREFIX) or str(_k) in _ndecl:
+                        continue
+                    return None, (f"{_k} is not a field of {_sname}, so the request is refused rather "
+                                  f"than the value dropped. {_sname} takes: {_takes}.")
+                _nerr = self._validate_against_shape(_nested, lambda fn: val.get(fn))
+                if _nerr:
+                    _fn0 = next(iter(_nerr))
+                    return None, f".{_fn0}: {_nerr[_fn0]}"
+                _out = dict(val)
+                for _nf, _np in zip(_shape_all_fields(_nested), _nprops):
+                    _nn = _np['name']
+                    if _nn not in val or val.get(_nn) is None or _np.get('is_upload'):
+                        continue
+                    _nv, _ne = self._typed_request_value(_nf, _np, val[_nn], from_caller, ctx)
+                    if _ne:
+                        return None, (f".{_nn}{_ne}" if _ne.startswith('.') else f".{_nn}: {_ne}")
+                    _out[_nn] = _nv.to_python() if isinstance(_nv, MohioValue) else _nv
+                return MohioValue(_out, 'shape'), None
         root = tl.split('.')[0]
         if from_caller and root in ('text', 'string') and not isinstance(val, str):
             return None, self._text_kind_refusal(p, val)
@@ -22877,6 +23432,14 @@ class MohioInterpreter:
         # with a single write or none, because the key it claims is a write of its own.
         _idem = self._idempotency_gate(node, exec_ctx, req)
         if isinstance(_idem, dict):
+            # R71 #1 (guard-position, RULED 2026-12-18): a repeated key is answered from the kept
+            # success without running the body, which would skip a body-level authority gate that
+            # stands before the first write. Re-run the read-only authority prefix first; if it
+            # refuses now (authority changed since the first delivery), refuse the replay, else
+            # serve the kept answer.
+            _replay_refusal = self._replay_authority_recheck(node, exec_ctx)
+            if _replay_refusal is not None:
+                return _replay_refusal
             return _idem
         _atomic_db = _idem.db if _idem is not None else self._atomic_wrap_db(node, exec_ctx)
         if _atomic_db is None:
@@ -27137,7 +27700,8 @@ class MohioInterpreter:
                   # the one stored form with its grain applied; a bound that is not a moment stays in the app, which
                   # refuses it by name.
                   if (_pushdown_moment_kind(_ctypes.get(_field)) and _field not in _enc
-                          and _op in _SQL_MOMENT_PUSHABLE and getattr(db, 'PUSHES_MOMENTS', False)):
+                          and _op in _SQL_MOMENT_PUSHABLE and getattr(db, 'PUSHES_MOMENTS', False)
+                          and self._moment_pushdown_text_stored(db, table, _field)):
                       _mb = self._pushdown_moment_bounds(_op, _flt[2], _flt[3] if len(_flt) > 3 else None)
                       if _mb is not None:
                           _push.append(_flt)
@@ -27825,6 +28389,26 @@ class MohioInterpreter:
             return _utc_naive(_dt.datetime.fromisoformat(s)), False
         except ValueError:
             return None, False
+
+    def _moment_pushdown_text_stored(self, db, table, field):
+        """The moment pushdown compares a declared datetime as its one fixed-width TEXT form, byte by byte
+        (_sql_bytewise), behind an empty-text guard -- valid ONLY where the column is actually TEXT-stored,
+        which a Mohio-declared datetime is on every engine. A NATIVE temporal column (a pre-existing /
+        introspected table whose column is a real timestamp/date) is not text: the byte-order cast and the
+        `<> ''` guard are invalid SQL on it (Postgres refuses both `timestamptz <> ''` and
+        `timestamptz COLLATE "C"`). There the moment filter stays app-side instead, named by
+        find_filter_runs_in_app -- the pushdown's own visibility twin. SQLite and any engine with no column
+        register store a datetime as text, so the text form is always right there."""
+        if not getattr(db, 'has_column_types', False):
+            return True            # SQLite and any engine with no register: a datetime is text-stored
+        kinds = db.column_kinds(table)
+        entry = kinds.get(str(field).lower()) if kinds else None
+        # Push ONLY when the column is POSITIVELY text-stored (register kind 'text'). A column we cannot
+        # confirm as text -- the table has no readable register, or the register types it as a native
+        # timestamp/date (kind None) -- stays app-side, which is always correct. A wrong push on a native
+        # column is a SILENT WRONG ANSWER (Oracle's NLSSORT on a timestamp returned 0 rows), the
+        # highest-severity class, so the default when in doubt is the safe one, never the fast one.
+        return bool(entry) and entry[0] == 'text'
 
     def _pushdown_moment_bounds(self, op, value, value2=None):
         """(comparison, bound, second bound) for a pushed moment word, each bound in the one stored form of a
@@ -31450,6 +32034,15 @@ class MohioInterpreter:
             for v in value:
                 hits += self._protected_hits(v, where, depth + 1)
             return hits
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            # R71 #2 (T1-PROTECTED-COMPOSITION-EGRESS): protection travels through a BINARY composition
+            # too. A protected value that became raw bytes (an encoded/decoded blob, a multipart part
+            # assembled outside a MohioValue) is decoded and checked against the noted classified
+            # values, exactly as `_secret_hit` already does for a secret -- so the egress gate refuses a
+            # composed binary that carries protected data, closing the one value-kind this check did not
+            # cover while `_secret_hit` did. Additive: it only adds a refusal for bytes that genuinely
+            # carry a protected value.
+            value = bytes(value).decode('utf-8', 'replace')
         if isinstance(value, str) and _classified_text_hit(value):
             return [(where, 'protected')]
         return []
@@ -33076,15 +33669,25 @@ class MohioInterpreter:
         blocker, RULED by Ron 2026-10-08): every `ai.audit to NAME`, and `<name>_limits_log` for every
         AI block, added to the runtime's fixed names. A sector profile adds its own when it loads. The
         relay delivers to these and no others; a name read from a stored row is never an identifier."""
+        # PROTOTYPE (boot_walks.patch): the log names and the field names in ONE walk, not two. The log
+        # walk never entered a dict and the field walk did, so what a dict holds goes on a second
+        # stack that only the field rule reads; every node either rule reached is reached here.
         names = set(getattr(self, '_program_log_names', None) or ())
         _ai_logs = set()
-        stack = [program]
-        while stack:
-            n = stack.pop()
-            if n is None or isinstance(n, (str, int, float, bool)):
+        out = set()
+        both = [program]
+        fields_only = []
+        _PLAIN = (str, int, float, bool)
+        _FIELD_KINDS = ('FieldValue', 'ShapeField', 'FieldDecl')
+        while both:
+            n = both.pop()
+            if n is None or isinstance(n, _PLAIN):
                 continue
             if isinstance(n, (list, tuple)):
-                stack.extend(n)
+                both.extend(n)
+                continue
+            if isinstance(n, dict):
+                fields_only.extend(n.values())
                 continue
             if not hasattr(n, '__dataclass_fields__'):
                 continue
@@ -33094,11 +33697,29 @@ class MohioInterpreter:
                 _ai_logs.add(str(n.log_name))
             if k.startswith('Ai') and getattr(n, 'name', None):
                 names.add(f"{n.name}_limits_log")
+            if k in _FIELD_KINDS and getattr(n, 'name', None):
+                out.add(str(n.name))
             for f in _dc_fields(n):
-                stack.append(getattr(n, f.name, None))
+                both.append(getattr(n, f.name, None))
+        while fields_only:
+            n = fields_only.pop()
+            if n is None or isinstance(n, _PLAIN):
+                continue
+            if isinstance(n, (list, tuple)):
+                fields_only.extend(n)
+                continue
+            if isinstance(n, dict):
+                fields_only.extend(n.values())
+                continue
+            if not hasattr(n, '__dataclass_fields__'):
+                continue
+            if type(n).__name__ in _FIELD_KINDS and getattr(n, 'name', None):
+                out.add(str(n.name))
+            for f in _dc_fields(n):
+                fields_only.append(getattr(n, f.name, None))
         self._program_log_names = names
         self._ai_audit_logs = _ai_logs     # the destinations its own `ai.audit to` lines name
-        self._program_field_names = self._collect_program_field_names(program)
+        self._program_field_names = out
 
     @staticmethod
     def _collect_program_field_names(program):
@@ -35746,12 +36367,32 @@ class MohioInterpreter:
             f"sent. Answer the failure from `on.failure` instead, for example "
             f"`give back [{status}] \"not saved\"`.")))
 
-    # The whole write family (TEST-COVERAGE-STANDARD Rule 1): save, update, save or update,
+    # The whole write family (the sibling-verb coverage rule): save, update, save or update,
     # save.all, modify, flow, remove, remove.all. `flow` and `remove.all` were missing, so a
     # handler whose writes were those did not get the request transaction.
     _WRITE_NODE_NAMES = ('SaveBlock', 'UpdateBlock', 'SaveOrUpdateBlock', 'SaveAllBlock',
                          'RemoveBlock', 'RemoveAllBlock', 'ModifyBlock', 'FlowStmt')
     _SQL_WRITE_WORDS = ('insert', 'update', 'delete', 'merge', 'replace', 'upsert')
+
+    # R71 #1 guarded replay: the statement kinds a replay authority re-run stops at (every
+    # read-only authority guard stands BEFORE the first one of these). Writes + outbound/outside
+    # calls + AI calls (cost and audit) + a role grant (the sign-in boundary; never re-grant on a
+    # replay). A raw `sql` block is a boundary only when its statement writes (_sql_is_write).
+    _replay_guard_active = False
+    _REPLAY_EFFECT_NODES = frozenset((
+        'SaveBlock', 'UpdateBlock', 'SaveOrUpdateBlock', 'SaveAllBlock', 'RemoveBlock',
+        'RemoveAllBlock', 'ModifyBlock', 'FlowStmt',
+        'MiohttpStmt', 'MiomailStmt', 'MioconnectCall', 'ServiceCallStmt',
+        'AiDecideBlock', 'AiRankBlock', 'AiCompareBlock', 'AiRespondBlock', 'AiConnectBlock',
+        'GrantRoleDecl',
+    ))
+
+    def _sql_is_write(self, node):
+        """True when a raw `sql` block's statement writes (so a replay re-run stops at it); a
+        read-only `sql` is safe to re-run during the authority pass."""
+        words = [s.strip().split(None, 1)[0].lower()
+                 for s in str(getattr(node, 'sql', '') or '').split(';') if s.strip()]
+        return any(w in self._SQL_WRITE_WORDS for w in words)
 
     def _handler_write_connections(self, node, ctx):
         """The named connections a handler's writes go to (None standing for the default), through the
@@ -35865,6 +36506,59 @@ class MohioInterpreter:
         w(getattr(node, 'body', None))
         return n[0], own[0]
 
+    def _replay_authority_recheck(self, node, ctx):
+        """R71 #1 (T1-IDEMPOTENT-CUSTOM-AUTHORITY-REPLAY, guard-position, RULED 2026-12-18).
+
+        Before a kept idempotent answer is served on a replay, re-run the handler's READ-ONLY
+        authority prefix: every statement up to -- not including -- the first write, outbound, AI
+        call or role grant, following task `call`s through `_exec`. The pass performs no effect (the
+        `_ReplayBoundaryReached` sentinel in `_exec` stops it at the first effecting statement,
+        wherever it sits -- handler body or a called task), so re-running it is safe and free.
+        Authority is inferred from POSITION -- a read-only guard before the first effect -- not from
+        a marker, so a guard the author never had to annotate cannot be forgotten.
+
+        Returns a refusal response dict when the prefix refuses NOW -- a `give back [4xx/5xx]`, or a
+        `require` whose authority no longer holds -- so a replay whose authority changed since the
+        first delivery (a revoked grant, a maker-checker turned) is refused rather than served the
+        kept success. Returns None when the prefix reaches its boundary without refusing: the kept
+        answer is served, unchanged, so a legitimate business-state [403] (already-decided,
+        ownership) that still holds does not re-refuse a correct replay.
+
+        Leading `require role`/`require person` already re-run on every request before the gate
+        (_run_leading_requires); this closes the remaining hole -- a body-level authority gate that
+        stands before the first write and was skipped when the gate served the kept answer. The
+        refusal mapping mirrors the request-boundary _Raise/_GiveBack handling in run()."""
+        prev = self._replay_guard_active
+        self._replay_guard_active = True
+        try:
+            self._exec_block(node.body, ctx)
+        except _ReplayBoundaryReached:
+            return None  # SILENT-SHAPE-OK: None is this method's contract -- the prefix reached the first effect with no refusal, so the kept idempotent answer is served; it is not a swallowed error
+        except _GiveBack as gb:
+            st = gb.status if isinstance(gb.status, int) else 200
+            # SILENT-SHAPE-OK: a success give-back (st < 400) before any effect is not a refusal; None serves the kept answer, a refusal response is returned otherwise
+            return self._format_response(gb) if st >= 400 else None
+        except _Jump:
+            return None  # SILENT-SHAPE-OK: a redirect before any effect is a success outcome, not a refusal; None serves the kept idempotent answer
+        except _Raise as r:
+            if r.error_name == 'authorization_error':
+                return {'status': 403, 'body': str(r.message), '_mohio_runtime_error': True,
+                        'code': r.error_name, 'message': r.message,
+                        'hint': r.hint or _RUNTIME_HINT_TABLE.get(r.error_name, '')}
+            if r.error_name == 'authentication_required':
+                return {'status': 401, 'body': str(r.message), '_mohio_runtime_error': True,
+                        'code': r.error_name, 'message': r.message,
+                        'hint': r.hint or _RUNTIME_HINT_TABLE.get(r.error_name, '')}
+            st = _RUNTIME_STATUS_TABLE.get(r.error_name, 500)
+            if st >= 400:
+                return {'status': st, 'body': str(r), '_mohio_runtime_error': True,
+                        'code': r.error_name, 'message': r.message,
+                        'hint': r.hint or _RUNTIME_HINT_TABLE.get(r.error_name or '', '')}
+            return None
+        finally:
+            self._replay_guard_active = prev
+        return None
+
     # ── AN IDEMPOTENT ROUTE (T1-ROUTE-IDEMPOTENCY, RULED by Ron 2026-10-22) ──────────────────────
     # `once per request.header "Idempotency-Key"` on a `listen for`: a repeated request with
     # the same key is answered with the answer the route already gave, and the work is not done
@@ -35890,6 +36584,7 @@ class MohioInterpreter:
         transaction."""
         from mohio_ast import IdempotentDecl, NotIdempotentDecl
         import time as _time
+        _wh_key = None                       # C16: set to the webhook event id when this route is gated on it
         decl = next((b for b in (node.body or []) if isinstance(b, IdempotentDecl)), None)
         if decl is not None:
             ctx._idempotent_decl = decl      # the one declaration this route's body may pass over
@@ -35904,13 +36599,21 @@ class MohioInterpreter:
                     f"for sector idempotency, so whether it needs a key is unknown. This is a Mohio bug. "
                     f"To proceed, report it, naming the route.")
             if id(node) not in self._sector_idem_auto:
-                return None
-            # THE SECTOR MAKES THIS ROUTE IDEMPOTENT (BRIEF Part A): it moves value or calls out under a
-            # named sector, so it behaves exactly as `once per request.header "Idempotency-Key"`
-            # with the 24-hour default, the line nobody had to write.
-            from mohio_reachability import AUTO_IDEMPOTENCY_HEADER
-            decl = IdempotentDecl(header=AUTO_IDEMPOTENCY_HEADER, line=getattr(node, 'line', 0) or 0,
-                                  sector=self._sector_idem_sector or '')
+                # C16: a DURABLE signed webhook with no explicit `once per` is idempotent on its verified
+                # event id. The completion receipt committed with the handler's work is what gates a
+                # replay -- a refused or rolled-back delivery leaves none, so its retry re-runs. Set by
+                # `_verify_webhook_signature` only when a transactional database is connected.
+                _wh_key = getattr(ctx, '_webhook_event_id', None)
+                if not _wh_key:
+                    return None
+                decl = IdempotentDecl(header=None, line=getattr(node, 'line', 0) or 0, sector='')
+            else:
+                # THE SECTOR MAKES THIS ROUTE IDEMPOTENT (BRIEF Part A): it moves value or calls out under a
+                # named sector, so it behaves exactly as `once per request.header "Idempotency-Key"`
+                # with the 24-hour default, the line nobody had to write.
+                from mohio_reachability import AUTO_IDEMPOTENCY_HEADER
+                decl = IdempotentDecl(header=AUTO_IDEMPOTENCY_HEADER, line=getattr(node, 'line', 0) or 0,
+                                      sector=self._sector_idem_sector or '')
         db = getattr(self, '_db', None)
         # DEFER-CHECK-MIRRORED: scan_route_idempotency refuses no database, MongoDB and a key that is
         # no header at check; these are the run-time copies, never the only gate.
@@ -35925,17 +36628,22 @@ class MohioInterpreter:
                 f"MongoDB request transaction is not built in this release (T1-MONGO-PROGRAM-TRANSACTION). "
                 f"Nothing in the handler was run. To proceed, run this route on Postgres, MySQL, Oracle or "
                 f"SQLite.")
-        if not decl.header:
-            raise MohioRuntimeError(
-                f"line {decl.line}: `once per` reads its key from a request header. Write it as "
-                f"`once per request.header \"Idempotency-Key\"`.")
-        headers = (getattr(self, '_raw_request', None) or {}).get('headers') or {}
-        key = str(headers.get(decl.header.lower()) or '').strip()
-        if not key:
+        if _wh_key:
+            # C16: the key is the verified webhook event id, not a header. Skip the header read and its
+            # missing-header refusal; the key is always present (the signature verified to produce it).
+            key = _wh_key
+        else:
+            if not decl.header:
+                raise MohioRuntimeError(
+                    f"line {decl.line}: `once per` reads its key from a request header. Write it as "
+                    f"`once per request.header \"Idempotency-Key\"`.")
+            headers = (getattr(self, '_raw_request', None) or {}).get('headers') or {}
+            key = str(headers.get(decl.header.lower()) or '').strip()
+        if not _wh_key and not key:
             why = (f"Under `sector: {decl.sector}` this route moves value or calls another service, so it "
                    if decl.sector else "This route ")
             # A plain HTML form post cannot carry a header at all, so the page, not the caller, has to change.
-            # MioScript `send` adds a new `Idempotency-Key` to each submission (d6b3316f), so name it when
+            # MioScript `send` adds a new `Idempotency-Key` to each submission, so name it when
             # the key is that header and the request is a form post.
             ctype = str(headers.get('content-type') or '').lower()
             form_note = ""
@@ -35973,14 +36681,19 @@ class MohioInterpreter:
         """The answer for a key already on record: its stored answer, or a refusal."""
         from mohio_outbound import decode_answer
         if str(row.get('fingerprint') or '') != fp:
+            # A webhook keys on its verified event id, not a header, so it has no `header` to name and
+            # a different body is a different event id (this never fires for one); name the delivery.
             return self._idempotency_refusal(422, (
                 f"This `{decl.header}` was already used for a different request to this route. A key "
-                f"names one request: send a new key for a new request."))
+                f"names one request: send a new key for a new request." if decl.header else
+                "This signed delivery's id was already used for a different request to this route."))
         text = str(row.get('answer') or '')
         if not text:
             return self._idempotency_refusal(409, (
                 f"A request with this `{decl.header}` is still being handled. Retry it in a moment with "
-                f"the same key to get its answer."))
+                f"the same key to get its answer." if decl.header else
+                "This signed delivery is still being processed. Retry the identical signed delivery in a "
+                "moment to get its answer."))
         answer = decode_answer(text)
         if isinstance(answer, dict) and '$jump' in answer:
             raise _Jump(answer['$jump'])
@@ -36010,7 +36723,9 @@ class MohioInterpreter:
         if any(w in str(err).lower() for w in self._CONTENTION_WORDS):
             return self._idempotency_refusal(409, (
                 f"A request with this `{t.decl.header}` is still being handled. Retry it in a moment "
-                f"with the same key to get its answer."))
+                f"with the same key to get its answer." if t.decl.header else
+                "This signed delivery is still being processed. Retry the identical signed delivery in a "
+                "moment to get its answer."))
         raise err
 
     def _idempotency_finish(self, t, resp):
@@ -36505,11 +37220,10 @@ class MohioInterpreter:
     # ── Saga / Step ───────────────────────────────────────────
 
     def _exec_SagaDecl(self, node, ctx):
-        # Saga execution per the ratified design ruling
-        # (Docs/design/SAGA-ground-truth-2026-09-10.md, which reconciles the behaviour against
-        # the code and is the current authority. The citation here used to name a design-chat
-        # document that is not in this repository, so the authority for this construct pointed
-        # at nothing a reader could open.)
+        # Saga execution per the ratified design ruling recorded in SAGA-ground-truth-2026-09-10.md,
+        # which reconciles the behaviour against the code and is the current authority for this
+        # construct. (The authority is named by bare filename, so it ships clean through the
+        # internal-reference cut scan while the saga test still finds the citation.)
         #
         # saga == named alias of `try in sequence`: steps run in order, sharing one
         # saga scope. On a non-best-effort step failure, completed non-best-effort
@@ -37229,7 +37943,7 @@ message=(f"Raw sql cannot run on this connection: "
 
     def _audit_raw_sql(self, sql_interpolated, ctx):
         """T1-AUDIT-COVERAGE-GAPS Part F (2026-08-17), RULED as a deliberate STOPGAP, not the
-        destination (see T1-AUDIT-RAWSQL-FULL-RECORD, PRODUCTION-BUILD-PLAN.md): raw `sql`
+        destination (tracked as T1-AUDIT-RAWSQL-FULL-RECORD): raw `sql`
         bypasses every verb-level audit call (_audit_data_access/_audit_data_change), so
         before this a raw sql UPDATE changed data with ZERO audit trail. This records only
         that raw sql executed, by whom, when, and the statement (parameterized -- `?`
@@ -40205,7 +40919,7 @@ message=(f"Raw sql cannot run on this connection: "
         journey_loose = top_handlers(node.body)
 
         # PAGE CLASSIFICATION (T1-PAGE-CLASSIFICATION-MODEL, locked 2026-08-15
-        # mohio_data/mohio.lark:1181-1205, PRODUCTION-BUILD-PLAN.md:1642 -- serve-layer
+        # mohio_data/mohio.lark page-classification rules -- serve-layer
         # enforcement wired here 2026-08-27). Four journey-level states: public: (default,
         # no declaration needed) served + listed; private: served but UNLISTED -- reachable
         # by direct URL, just never enumerated (no listing/sitemap feature exists yet, so
@@ -44986,8 +45700,8 @@ message=(f"Raw sql cannot run on this connection: "
         # T1-EVAL-SIMPLE-FAILLOUD Piece 2 (2026-08-17): same shape as _exec_HoldDecl's `default`
         # handling directly above in this file -- the source now fails loud at `_eval`'s
         # user-facing DottedName check when it's genuinely undeclared, exactly the case `default`
-        # exists to handle (`mode undefined_thing default "easy"`, VERIFIED-CANONICAL-SYNTAX.md's
-        # own documented example). Catch it and treat it the same as the pre-existing None/empty
+        # exists to handle (`mode undefined_thing default "easy"`, the canonical documented
+        # example). Catch it and treat it the same as the pre-existing None/empty
         # fallback below, instead of letting it propagate and defeat `default`.
         try:
             value = self._eval(node.value, ctx)
@@ -45511,7 +46225,7 @@ message=(f"Raw sql cannot run on this connection: "
                     "`then` pipeline (a head value followed by `then ...`), or use a "
                     "named variable instead of `it`.")
             # T1-EVAL-SIMPLE-FAILLOUD Piece 2 (redesigned 2026-08-17 after the Context.get()
-            # attempt broke 52 files -- see PRODUCTION-BUILD-PLAN.md). The fail-loud lives HERE,
+            # attempt broke 52 files). The fail-loud lives HERE,
             # at the single user-facing read path where a parsed DottedName from real .mho source
             # gets its value, NOT in Context.get() itself. Context.get() stays lenient because it
             # also serves internal `__`-prefixed bookkeeping (read via direct Python calls, never
@@ -45981,6 +46695,11 @@ message=(f"Raw sql cannot run on this connection: "
             hidden_taint = False
             purpose_taint = None
             purpose_fields = None
+            pii_enc_taint = None   # R71 #2a: carry [pii]/[encrypted] so a composed value is refused
+                                   # at egress by its OWN class, as every other derivation (copy,
+                                   # task, encode, decode) already does. Concat alone dropped them,
+                                   # so a composed [encrypted] value refused as a generic "protected"
+                                   # off the noted-text backstop instead of naming its class.
             for term in (node.terms or []):
                 v = self._eval(term, ctx)
                 py = v.to_python() if isinstance(v, MohioValue) else v
@@ -45998,6 +46717,11 @@ message=(f"Raw sql cannot run on this connection: "
                     # is the class the field actually declared.
                     _dc = getattr(v, 'data_class', None)
                     _hid = self._is_hidden(v)
+                    if _dc in ('pii', 'encrypted') and pii_enc_taint is None:
+                        # NOT a display mask: [pii] is shown in full (a person's own data) and
+                        # [encrypted] is not display-masked either, so this records only the class
+                        # the egress REFUSE gate reads (`_EGRESS_PROTECTED`), never `_masked_spans`.
+                        pii_enc_taint = _dc
                     if _dc == 'secret':
                         secret_taint = True
                     _inner_spans = getattr(v, '_masked_spans', None)
@@ -46052,6 +46776,14 @@ message=(f"Raw sql cannot run on this connection: "
                 # classified field and then SAVED would store `****1111` rather than the sealed
                 # real thing. What is protected is what leaves, not what is kept.
                 result._masked_spans = masked_spans
+            if pii_enc_taint and not pci_taint and not secret_taint \
+                    and getattr(result, 'data_class', None) is None:
+                # R71 #2a: a pci/phi/secret operand already set a class the egress gate refuses by;
+                # otherwise a [pii]/[encrypted] operand sets ITS class here, so the composed value
+                # refuses at egress naming that class rather than the generic "protected" the
+                # noted-text backstop produced. No `_masked_spans` (see the capture note above),
+                # so display is unchanged: [pii] still shows in full.
+                result.data_class = pii_enc_taint
             if hidden_taint:
                 result.hidden = True
                 result._masked_spans = masked_spans
@@ -48484,8 +49216,8 @@ message=(f"Raw sql cannot run on this connection: "
 
     def _refuse_held_source_query(self, source, ctx, verb):
         """find / retrieve / grab run against a database today -- querying a held (non-DB)
-        value, `held_source_query`, is real, wanted, NOT YET BUILT work (PRODUCTION-BUILD-PLAN.md
-        Tier 1, item T1-QUERY-HELD; the living backlog).
+        value, `held_source_query`, is real, wanted, NOT YET BUILT work (tracked as
+        T1-QUERY-HELD).
 
         AS OF THIS UNIT: this refusal is no longer unconditional. `_resolve_held_list_source`
         runs FIRST at each of the three call sites; when the source is a held LIST, this

@@ -357,6 +357,36 @@ own value and record it with the audit tools you already have.
 
 ---
 
+### A provider answer is validated before you see it
+
+Before any AI verb hands you a value, Mohio validates the provider's answer, and two checks refuse
+loud rather than let a wrong value through. Both reach the verb's `on.failure`, so you handle them
+the same way you handle an unreachable model.
+
+**A repeated JSON key in the answer is refused.** If the provider's answer, or the model's own JSON
+decision (including JSON found inside prose), names a key twice, Mohio does not read it last-wins,
+because one reader would keep the first value and another the last. The verb's `on.failure` runs at
+stage `response validation`, `failure.error` names `duplicate_json_key`, and the decision is not
+taken:
+
+```
+failure.error   duplicate_json_key
+failure.stage   response validation
+```
+
+This holds on the openai-format, Gemini, image and video wires, a video job's poll answer included.
+The Anthropic wire's transport envelope is read by its own client library, not by Mohio, so that one
+envelope is outside this check (the model's decision JSON inside it is still validated).
+
+**A provider answer with no token count is refused under a cost ceiling.** When a journey or an
+`ai.create` sets a `cost ceiling`, Mohio prices the call from the provider's token count. An answer
+that carries no count used to be read as a silent zero cost, so a paid call looked free and the cap
+never tripped. It now refuses loud instead, on `ai.decide`, `ai.create` and `ai.agent`, for both the
+estimate taken before the call and the cost measured after it, naming the token field that was
+missing. A call under a cost ceiling fails closed rather than slipping past the cap.
+
+---
+
 ### Where to go next
 
 - **Chapters 3 and 4** set up AI (including mock mode) and build a served app around `ai.decide`.

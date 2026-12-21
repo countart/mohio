@@ -40,7 +40,7 @@ because a noisy check erodes trust faster than a missed one.
 # .mho in the repo that you RAN. If you cannot cite one, you are writing from
 # memory. Stop, say "unverified", and ask Ronnie.
 #
-# Go through the door: mohio_enforce.enforce(). See TESTING.md and DRIFT.md.
+# Go through the door: mohio_enforce.enforce().
 # ============================================================================
 
 # ================================================================================
@@ -640,12 +640,38 @@ _UNBUILT_CASTS = ('csv', 'pdf', 'html')
 _EQ_CONDITIONS = ('is', '', 'equals', 'eq')   # equality remove conditions that ARE built
 
 
-@_pass_fact
-def _collect_list_vars(program):
-    """Names bound to a list literal (`as list`, `create list`) -- statically known to be a list.
-    A write or aggregate targeting one of these bare names is the held-list case the runtime refuses.
-    A db write uses `db.table` (a dotted name), never a bare list name, so this cannot false-refuse a
-    real table write."""
+def _fact_shape_decls(stmts):
+    """Every ShapeDecl under `stmts`, in walk order (a shape before what it holds), through lists and
+    node fields only -- the walk every shape helper below made of the whole program, made once per
+    shared run (_run_fact)."""
+    out = []
+
+    def walk(n):
+        if n is None or isinstance(n, (str, int, float, bool)):
+            return
+        if isinstance(n, (list, tuple)):
+            for c in n:
+                walk(c)
+            return
+        if not is_dataclass(n):
+            return
+        if type(n).__name__ == 'ShapeDecl':
+            out.append(n)
+        for f in fields(n):
+            walk(getattr(n, f.name, None))
+
+    walk(stmts)
+    return out
+
+
+def _shape_decls(program):
+    """The program's ShapeDecls in walk order. A program's own fields besides its statements are its line
+    and column, so walking the program is walking its statements."""
+    return _run_fact(program, _fact_shape_decls, merge='concat')
+
+
+def _fact_list_vars(stmts):
+    """The names `_collect_list_vars` collects, from `stmts` (_run_fact)."""
     names = set()
     seen = set()
 
@@ -664,8 +690,17 @@ def _collect_list_vars(program):
             for fld in fields(n):
                 visit(getattr(n, fld.name, None))
 
-    visit(program)
+    visit(stmts)
     return names
+
+
+@_pass_fact
+def _collect_list_vars(program):
+    """Names bound to a list literal (`as list`, `create list`) -- statically known to be a list.
+    A write or aggregate targeting one of these bare names is the held-list case the runtime refuses.
+    A db write uses `db.table` (a dotted name), never a bare list name, so this cannot false-refuse a
+    real table write."""
+    return _run_fact(program, _fact_list_vars)
 
 
 def _bare_list_target(node_val, list_vars):
@@ -723,21 +758,81 @@ def join_where_refusal(field, cond):
             f"symbols, between, starts.with and is.in on a joined find are not built yet.")
 
 
-def scan_executor_branch_deferrals(program):
-    """Announce at check the executor-branch deferrals that check clean and 500 at run."""
-    errors = []
-    seen = set()
-    list_vars = _collect_list_vars(program)
-    # Names that hold a list for the `.count` rule below: a list literal, a find's result, and a
-    # retrieve of all or every row. Kept apart from list_vars, which also drives the held-list
-    # write refusals, where a query's result is not a held list.
-    list_like = set(list_vars)
-    for _q in _all_nodes(getattr(program, 'statements', None) or []):
+def _fact_tasks_with_saga(stmts):
+    """The names of the top-level tasks in `stmts` whose body opens a saga, for
+    scan_executor_branch_deferrals (_run_fact)."""
+    def _contains(n, kind, s):
+        if n is None or id(n) in s:
+            return False
+        s.add(id(n))
+        if type(n).__name__ == kind:
+            return True
+        if isinstance(n, (list, tuple)):
+            return any(_contains(it, kind, s) for it in n)
+        if is_dataclass(n):
+            return any(_contains(getattr(n, f.name, None), kind, s) for f in fields(n))
+        return False
+
+    return {getattr(st, 'name', '') for st in stmts
+            if type(st).__name__ == 'TaskDecl' and _contains(getattr(st, 'body', None), 'SagaDecl', set())}
+
+
+def _ebd_query_names(stmts):
+    """Names a find, or a retrieve of all or every row, binds under `stmts` (the `.count` rule)."""
+    out = set()
+    for _q in _all_nodes(stmts):
         _qk = type(_q).__name__
         if _qk == 'FindBlock' or (_qk == 'RetrieveBlock' and getattr(_q, 'modifier', None) in ('all', 'every')):
             for _qn in (getattr(_q, 'name', None), getattr(_q, 'alias', None)):
                 if _qn:
-                    list_like.add(str(_qn))
+                    out.add(str(_qn))
+    return out
+
+
+def scan_executor_branch_deferrals(program):
+    """Announce at check the executor-branch deferrals that check clean and 500 at run."""
+    list_vars = _collect_list_vars(program)
+    # Names that hold a list for the `.count` rule: a list literal, a find's result, and a
+    # retrieve of all or every row. Kept apart from list_vars, which also drives the held-list
+    # write refusals, where a query's result is not a held list.
+    list_like = set(list_vars) | _ebd_query_names(getattr(program, 'statements', None) or [])
+    tasks_with_saga = _run_fact(program, _fact_tasks_with_saga)
+    walked, sagas = _ebd_judge(program, list_vars, list_like, tasks_with_saga)
+    return walked + sagas
+
+
+def _split_executor_branch_deferrals_collect(stmts):
+    """The journey-wide names scan_executor_branch_deferrals judges by, from `stmts` alone: a
+    list-literal name, a query's result name, a task that opens a saga. Each is a union over the
+    program, so the runs' parts merge to the whole program's."""
+    return ({('list', n) for n in _fact_list_vars(stmts)}
+            | {('query', n) for n in _ebd_query_names(stmts)}
+            | {('saga', n) for n in _fact_tasks_with_saga(stmts)})
+
+
+class _TaggedNames:
+    """`name in` the names of the given tags among a split scan's facts, asked tag by tag."""
+    __slots__ = ('facts', 'tags')
+
+    def __init__(self, facts, *tags):
+        self.facts, self.tags = facts, tags
+
+    def __contains__(self, name):
+        return any((t, name) in self.facts for t in self.tags)
+
+
+def _split_executor_branch_deferrals_judge(stmts, facts):
+    """Judged by asking only whether a name is a list, a query's result, or a saga task, so its
+    findings are kept with those answers ('asked')."""
+    return _ebd_judge(stmts, _TaggedNames(facts, 'list'), _TaggedNames(facts, 'list', 'query'),
+                      _TaggedNames(facts, 'saga'))
+
+
+def _ebd_judge(root, list_vars, list_like, tasks_with_saga):
+    """(the walk's findings, the nested-saga findings) under `root`, in walk order. Two lists, so a
+    split run keeps the whole scan's order: every walk finding, then every saga finding."""
+    errors = []
+    seen = set()
     TAG = "T1-EXECUTOR-BRANCH-DEFERRALS"
 
     def err(msg, node):
@@ -879,6 +974,23 @@ def scan_executor_branch_deferrals(program):
                             "filters on the outer query; OR/NOT groups, calculate/summarize, a computed "
                             "return and export are not built for a joined find yet, and 500 at run. Use "
                             "`match`/`where` for now.", node)
+                    # OUTER WHERE ON A JOINED FIND, PER FORM (T1-JOIN-WHERE-FORMS-NOT-BUILT). Unit 4 built the
+                    # outer query's where/and and REMOVED it from the refused set above, but only the forms
+                    # the join builder runs (JOIN_WHERE_FORMS) are actually built. An outer where in any
+                    # OTHER form -- is.in (a comma-value list), a symbol comparison, starts.with, between --
+                    # checked clean here and 500'd at run, because this block stopped refusing outer
+                    # where/and wholesale and never added the per-form check the `with` body already has
+                    # (above, under `k == 'JoinBlock'`). The run refuses it in _run_join_chain_query against
+                    # this same list, so the two can never disagree; mirror that check here.
+                    for _outer_c in body:
+                        if type(_outer_c).__name__ in ('WhereClause', 'AndClause'):
+                            _outer_cond = str(getattr(_outer_c, 'condition', '') or '')
+                            if _outer_cond not in JOIN_WHERE_FORMS:
+                                _o_msg, _o_hint = join_where_refusal(getattr(_outer_c, 'field', ''), _outer_cond)
+                                errors.append(CompileError(
+                                    f"(T1-JOIN-WHERE-FORMS-NOT-BUILT) {_o_msg} Use one of those forms instead.",
+                                    line=getattr(_outer_c, 'line', 0) or getattr(node, 'line', 0) or 0,
+                                    hint=_o_hint, code='join_form_unavailable'))
                     # EVERY DEPTH (2026-10-12). This walked only a top-level `with`'s own body, so a
                     # mistake two levels down was caught at run, not check. Each `with` at any depth
                     # gets the same two checks: a nested `with.all` refuses, and its body keeps to
@@ -1050,27 +1162,12 @@ def scan_executor_branch_deferrals(program):
             for fld in fields(node):
                 visit(getattr(node, fld.name, None))
 
-    visit(program)
+    visit(root)
+    walked, errors = errors, []
 
     # nested saga: a saga that runs inside another saga -- directly, or via a task the outer saga
     # calls. The runtime guard is a runtime `_in_saga` flag, but the NESTING is static: a SagaDecl
     # inside another SagaDecl, or a SagaDecl whose call graph reaches a task that opens a saga.
-    def _contains(n, kind, s):
-        if n is None or id(n) in s:
-            return False
-        s.add(id(n))
-        if type(n).__name__ == kind:
-            return True
-        if isinstance(n, (list, tuple)):
-            return any(_contains(it, kind, s) for it in n)
-        if is_dataclass(n):
-            return any(_contains(getattr(n, f.name, None), kind, s) for f in fields(n))
-        return False
-
-    tasks_with_saga = {getattr(st, 'name', '')
-                       for st in (getattr(program, 'statements', None) or [])
-                       if type(st).__name__ == 'TaskDecl'
-                       and _contains(getattr(st, 'body', None), 'SagaDecl', set())}
 
     def _calls_saga_task(n, s):
         if n is None or id(n) in s:
@@ -1109,8 +1206,8 @@ def scan_executor_branch_deferrals(program):
             for f in fields(n):
                 _saga_walk(getattr(n, f.name, None), child_inside)
 
-    _saga_walk(program, False)
-    return errors
+    _saga_walk(root, False)
+    return walked, errors
 
 
 def scan_mongo_join_unbuilt(program):
@@ -1376,30 +1473,8 @@ def scan_unknown_types(program):
 # also catches the confusing case where a stray `name as other` line parses as a connector
 # call (mioconnect's `Connector.op with payload as result` shape) and only failed when run.
 
-def scan_agent_tool_grants(program):
-    """An `ai.agent` tools grant must name a connector, and an operation, that exists.
-
-    THE GRANT LIST IS THE SECURITY BOUNDARY. It is the whole statement of what an autonomous
-    agent is allowed to reach, so a grant list that accepts names nobody declared is not a grant
-    list, it is a list. `tools / Nope.refund / tools: done` used to pass `mio check` with no
-    errors at all.
-
-    The refusal already existed, at agent SETUP, inside `_agent_tool_schemas`. That is the right
-    place to keep it and it stays there: it is the last line before a tool is handed to a model,
-    and a runtime that trusts a check is a runtime that can be reached another way. What was
-    missing is that the same mistake was invisible until the code ran, which for an agent means
-    until whatever schedule or request first wakes it.
-
-    The two are the same rule read at two times, deliberately: this one so a typo is a compile
-    error, that one so it is never merely a compile error.
-
-    SCOPED TO THE BLOCK FORM, which is the form that carries a real grant. `tools <name>` written
-    inline on one line lands in the body as an unwired tree and is already reported by the
-    not-built scan, so validating it here would produce a second, more confusing message about a
-    construct that does not run at all yet.
-    """
-    errors = []
-    stmts = getattr(program, 'statements', None) or []
+def _split_agent_tool_grants_collect(stmts):
+    """What `scan_agent_tool_grants` gathers from `stmts` before it judges (see _SPLIT_SCANS)."""
     connectors = {}
 
     def collect(node):
@@ -1418,6 +1493,15 @@ def scan_agent_tool_grants(program):
                                     for op in (getattr(node, 'operations', None) or [])]
         for f in fields(node):
             collect(getattr(node, f.name, None))
+
+    for s in stmts:
+        collect(s)
+    return connectors
+
+
+def _split_agent_tool_grants_judge(stmts, connectors):
+    """`scan_agent_tool_grants` over `stmts`, judged against `connectors` gathered from the whole program."""
+    errors = []
 
     def walk(node):
         if node is None or isinstance(node, (str, int, float, bool)):
@@ -1468,10 +1552,34 @@ def scan_agent_tool_grants(program):
             walk(getattr(node, f.name, None))
 
     for s in stmts:
-        collect(s)
-    for s in stmts:
         walk(s)
     return errors
+
+
+def scan_agent_tool_grants(program):
+    """An `ai.agent` tools grant must name a connector, and an operation, that exists.
+
+    THE GRANT LIST IS THE SECURITY BOUNDARY. It is the whole statement of what an autonomous
+    agent is allowed to reach, so a grant list that accepts names nobody declared is not a grant
+    list, it is a list. `tools / Nope.refund / tools: done` used to pass `mio check` with no
+    errors at all.
+
+    The refusal already existed, at agent SETUP, inside `_agent_tool_schemas`. That is the right
+    place to keep it and it stays there: it is the last line before a tool is handed to a model,
+    and a runtime that trusts a check is a runtime that can be reached another way. What was
+    missing is that the same mistake was invisible until the code ran, which for an agent means
+    until whatever schedule or request first wakes it.
+
+    The two are the same rule read at two times, deliberately: this one so a typo is a compile
+    error, that one so it is never merely a compile error.
+
+    SCOPED TO THE BLOCK FORM, which is the form that carries a real grant. `tools <name>` written
+    inline on one line lands in the body as an unwired tree and is already reported by the
+    not-built scan, so validating it here would produce a second, more confusing message about a
+    construct that does not run at all yet.
+    """
+    stmts = getattr(program, 'statements', None) or []
+    return _split_agent_tool_grants_judge(stmts, _split_agent_tool_grants_collect(stmts))
 
 
 # ── Batch 35 Part Two: the silent vocabulary ──────────────────────────────────
@@ -1599,10 +1707,8 @@ def scan_orphan_vocabulary(program):
     return errors
 
 
-def scan_undeclared_connectors(program):
-    """Every `Connector.op ...` call must name a declared `mioconnect`."""
-    errors = []
-    stmts = getattr(program, 'statements', None) or []
+def _split_undeclared_connectors_collect(stmts):
+    """What `scan_undeclared_connectors` gathers from `stmts` before it judges (see _SPLIT_SCANS)."""
     declared = set()
 
     def collect(node):
@@ -1622,6 +1728,15 @@ def scan_undeclared_connectors(program):
                     declared.add(str(n))
         for f in fields(node):
             collect(getattr(node, f.name, None))
+
+    for s in stmts:
+        collect(s)
+    return declared
+
+
+def _split_undeclared_connectors_judge(stmts, declared):
+    """`scan_undeclared_connectors` over `stmts`, judged against `declared` gathered from the whole program."""
+    errors = []
 
     def walk(node):
         if node is None or isinstance(node, (str, int, float, bool)):
@@ -1645,10 +1760,14 @@ def scan_undeclared_connectors(program):
             walk(getattr(node, f.name, None))
 
     for s in stmts:
-        collect(s)
-    for s in stmts:
         walk(s)
     return errors
+
+
+def scan_undeclared_connectors(program):
+    """Every `Connector.op ...` call must name a declared `mioconnect`."""
+    stmts = getattr(program, 'statements', None) or []
+    return _split_undeclared_connectors_judge(stmts, _split_undeclared_connectors_collect(stmts))
 
 
 # ── undeclared tasks ──────────────────────────────────────────────────────
@@ -2183,10 +2302,8 @@ def scan_otherwise_placement(program):
     return errors
 
 
-def scan_undeclared_tasks(program):
-    """Every `call NAME` must name a declared `task`."""
-    errors = []
-    stmts = getattr(program, 'statements', None) or []
+def _split_undeclared_tasks_collect(stmts):
+    """What `scan_undeclared_tasks` gathers from `stmts` before it judges (see _SPLIT_SCANS)."""
     declared = set()
 
     def collect(node):
@@ -2204,6 +2321,15 @@ def scan_undeclared_tasks(program):
                 declared.add(str(n))
         for f in fields(node):
             collect(getattr(node, f.name, None))
+
+    for s in stmts:
+        collect(s)
+    return declared
+
+
+def _split_undeclared_tasks_judge(stmts, declared):
+    """`scan_undeclared_tasks` over `stmts`, judged against `declared` gathered from the whole program."""
+    errors = []
 
     def walk(node):
         if node is None or isinstance(node, (str, int, float, bool)):
@@ -2226,10 +2352,14 @@ def scan_undeclared_tasks(program):
             walk(getattr(node, f.name, None))
 
     for s in stmts:
-        collect(s)
-    for s in stmts:
         walk(s)
     return errors
+
+
+def scan_undeclared_tasks(program):
+    """Every `call NAME` must name a declared `task`."""
+    stmts = getattr(program, 'statements', None) or []
+    return _split_undeclared_tasks_judge(stmts, _split_undeclared_tasks_collect(stmts))
 
 
 # The fields through which a node holds a VALUE (not a list of statements). A call reached through
@@ -3223,12 +3353,9 @@ def scan_audit_destinations(program):
     return errors
 
 
-@_pass_fact
-def _declares_audit_store(program):
-    """True when the program connects `db`, the connection the audit trail is written to (the
-    runtime reads `get_connection('db')` for its sink). A store bound by a deployment's audit-sink
-    provider is not visible here; the free runtime writes the trail to the program's own `db`."""
-    stack = [program]
+def _fact_audit_store(stmts):
+    """{True} when `stmts` declare the `db` connection the audit store is, else empty (_run_fact)."""
+    stack = [stmts]
     while stack:
         n = stack.pop()
         if n is None or isinstance(n, (str, int, float, bool)):
@@ -3239,10 +3366,18 @@ def _declares_audit_store(program):
         if not is_dataclass(n):
             continue
         if type(n).__name__ == 'ConnectDecl' and str(getattr(n, 'name', '') or '') == 'db':
-            return True
+            return {True}
         for f in fields(n):
             stack.append(getattr(n, f.name, None))
-    return False
+    return set()
+
+
+@_pass_fact
+def _declares_audit_store(program):
+    """True when the program connects `db`, the connection the audit trail is written to (the
+    runtime reads `get_connection('db')` for its sink). A store bound by a deployment's audit-sink
+    provider is not visible here; the free runtime writes the trail to the program's own `db`."""
+    return bool(_run_fact(program, _fact_audit_store))
 
 
 def _sector_frameworks(name):
@@ -3718,13 +3853,11 @@ def scan_bare_random_intrinsic(program):
     return errors
 
 
-@_pass_fact
-def _program_names(program):
-    """Every name the program uses anywhere: declared, assigned, read, a parameter, a shape field
-    (a request's bare field), a query or loop result. For telling a typo from a real name."""
+def _fact_program_names(stmts):
+    """The names `_program_names` collects, from `stmts` (_run_fact)."""
     from mohio_ast import DottedName, ReleaseStmt
     names = set()
-    stack = [getattr(program, 'statements', None) or []]
+    stack = [stmts]
     while stack:
         n = stack.pop()
         if n is None or isinstance(n, (int, float, bool)):
@@ -3745,6 +3878,13 @@ def _program_names(program):
             elif v is not None and not isinstance(v, str):
                 stack.append(v)
     return names
+
+
+@_pass_fact
+def _program_names(program):
+    """Every name the program uses anywhere: declared, assigned, read, a parameter, a shape field
+    (a request's bare field), a query or loop result. For telling a typo from a real name."""
+    return _run_fact(program, _fact_program_names)
 
 
 def scan_release_never_held(program):
@@ -4966,26 +5106,34 @@ def scan_table_name_collision(program):
 
 @_pass_fact
 def _declared_shape_names(program):
-    names = set()
+    return {n for n in (str(getattr(sd, 'name', '') or '') for sd in _shape_decls(program)) if n}
 
-    def collect(node):
+
+def _fact_bound_names(stmts):
+    """Every name a node under `stmts` binds (`name`, `as`, alias, loop name, result name), a shape's
+    own name apart, for scan_reference_rule (_run_fact)."""
+    bound = set()
+
+    def collect_bound(node):
         if node is None or isinstance(node, (str, int, float, bool)):
             return
         if isinstance(node, (list, tuple)):
             for c in node:
-                collect(c)
+                collect_bound(c)
             return
         if not is_dataclass(node):
             return
-        if type(node).__name__ == 'ShapeDecl':
-            n = str(getattr(node, 'name', '') or '')
-            if n:
-                names.add(n)
+        kind = type(node).__name__
+        if kind != 'ShapeDecl':
+            for attr in ('name', 'as_name', 'alias', 'var', 'result_name'):
+                v = getattr(node, attr, None)
+                if isinstance(v, str) and v:
+                    bound.add(v)
         for f in fields(node):
-            collect(getattr(node, f.name, None))
+            collect_bound(getattr(node, f.name, None))
 
-    collect(program)
-    return names
+    collect_bound(stmts)
+    return bound
 
 
 def scan_reference_rule(program):
@@ -5037,27 +5185,17 @@ def scan_reference_rule(program):
     # A name that is BOUND to a value is a variable, and a variable wins. Collected first and
     # from the whole program, because a refusal that fires on a legitimate `customer.email` is
     # the same false statement pointing the other way, and harder to catch: it looks like care.
+    # The program node itself (collect_bound(program) visited it), then its statements by run.
     bound = set()
-
-    def collect_bound(node):
-        if node is None or isinstance(node, (str, int, float, bool)):
-            return
-        if isinstance(node, (list, tuple)):
-            for c in node:
-                collect_bound(c)
-            return
-        if not is_dataclass(node):
-            return
-        kind = type(node).__name__
-        if kind != 'ShapeDecl':
-            for attr in ('name', 'as_name', 'alias', 'var', 'result_name'):
-                v = getattr(node, attr, None)
-                if isinstance(v, str) and v:
-                    bound.add(v)
-        for f in fields(node):
-            collect_bound(getattr(node, f.name, None))
-
-    collect_bound(program)
+    if is_dataclass(program):
+        for attr in ('name', 'as_name', 'alias', 'var', 'result_name'):
+            v = getattr(program, attr, None)
+            if isinstance(v, str) and v:
+                bound.add(v)
+        for f in fields(program):
+            if f.name != 'statements':
+                bound |= _fact_bound_names([getattr(program, f.name, None)])
+    bound |= _run_fact(program, _fact_bound_names)
 
     def walk(node, pos='top', inside=frozenset()):
         if node is None or isinstance(node, (str, int, float, bool)):
@@ -5240,10 +5378,8 @@ def scan_task_param_undeclared_shape(program):
 _TABLE_VALUE_SLOTS = {'Assignment': 'value', 'ShowStmt': 'value'}
 
 
-def scan_table_as_value(program):
-    """A table reference in a value position is a category error, not a missing variable."""
-    errors = []
-    stmts = getattr(program, 'statements', None) or []
+def _split_table_as_value_collect(stmts):
+    """What `scan_table_as_value` gathers from `stmts` before it judges (see _SPLIT_SCANS)."""
     connections = set()
 
     def collect(node):
@@ -5261,6 +5397,15 @@ def scan_table_as_value(program):
                 connections.add(str(n))
         for f in fields(node):
             collect(getattr(node, f.name, None))
+
+    for s in stmts:
+        collect(s)
+    return connections
+
+
+def _split_table_as_value_judge(stmts, connections):
+    """`scan_table_as_value` over `stmts`, judged against `connections` gathered from the whole program."""
+    errors = []
 
     def walk(node):
         if node is None or isinstance(node, (str, int, float, bool)):
@@ -5293,29 +5438,18 @@ def scan_table_as_value(program):
             walk(getattr(node, f.name, None))
 
     for s in stmts:
-        collect(s)
-    for s in stmts:
         walk(s)
     return errors
 
 
-def scan_undeclared_maps(program):
-    """A `flow`, `walk`, `check flow` or `grab stage` must name a map that is declared.
+def scan_table_as_value(program):
+    """A table reference in a value position is a category error, not a missing variable."""
+    stmts = getattr(program, 'statements', None) or []
+    return _split_table_as_value_judge(stmts, _split_table_as_value_collect(stmts))
 
-    WHOLLY STATIC, WHICH IS WHY IT BELONGS HERE. A map is declared in the same file that drives
-    it -- `map paydata ... map: done` -- so whether the name exists is knowable before anything
-    runs. It was not being asked: `flow m.stage` checked clean and then refused at run, on a
-    program with no database in it, which is the same check-says-nothing-run-refuses split this
-    pass exists to close.
 
-    ALL FOUR CONSUMERS, not the two that were reported. `flow` and `walk` share MAP_STAGE_PATH in
-    the grammar and were the two named, but `check flow` and `grab stage` take a map name by the
-    same route and had the same silence. A fix applied to the two that were noticed would have
-    left the family half-done, which is how this class regrows one member at a time.
-    """
-    MAP_USERS = {'FlowStmt': 'flow', 'WalkStmt': 'walk',
-                 'CheckFlowStmt': 'check flow', 'GrabStageStmt': 'grab stage'}
-    errors = []
+def _split_undeclared_maps_collect(stmts):
+    """What `scan_undeclared_maps` gathers from `stmts` before it judges (see _SPLIT_SCANS)."""
     declared = set()
 
     def collect(node):
@@ -5338,6 +5472,17 @@ def scan_undeclared_maps(program):
                 declared.add(n)
         for f in fields(node):
             collect(getattr(node, f.name, None))
+
+    for s in stmts:
+        collect(s)
+    return declared
+
+
+def _split_undeclared_maps_judge(stmts, declared):
+    """`scan_undeclared_maps` over `stmts`, judged against `declared` gathered from the whole program."""
+    MAP_USERS = {'FlowStmt': 'flow', 'WalkStmt': 'walk',
+                 'CheckFlowStmt': 'check flow', 'GrabStageStmt': 'grab stage'}
+    errors = []
 
     def walk(node):
         if node is None or isinstance(node, (str, int, float, bool)):
@@ -5364,12 +5509,27 @@ def scan_undeclared_maps(program):
         for f in fields(node):
             walk(getattr(node, f.name, None))
 
-    stmts = getattr(program, 'statements', None) or []
-    for s in stmts:
-        collect(s)
     for s in stmts:
         walk(s)
     return errors
+
+
+def scan_undeclared_maps(program):
+    """A `flow`, `walk`, `check flow` or `grab stage` must name a map that is declared.
+
+    WHOLLY STATIC, WHICH IS WHY IT BELONGS HERE. A map is declared in the same file that drives
+    it -- `map paydata ... map: done` -- so whether the name exists is knowable before anything
+    runs. It was not being asked: `flow m.stage` checked clean and then refused at run, on a
+    program with no database in it, which is the same check-says-nothing-run-refuses split this
+    pass exists to close.
+
+    ALL FOUR CONSUMERS, not the two that were reported. `flow` and `walk` share MAP_STAGE_PATH in
+    the grammar and were the two named, but `check flow` and `grab stage` take a map name by the
+    same route and had the same silence. A fix applied to the two that were noticed would have
+    left the family half-done, which is how this class regrows one member at a time.
+    """
+    stmts = getattr(program, 'statements', None) or []
+    return _split_undeclared_maps_judge(stmts, _split_undeclared_maps_collect(stmts))
 
 
 def scan_regulated_field_needs_type(program):
@@ -5992,25 +6152,13 @@ _SET_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 _ROUTE_PARAM_SEG = re.compile(r'^\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}$')
 
 
-def scan_interpolation_never_set(program):
-    """A `{{ name }}` that NOTHING in the program sets: a warning at check, never an error
-    (T1-UNSET-INTERPOLATION-RENDERS-EMPTY, RULED by Ron 2026-11-08, handoff section 4).
-
-    At run an unset `{{ x }}` renders empty, because a value nothing set on this run is often a
-    legitimate optional: set in one branch, or by an earlier request. A name that nothing in the
-    whole program ever sets is almost always a typo (`{{ membr.name }}`) or a forgotten fetch, and
-    it is visible here without a request, so it is warned here. The scan reads the program as run,
-    with its includes and journey in it, and the fragments its renders include.
-
-    "Sets" is read wide, so a correct program is not warned: a name written anywhere in the program
-    other than as a value being read (an assignment, an `as` capture, a `find` target, a loop or view
-    loop name, a `take`, a shape field a request binds) counts as set, wherever it is, in any branch.
-    A name read from the session is cross-scope and is never warned: a variable persists on the
-    session (ruled 2026-11-08), so a name another page of the same application sets reaches this
-    one that way (`_names_set_on_other_pages`), and `session.x` itself is bound by the runtime. The
-    scope knowledge is still imperfect, which is why this warns and never blocks."""
+def _split_interpolation_never_set_gather(program, stmts):
+    """What `scan_interpolation_never_set` gathers from `stmts`: the `{{ }}` reads in order, the names
+    set, and whether a render among them found its includes from the checked page's own file (so
+    what it gathered belongs to that page alone, see _SPLIT_SCANS)."""
     candidates = []     # (root, expr, line, prefix)
-    set_names = set(_RUNTIME_BOUND_ROOTS)
+    set_names = set()
+    page_file = [False]
 
     def _where(text, pos, base_line, origin, anchor_line):
         if origin is not None:
@@ -6080,6 +6228,8 @@ def scan_interpolation_never_set(program):
         if kind == 'ShowBlock':
             _html = getattr(node, 'html', '') or ''
             scan_template(_html, _render_line_of(node))
+            if not getattr(getattr(node, 'line', None), 'file', None):
+                page_file[0] = True     # its includes are found from the checked page's own file
             _file, _root = _render_include_place(program, node)
             for _content, _origin, _anchor in _iter_render_includes(_html, _file, _root,
                                                                     _render_line_of(node), set()):
@@ -6088,9 +6238,13 @@ def scan_interpolation_never_set(program):
             if f.name not in ('line', 'html'):
                 walk(getattr(node, f.name, None), line)
 
-    for st in (getattr(program, 'statements', None) or []):
+    for st in stmts:
         walk(st, None)
+    return candidates, set_names, page_file[0]
 
+
+def _split_interpolation_never_set_decide(program, candidates, set_names):
+    """`scan_interpolation_never_set`'s findings from everything it gathered over the whole program."""
     import difflib
     warnings, seen = [], set()
     # Read the other pages only when this page leaves something unset: most pages set what they show.
@@ -6110,6 +6264,29 @@ def scan_interpolation_never_set(program):
             what = f"`{{{{ {expr} }}}}` reads `{root}`, and nothing in this application sets it, so it renders empty."
         warnings.append(CompileWarning(pfx + what + " " + fix, line=line, code="interpolation_never_set"))
     return warnings
+
+
+def scan_interpolation_never_set(program):
+    """A `{{ name }}` that NOTHING in the program sets: a warning at check, never an error
+    (T1-UNSET-INTERPOLATION-RENDERS-EMPTY, RULED by Ron 2026-11-08, handoff section 4).
+
+    At run an unset `{{ x }}` renders empty, because a value nothing set on this run is often a
+    legitimate optional: set in one branch, or by an earlier request. A name that nothing in the
+    whole program ever sets is almost always a typo (`{{ membr.name }}`) or a forgotten fetch, and
+    it is visible here without a request, so it is warned here. The scan reads the program as run,
+    with its includes and journey in it, and the fragments its renders include.
+
+    "Sets" is read wide, so a correct program is not warned: a name written anywhere in the program
+    other than as a value being read (an assignment, an `as` capture, a `find` target, a loop or view
+    loop name, a `take`, a shape field a request binds) counts as set, wherever it is, in any branch.
+    A name read from the session is cross-scope and is never warned: a variable persists on the
+    session (ruled 2026-11-08), so a name another page of the same application sets reaches this
+    one that way (`_names_set_on_other_pages`), and `session.x` itself is bound by the runtime. The
+    scope knowledge is still imperfect, which is why this warns and never blocks."""
+    candidates, set_names, _ = _split_interpolation_never_set_gather(
+        program, getattr(program, 'statements', None) or [])
+    return _split_interpolation_never_set_decide(program, candidates,
+                                                 set(_RUNTIME_BOUND_ROOTS) | set_names)
 
 
 # A view-loop opener anywhere in a template, line-anchored or not: its loop name is set for the
@@ -6367,11 +6544,8 @@ def _webhook_is_browser_facing(node):
     return found[0]
 
 
-@_pass_fact
-def _webhook_inbound_handlers(program):
-    """Every WEBHOOK-shaped inbound payload handler, each as (node, has_require_role, verify_or_None).
-    Browser-facing handlers (they render or redirect -- a person's form, CSRF-guarded) are excluded,
-    because a signature is the wrong control for them; see _webhook_is_browser_facing."""
+def _fact_webhook_inbound_handlers(stmts):
+    """What `_webhook_inbound_handlers` lists, from `stmts`, in walk order (_run_fact)."""
     out = []
 
     def contains_role(node):
@@ -6405,8 +6579,16 @@ def _webhook_inbound_handlers(program):
         for f in fields(node):
             walk(getattr(node, f.name, None))
 
-    walk(getattr(program, 'statements', None) or [])
+    walk(stmts)
     return out
+
+
+@_pass_fact
+def _webhook_inbound_handlers(program):
+    """Every WEBHOOK-shaped inbound payload handler, each as (node, has_require_role, verify_or_None).
+    Browser-facing handlers (they render or redirect -- a person's form, CSRF-guarded) are excluded,
+    because a signature is the wrong control for them; see _webhook_is_browser_facing."""
+    return _run_fact(program, _fact_webhook_inbound_handlers, merge='concat')
 
 
 def _handler_is_auth_boundary(node):
@@ -6837,24 +7019,7 @@ def resolve_declared_col_types(program):
     `text.long` misuse (see scan_text_long_query_misuse) can be refused at `mio check`, before
     any table is ever connected to.
     """
-    from mohio_ast import ShapeDecl as _SD
-
-    def _walk(n, out):
-        if n is None or isinstance(n, (str, int, float, bool)):
-            return
-        if isinstance(n, (list, tuple)):
-            for c in n:
-                _walk(c, out)
-            return
-        if not is_dataclass(n):
-            return
-        if isinstance(n, _SD):
-            out.append(n)
-        for f in fields(n):
-            _walk(getattr(n, f.name, None), out)
-
-    shapes = []
-    _walk(getattr(program, 'statements', None) or [], shapes)
+    shapes = _shape_decls(program)
 
     col_types = {}
     for sd in shapes:
@@ -7301,8 +7466,20 @@ def _all_nodes(root):
     The scanners only read the tree (the one rewrite, resolve_condition_words, runs with rewrite off
     here), so the list is the walk. Any other root is walked as before."""
     kept = getattr(_KEPT_NODES_TLS, 'kept', None)
-    if kept is not None and kept[0] is root:
-        return iter(kept[1])
+    if kept is not None:
+        if kept[0] is root:
+            return iter(kept[1])
+        # A node or a list inside the program is walked as the stretch of the program's own list that
+        # its walk filled (_walk_nodes_with_spans): the same nodes, in the same order (WALK-SPANS, 2026-12-07).
+        span = kept[2].get(id(root)) if len(kept) > 2 else None
+        if span is not None and span[0] is root:
+            got = kept[1][span[1]:span[2]]
+            if _WALK_SPANS_VERIFY:
+                fresh = list(_walk_nodes(root))
+                if len(fresh) != len(got) or any(a is not b for a, b in zip(fresh, got)):
+                    raise AssertionError(f"_all_nodes: the kept stretch for a {type(root).__name__} differs "
+                                         f"from its own walk ({len(got)} vs {len(fresh)} nodes)")
+            return iter(got)
     # A run of one file's statements, scanned on its own by the shared-segment cache (_scan_by_segment),
     # is listed once too, the first time a scanner walks it, for every scanner after.
     runs = getattr(_KEPT_NODES_TLS, 'runs', None)
@@ -7329,6 +7506,40 @@ def _walk_nodes(root):
         yield n
         for f in fields(n):
             stack.append(getattr(n, f.name, None))
+
+
+_SPAN_END = object()
+_WALK_SPANS_VERIFY = __import__('os').environ.get('MOHIO_WALK_SPANS_VERIFY') == '1'
+
+
+def _walk_nodes_with_spans(root):
+    """(nodes, spans): the nodes _walk_nodes(root) yields, in its order, and for every node and list
+    under root, where its own walk sits in that list. The walk pops the last thing pushed, so all of a
+    node's or a list's walk comes out before anything pushed earlier: it is one unbroken stretch,
+    nodes[start:end], equal to _walk_nodes of that node or list. spans holds the object, so its id is
+    never reused while the list is kept."""
+    out, spans = [], {}
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        if n is None or isinstance(n, (str, int, float, bool)):
+            continue
+        if type(n) is tuple and len(n) == 3 and n[0] is _SPAN_END:
+            o, start = n[1], n[2]
+            if id(o) not in spans:
+                spans[id(o)] = (o, start, len(out))
+            continue
+        if isinstance(n, (list, tuple)):
+            stack.append((_SPAN_END, n, len(out)))
+            stack.extend(n)
+            continue
+        if not is_dataclass(n):
+            continue
+        stack.append((_SPAN_END, n, len(out)))
+        out.append(n)
+        for f in fields(n):
+            stack.append(getattr(n, f.name, None))
+    return out, spans
 
 
 _STATEMENT_LISTS = ('body', 'statements', 'else_body', 'otherwise_body', 'then_body')
@@ -7780,29 +7991,15 @@ def _classified_field_names(program):
     name across the program (the runtime resolver's own rule), so a name is enough to know a value
     is protected wherever that name is written."""
     out = {}
-
-    def walk(node):
-        if node is None or isinstance(node, (str, int, float, bool)):
-            return
-        if isinstance(node, (list, tuple)):
-            for c in node:
-                walk(c)
-            return
-        if not is_dataclass(node):
-            return
-        if type(node).__name__ == 'ShapeDecl':
-            for fld in (node.every_field() if hasattr(node, 'every_field')
-                        else (getattr(node, 'fields', None) or [])):
-                for m in (getattr(fld, 'modifiers', None) or []):
-                    if str(getattr(m, 'modifier_type', '') or '') != 'tag':
-                        continue
-                    for part in [x.strip().lower() for x in str(getattr(m, 'value', '') or '').split(',')]:
-                        if part in ENFORCED_CLASSIFIERS and getattr(fld, 'name', None):
-                            out.setdefault(str(fld.name), part)
-        for f in fields(node):
-            walk(getattr(node, f.name, None))
-
-    walk(program)
+    for node in _shape_decls(program):
+        for fld in (node.every_field() if hasattr(node, 'every_field')
+                    else (getattr(node, 'fields', None) or [])):
+            for m in (getattr(fld, 'modifiers', None) or []):
+                if str(getattr(m, 'modifier_type', '') or '') != 'tag':
+                    continue
+                for part in [x.strip().lower() for x in str(getattr(m, 'value', '') or '').split(',')]:
+                    if part in ENFORCED_CLASSIFIERS and getattr(fld, 'name', None):
+                        out.setdefault(str(fld.name), part)
     return out
 
 
@@ -8056,6 +8253,23 @@ class _ReachingAssignments:
 
 
 def _protected_value_tracker(program, tagged, sector=None):
+    """Built once per scan run for a program and the same tagged names and sector rules, and handed to
+    both scans that ask (TRACKER-ONCE, 2026-12-07): it is a function of those three alone, and both
+    scans only read what it returns. A different `tagged` or `sector` builds its own."""
+    facts = getattr(_KEPT_NODES_TLS, 'facts', None)
+    if facts is None or facts.get(None) == 'off':
+        return _protected_value_tracker_build(program, tagged, sector)
+    sec = dict(sector or {})
+    tg = tagged if isinstance(tagged, dict) else dict(tagged)
+    hit = facts.get(('_protected_value_tracker', id(program)))
+    if hit is not None and hit[0] is program and hit[1] == tg and hit[2] == sec:
+        return hit[3]
+    got = _protected_value_tracker_build(program, tagged, sector)
+    facts[('_protected_value_tracker', id(program))] = (program, dict(tg), sec, got)
+    return got
+
+
+def _protected_value_tracker_build(program, tagged, sector=None):
     """Follow protected data through a program, for the scans that refuse it leaving or landing
     where it should not: every node, and `prot(expr)` answering (what, class) when `expr` carries
     a [phi]/[pci]/[pii] value, a value derived from one, or a record holding one, else None. Shared
@@ -8348,32 +8562,18 @@ def _table_tagged_fields(program):
     TABLE it belongs to (a write lands in one table's column, so its own tag is what counts), and
     {table: {field: declared type}} beside it."""
     out, types = {}, {}
-
-    def walk(node):
-        if node is None or isinstance(node, (str, int, float, bool)):
-            return
-        if isinstance(node, (list, tuple)):
-            for c in node:
-                walk(c)
-            return
-        if not is_dataclass(node):
-            return
-        if type(node).__name__ == 'ShapeDecl':
-            for tname, t in (getattr(node, 'tables', None) or {}).items():
-                tags = out.setdefault(str(tname), {})
-                for fld in (getattr(t, 'fields', None) or []):
-                    if getattr(fld, 'type_name', None):
-                        types.setdefault(str(tname), {})[str(fld.name)] = str(fld.type_name)
-                    for m in (getattr(fld, 'modifiers', None) or []):
-                        if str(getattr(m, 'modifier_type', '') or '') != 'tag':
-                            continue
-                        for part in [x.strip().lower() for x in str(getattr(m, 'value', '') or '').split(',')]:
-                            if part in ENFORCED_CLASSIFIERS:
-                                tags.setdefault(str(fld.name), part)
-        for f in fields(node):
-            walk(getattr(node, f.name, None))
-
-    walk(program)
+    for node in _shape_decls(program):
+        for tname, t in (getattr(node, 'tables', None) or {}).items():
+            tags = out.setdefault(str(tname), {})
+            for fld in (getattr(t, 'fields', None) or []):
+                if getattr(fld, 'type_name', None):
+                    types.setdefault(str(tname), {})[str(fld.name)] = str(fld.type_name)
+                for m in (getattr(fld, 'modifiers', None) or []):
+                    if str(getattr(m, 'modifier_type', '') or '') != 'tag':
+                        continue
+                    for part in [x.strip().lower() for x in str(getattr(m, 'value', '') or '').split(',')]:
+                        if part in ENFORCED_CLASSIFIERS:
+                            tags.setdefault(str(fld.name), part)
     return out, types
 
 
@@ -9386,6 +9586,11 @@ _PASSWORD_NAME = re.compile(r'(^|_)(password|passwd|passphrase|passcode|pwd)(_|$
 
 
 def _dataclass_nodes(root):
+    """The same walk as _walk_nodes, so inside a scan run it reads the program's kept list (_all_nodes)."""
+    return _all_nodes(root)
+
+
+def _dataclass_nodes_walk(root):
     stack = [root]
     while stack:
         n = stack.pop()
@@ -9653,6 +9858,27 @@ _COLUMN_TEACH = (
     "        require role \"admin\"")
 
 
+def _fact_task_decls(stmts):
+    """{task name: its TaskDecl} for every task under `stmts`, the first of two of one name kept, for
+    scan_grant_role_client_source (_run_fact)."""
+    tasks = {}
+    stack = [stmts]
+    while stack:
+        n = stack.pop()
+        if n is None or isinstance(n, (str, int, float, bool)):
+            continue
+        if isinstance(n, (list, tuple)):
+            stack.extend(n)
+            continue
+        if not is_dataclass(n):
+            continue
+        if type(n).__name__ == 'TaskDecl' and getattr(n, 'name', None):
+            tasks[str(n.name)] = n
+        for f in fields(n):
+            stack.append(getattr(n, f.name, None))
+    return tasks
+
+
 def scan_grant_role_client_source(program):
     """A role granted from a value the client sent refuses at check (RULED by Ron 2026-10-08, an
     ERROR everywhere, with or without a sector; extended by the M6-SEC-012 sweep to follow the value).
@@ -9687,7 +9913,9 @@ def scan_grant_role_client_source(program):
             for f in fields(n):
                 stack.append(getattr(n, f.name, None))
 
-    tasks = {str(n.name): n for n in nodes(stmts) if type(n).__name__ == 'TaskDecl' and getattr(n, 'name', None)}
+    # Walked from the end (a stack), so the first of two tasks of one name is the one kept: merged
+    # run by run, the first wins (_run_fact).
+    tasks = _run_fact(program, _fact_task_decls, merge='first', ordered=False)
 
     def roots(expr):
         """Every name an expression reads, as the first part of each name it mentions -- including a
@@ -10304,6 +10532,41 @@ def scan_handler_reads_file_level_name(program):
     return errors
 
 
+def _fact_names_written(stmts):
+    """Every name `stmts` writes anywhere, for scan_handler_reads_undeclared_request_field (_run_fact)."""
+    written = set()
+
+    def collect(node):
+        if node is None or isinstance(node, (int, float, bool)):
+            return
+        if isinstance(node, str):
+            if node.startswith('/') and '{{' in node:
+                for _seg in node.split('/'):
+                    _pm = _ROUTE_PARAM_SEG.match(_seg.strip())
+                    if _pm:
+                        written.add(_pm.group(1))
+            elif _SET_NAME.match(node):
+                written.add(node)
+            return
+        if isinstance(node, (list, tuple)):
+            for c in node:
+                collect(c)
+            return
+        if isinstance(node, dict):
+            for k, c in node.items():
+                collect(k)
+                collect(c)
+            return
+        if not is_dataclass(node) or type(node).__name__ in ('DottedName', 'Literal'):
+            return
+        for f in fields(node):
+            if f.name not in ('line', 'col', 'html'):
+                collect(getattr(node, f.name, None))
+
+    collect(stmts)
+    return written
+
+
 def scan_handler_reads_undeclared_request_field(program):
     """A handler that reads a name its shape does not declare and nothing else sets (0z36, RULED by Ron
     2026-12-02). A request field the shape does not declare is never bound: a GET query parameter is
@@ -10334,36 +10597,8 @@ def scan_handler_reads_undeclared_request_field(program):
     if not handlers:
         return []
 
-    written = set(_RUNTIME_BOUND_ROOTS) | set(_NOT_A_VARIABLE_READ)
-
-    def collect(node):
-        if node is None or isinstance(node, (int, float, bool)):
-            return
-        if isinstance(node, str):
-            if node.startswith('/') and '{{' in node:
-                for _seg in node.split('/'):
-                    _pm = _ROUTE_PARAM_SEG.match(_seg.strip())
-                    if _pm:
-                        written.add(_pm.group(1))
-            elif _SET_NAME.match(node):
-                written.add(node)
-            return
-        if isinstance(node, (list, tuple)):
-            for c in node:
-                collect(c)
-            return
-        if isinstance(node, dict):
-            for k, c in node.items():
-                collect(k)
-                collect(c)
-            return
-        if not is_dataclass(node) or type(node).__name__ in ('DottedName', 'Literal'):
-            return
-        for f in fields(node):
-            if f.name not in ('line', 'col', 'html'):
-                collect(getattr(node, f.name, None))
-
-    collect(getattr(program, 'statements', None) or [])
+    written = (set(_RUNTIME_BOUND_ROOTS) | set(_NOT_A_VARIABLE_READ)
+               | _run_fact(program, _fact_names_written))
 
     reads = []     # (name, line, shape)
 
@@ -12087,6 +12322,31 @@ def _regulated_sector_as_written(nodes):
     return None
 
 
+def _authority_refusal_before_effect(body):
+    """For an idempotent route body: `(status, line)` of the first `give back [401]`/`[403]` that
+    stands BEFORE the first write or outside call, else None (R71 #1,
+    `T1-IDEMPOTENT-CUSTOM-AUTHORITY-REPLAY`).
+
+    A repeat with the same key is answered from the kept success, which never runs the body, so a
+    body-level authority gate (401/403) in front of the write is skipped on the repeat: authority
+    that changed since the first delivery (a revoked grant, a maker-checker turned) is not re-tested.
+    A LEADING `require` runs on every delivery, the repeat included, so the fix is to hoist it there.
+    Line order is the body's written order; a strict `<` means a post-write refusal (error handling)
+    is not flagged, and an unknown line (0) is never flagged."""
+    _EFFECT = _CHANGE_NODES + ('MiohttpStmt', 'MiomailStmt', 'MioconnectCall', 'ServiceCallStmt')
+    effect_lines = [getattr(n, 'line', 0) or 0 for n in _all_nodes(body)
+                    if type(n).__name__ in _EFFECT]
+    effect_lines = [ln for ln in effect_lines if ln]
+    if not effect_lines:
+        return None            # no write or outside call: nothing a skipped gate would be gating
+    first_effect = min(effect_lines)
+    auth = [(getattr(n, 'status', None), getattr(n, 'line', 0) or 0)
+            for n in _all_nodes(body)
+            if type(n).__name__ == 'GiveBackStmt' and getattr(n, 'status', None) in (401, 403)]
+    before = sorted((s, ln) for (s, ln) in auth if ln and ln < first_effect)
+    return before[0] if before else None
+
+
 def scan_route_idempotency(program):
     """`once per request.header "X" (keep for N)?` (T1-ROUTE-IDEMPOTENCY, RULED by Ron 2026-10-22).
 
@@ -12141,6 +12401,13 @@ def scan_route_idempotency(program):
             errors.append(CompileError(f"Line {line}: " f"`once per` reads its key from a request header, and `{shown}` is not one. A key the "
                 f"caller sends in the body would make the body the thing that names the request.", line=line, hint=f"Read the header the caller sends:\n    {fix}", code="idempotent_route"))
             continue
+        # R71 #1: a body-level authority gate ([401]/[403]) before the first write is skipped when a
+        # repeat is answered from the kept success. DOWNGRADED to a check-time WARNING for 6.0.5.9
+        # (Ron, 2026-12-18): a hard refusal false-refused legitimate routes whose in-body [403] is not
+        # authority (maker-checker, already-decided), and the real fix is the guarded replay re-run in
+        # the next patch tag. The warning is emitted by scan_idempotent_authority_replay_warning (a
+        # WARNING_SCAN), so it stands as a warning in every sector profile; the detector
+        # `_authority_refusal_before_effect` is shared.
         if not drivers:
             errors.append(CompileError(f"Line {line}: " "`once per` keeps each answer in the database, and this program connects none, so "
                 "a repeated request would find nothing to answer from.", line=line, hint="Connect one, for example:\n    connect db as sqlite from env.DATABASE_URL", code="idempotent_route"))
@@ -12164,6 +12431,47 @@ def scan_route_idempotency(program):
             errors.append(CompileError(f"Line {line}: " f"under `sector: {regulated}` an idempotent route says how long it keeps each answer, "
                 f"because how long a record is kept is a thing an audit asks.", line=line, hint=f"Add `keep for` to the line:\n    {fix} keep for 24 hours", code="idempotent_route"))
     return errors
+
+
+def scan_idempotent_authority_replay_warning(program):
+    """R71 #1, a check-time WARNING (Ron, 2026-12-18; was a hard refusal before, downgraded for
+    6.0.5.9). An author-declared `once per` route whose body refuses with [401]/[403] BEFORE its first
+    write or outside call: on a replay (same key) the kept success is served without running the body, so
+    that in-body authority check is skipped for the length of the replay window. A WARNING, not a refusal,
+    because the body [403] may be legitimate business state (maker-checker, already-decided) that the
+    replay should NOT re-refuse; the real fix is the guarded replay re-run landing in the next patch tag.
+    Scoped to author-declared `once per` (a sector-automatic route is not flagged). It is a warning in
+    every sector profile. The boundary detector `_authority_refusal_before_effect` is shared with
+    scan_route_idempotency."""
+    warnings = []
+    for n in _all_nodes(program):
+        if type(n).__name__ != 'NewBlock':
+            continue
+        body = getattr(n, 'body', None) or []
+        decl = next((b for b in body if type(b).__name__ == 'IdempotentDecl'), None)
+        if decl is None:
+            continue
+        auth = _authority_refusal_before_effect(body)
+        if auth is None:
+            continue
+        st, gb_line = auth
+        line = getattr(decl, 'line', 0) or 0
+        warnings.append(CompileError(
+            "Line %d: this `once per` route refuses with [%d] (line %d) in its body before it writes or "
+            "calls out. A repeat with the same key is answered from the kept success without running the "
+            "body, so that [%d] check is skipped for the length of the replay window (`keep for`, 24 hours "
+            "by default): authority that changed since the first delivery is not re-tested on the replay."
+            % (line, st, gb_line, st),
+            line=line,
+            hint=("The guarded replay re-run that re-tests authority on every replay lands in the next "
+                  "patch tag. Until then, if this [%d] is an AUTHORITY check (role, permission, session, "
+                  "principal), hoist it to a leading `require`, which runs on every delivery including the "
+                  "replay:\n    listen for sh.Pay at /pay\n        require role \"payer\"\n"
+                  "        once per request.header \"Idempotency-Key\"\n        ...\n    listen: done\n"
+                  "If it is a business-state check (already-acted, ownership), the replay serving the kept "
+                  "success is correct and no change is needed." % st),
+            code="idempotent_authority_replay"))
+    return warnings
 
 
 # ── SECTOR-AUTOMATIC IDEMPOTENCY (BRIEF sector-idempotency-and-diagnostics, Part A, RULED by Ron 2026-10-24) ──
@@ -13975,14 +14283,8 @@ def scan_check_with_no_branches(program):
     return warnings
 
 
-def scan_returning_call_without_capture(program):
-    """A call to a task that declares a return type, with nothing capturing the result.
-
-    The compiler already refuses the opposite mistake -- asking a task for a value it does not
-    produce -- so this is the missing half of a pair rather than a new idea.
-    """
-    warnings = []
-    stmts = getattr(program, 'statements', None) or []
+def _split_returning_call_without_capture_collect(stmts):
+    """What `scan_returning_call_without_capture` gathers from `stmts` before it judges (see _SPLIT_SCANS)."""
     returns = {}
 
     def collect(node):
@@ -14001,6 +14303,15 @@ def scan_returning_call_without_capture(program):
                 returns[nm] = str(rt)
         for f in fields(node):
             collect(getattr(node, f.name, None))
+
+    for st in stmts:
+        collect(st)
+    return returns
+
+
+def _split_returning_call_without_capture_judge(stmts, returns):
+    """`scan_returning_call_without_capture` over `stmts`, judged against `returns` gathered from the whole program."""
+    warnings = []
 
     def walk(node):
         if node is None or isinstance(node, (str, int, float, bool)):
@@ -14029,10 +14340,18 @@ def scan_returning_call_without_capture(program):
             walk(getattr(node, f.name, None))
 
     for st in stmts:
-        collect(st)
-    for st in stmts:
         walk(st)
     return warnings
+
+
+def scan_returning_call_without_capture(program):
+    """A call to a task that declares a return type, with nothing capturing the result.
+
+    The compiler already refuses the opposite mistake -- asking a task for a value it does not
+    produce -- so this is the missing half of a pair rather than a new idea.
+    """
+    stmts = getattr(program, 'statements', None) or []
+    return _split_returning_call_without_capture_judge(stmts, _split_returning_call_without_capture_collect(stmts))
 
 
 _WRITE_NODES = {'SaveBlock', 'SaveOrUpdateBlock', 'SaveAllBlock', 'UpdateBlock',
@@ -14341,7 +14660,7 @@ def resolve_loose_unique(program):
 
     # shape name -> {loose unique field name: line}
     loose_unique = {}
-    for st in _collect(('ShapeDecl',)):
+    for st in _shape_decls(program):
         for fld in (getattr(st, 'fields', None) or []):   # LOOSE fields only, never table-owned
             if any(getattr(m, 'modifier_type', '') == 'unique'
                    for m in (getattr(fld, 'modifiers', None) or [])):
@@ -14702,30 +15021,17 @@ def _sealed_and_encrypted(program):
 
     sealed, loose = {}, set()
 
-    def _walk(n):
-        if n is None or isinstance(n, (str, int, float, bool)):
-            return
-        if isinstance(n, (list, tuple)):
-            for c in n:
-                _walk(c)
-            return
-        if not is_dataclass(n):
-            return
-        if type(n).__name__ == 'ShapeDecl':
-            zone = bool(getattr(n, 'zone_tag', None))
-            for f in (getattr(n, 'fields', None) or []):
-                if zone or _seals(f):
+    for n in _shape_decls(program):
+        zone = bool(getattr(n, 'zone_tag', None))
+        for f in (getattr(n, 'fields', None) or []):
+            if zone or _seals(f):
+                loose.add(str(getattr(f, 'name', '')))
+        for tname, tbl in (getattr(n, 'tables', None) or {}).items():
+            for f in (getattr(tbl, 'fields', None) or []):
+                if zone:
                     loose.add(str(getattr(f, 'name', '')))
-            for tname, tbl in (getattr(n, 'tables', None) or {}).items():
-                for f in (getattr(tbl, 'fields', None) or []):
-                    if zone:
-                        loose.add(str(getattr(f, 'name', '')))
-                    if _seals(f):
-                        sealed.setdefault(str(tname), set()).add(str(getattr(f, 'name', '')))
-        for f in fields(n):
-            _walk(getattr(n, f.name, None))
-
-    _walk(getattr(program, 'statements', None) or [])
+                if _seals(f):
+                    sealed.setdefault(str(tname), set()).add(str(getattr(f, 'name', '')))
     return sealed, loose
 
 
@@ -15305,6 +15611,7 @@ WARNING_SCANS = (
     scan_transaction_onfailure_success,
     scan_webhook_unverified_warning,
     scan_webhook_freshness_absent,
+    scan_idempotent_authority_replay_warning,
 )
 
 
@@ -15412,6 +15719,7 @@ _SCANNER_CLASS = {
     'scan_regulated_field_needs_type': 'CONTEXT', 'scan_release_never_held': 'CONTEXT',
     'scan_render_interpolation_unresolvable': 'CONTEXT', 'scan_returning_call_without_capture': 'CONTEXT',
     'scan_route_idempotency': 'CONTEXT', 'scan_same_path_two_classes_refused': 'CONTEXT',
+    'scan_idempotent_authority_replay_warning': 'CONTEXT',
     'scan_same_path_two_classes_warning': 'CONTEXT', 'scan_save_from_record_undeclared': 'CONTEXT',
     'scan_sector_route_unauthenticated': 'CONTEXT', 'scan_shape_field_assign': 'CONTEXT',
     'scan_shape_may_not_loosen_sector': 'CONTEXT', 'scan_single_read_not_unique': 'CONTEXT',
@@ -15518,12 +15826,322 @@ def _finding_shape(f):
             str(getattr(f, 'hint', '') or ''), str(getattr(f, 'code', '') or ''))
 
 
+# A CONTEXT scanner that gathers names from the whole program and then judges against them, split in
+# two (T1-JOURNEY-WALK-ONCE): what it gathers from a shared run is kept once, and what it judges of a
+# shared run is kept for the exact facts it was judged against, so a journey's 2,000 lines are walked
+# once per check rather than once per page. Each scanner is its two halves, so the whole-program scan
+# (`off`, and what `verify` compares with) runs the same code.
+#   'walk':   collect(stmts) -> facts; judge(stmts, facts) -> findings, in statement order.
+#   'gather': gather(program, stmts) -> (reads, names set, page-only); decide(program, reads, names).
+_SPLIT_SCANS = {
+    'scan_agent_tool_grants': ('walk', '_split_agent_tool_grants'),
+    'scan_undeclared_connectors': ('walk', '_split_undeclared_connectors'),
+    'scan_undeclared_tasks': ('walk', '_split_undeclared_tasks'),
+    'scan_table_as_value': ('walk', '_split_table_as_value'),
+    'scan_undeclared_maps': ('walk', '_split_undeclared_maps'),
+    'scan_returning_call_without_capture': ('walk', '_split_returning_call_without_capture'),
+    'scan_interpolation_never_set': ('gather', '_split_interpolation_never_set'),
+    'scan_executor_branch_deferrals': ('asked', '_split_executor_branch_deferrals'),
+}
+_SPLIT_KEPT = {}
+_SPLIT_DEPS = {}         # what each kept half was built from (mohio_check_cache)
+
+
+def _split_fact_key(facts):
+    """Facts as a key: a set by its members, a mapping by its items (a list value in its order)."""
+    if isinstance(facts, (set, frozenset)):
+        return ('set', frozenset(facts))
+    if isinstance(facts, dict):
+        return ('map', tuple(sorted((k, tuple(v) if isinstance(v, list) else v)
+                                    for k, v in facts.items())))
+    raise TypeError(f"split-scan facts must be a set or a mapping, not {type(facts).__name__}")
+
+
+def _split_kept(mkey, make, keep=lambda got: True):
+    """`make()` once for a shared run, with what it read kept beside it and replayed on reuse."""
+    kept = _SPLIT_KEPT.get(mkey, _SPLIT_KEPT)     # the table itself marks "not kept"
+    if kept is not _SPLIT_KEPT:
+        _check_cache.replay(_SPLIT_DEPS.get(mkey))
+        return kept
+    with _check_cache.maybe_record() as _sdeps:
+        got = make()
+    if keep(got):
+        _SPLIT_KEPT[mkey] = got
+        _SPLIT_DEPS[mkey] = _sdeps
+    return got
+
+
+def _scan_split(scan, program, runs):
+    import copy as _copy
+    name = scan.__name__
+    kind, base = _SPLIT_SCANS[name]
+    g = globals()
+    lines = [tuple(int(getattr(s, 'line', 0) or 0) for s in run[1]) for run in runs]
+    if kind == 'gather':
+        gather, decide = g[base + '_gather'], g[base + '_decide']
+        root = (getattr(program, 'include_origin', None) or (None, None))[1]
+        reads, names = [], set(_RUNTIME_BOUND_ROOTS)
+        for run, ln in zip(runs, lines):
+            sub = _run_program(program, run)
+            if run[0] is None:
+                got = gather(sub, run[1])
+            else:
+                # Gathered from the checked page's own file (a render whose line names none) is that
+                # page's alone, and is gathered again for the next.
+                got = _split_kept(('gather', name, run[0], ln, root),
+                                  lambda: gather(sub, run[1]), keep=lambda got: not got[2])
+            reads.extend(got[0])
+            names |= got[1]
+        return list(decide(program, reads, names))
+    collect, judge = g[base + '_collect'], g[base + '_judge']
+    facts = None
+    for run, ln in zip(runs, lines):
+        got = (collect(run[1]) if run[0] is None else
+               _split_kept(('collect', name, run[0], ln), lambda: collect(run[1])))
+        if facts is None:
+            facts = type(got)()
+        facts.update(got)       # a later declaration of the same name wins, as in one walk
+    if kind == 'asked':
+        return _scan_split_asked(name, judge, runs, lines, frozenset(facts))
+    fkey = _split_fact_key(facts)
+    # A judge that returns a tuple gives its findings in phases (a walk, then a second pass): each
+    # phase is gathered across the runs in turn, as the whole-program scan orders them.
+    phases = []
+    for run, ln in zip(runs, lines):
+        if run[0] is None:
+            got = judge(run[1], facts)
+            got = tuple(list(p) for p in got) if isinstance(got, tuple) else (list(got),)
+        else:
+            kept = _split_kept(('judge', name, run[0], ln, fkey),
+                               lambda: (lambda g: tuple(list(p) for p in g) if isinstance(g, tuple)
+                                        else (list(g),))(judge(run[1], facts)))
+            got = tuple([_copy.copy(f) for f in p] for p in kept)
+        _add_phases(phases, got)
+    return [f for p in phases for f in p]
+
+
+class _AskedFacts:
+    """A split scan's facts, answering `x in facts` and noting each answer it gave. A judge that only
+    asks whether a name is among the facts gives the same findings for any facts that answer its
+    questions the same way, so a shared run's findings are kept with the answers they were made
+    from, not with every fact the page brought."""
+    __slots__ = ('facts', 'asked')
+
+    def __init__(self, facts):
+        self.facts, self.asked = facts, {}
+
+    def __contains__(self, x):
+        got = x in self.facts
+        self.asked[x] = got
+        return got
+
+
+_SPLIT_ASKED = {}        # (scan, run, lines): the answer sets its kept findings were made from
+_SPLIT_ASKED_MAX = 8     # answer sets kept per shared run; past this, a run is judged fresh
+
+
+def _add_phases(phases, got):
+    """Each of a run's phases onto the same phase of the runs before it."""
+    for i, p in enumerate(got):
+        if i == len(phases):
+            phases.append([])
+        phases[i].extend(p)
+
+
+def _phased(got):
+    return tuple(list(p) for p in got) if isinstance(got, tuple) else (list(got),)
+
+
+def _scan_split_asked(name, judge, runs, lines, facts):
+    """The 'asked' split: each shared run's findings are reused on a page whose facts answer every
+    question the run's judge asked the same way (_AskedFacts). Phases gather as in the walk split."""
+    import copy as _copy
+    phases = []
+    for run, ln in zip(runs, lines):
+        if run[0] is None:
+            got = _phased(judge(run[1], _AskedFacts(facts)))
+        else:
+            ik = ('asked', name, run[0], ln)
+            sigs = _SPLIT_ASKED.setdefault(ik, [])
+            sig = next((sg for sg in sigs if all((x in facts) == v for x, v in sg)), None)
+            if sig is not None:
+                mkey = ik + (sig,)
+                _check_cache.replay(_SPLIT_DEPS.get(mkey))
+                kept = _SPLIT_KEPT[mkey]
+            else:
+                rec = _AskedFacts(facts)
+                with _check_cache.maybe_record() as _sdeps:
+                    kept = _phased(judge(run[1], rec))
+                if len(sigs) < _SPLIT_ASKED_MAX:
+                    sig = tuple(rec.asked.items())
+                    sigs.append(sig)
+                    _SPLIT_KEPT[ik + (sig,)] = kept
+                    _SPLIT_DEPS[ik + (sig,)] = _sdeps
+            got = tuple([_copy.copy(f) for f in p] for p in kept)
+        _add_phases(phases, got)
+    return [f for p in phases for f in p]
+
+
+class _NodeAt(tuple):
+    """Where a node sits under a run's statements: its kind, then the list indexes and field names
+    from the top. A kept
+    fact holds this, never the node: every page has its own copy of a shared file's tree, and a check
+    that compares nodes by identity must be handed the node in the page it is checking."""
+    __slots__ = ()
+
+
+def _node_paths(stmts, wanted):
+    """{id(node): its _NodeAt} for the nodes in `wanted`, through lists, tuples and node fields."""
+    out, stack = {}, [(stmts, ())]
+    while stack and len(out) < len(wanted):
+        n, path = stack.pop()
+        if isinstance(n, (list, tuple)):
+            stack.extend((c, path + (i,)) for i, c in enumerate(n))
+            continue
+        if n is None or isinstance(n, (str, int, float, bool)) or not is_dataclass(n):
+            continue
+        if id(n) in wanted and id(n) not in out:
+            out[id(n)] = _NodeAt((type(n).__name__,) + path)
+        stack.extend((getattr(n, f.name, None), path + (f.name,)) for f in fields(n))
+    return out
+
+
+def _fact_nodes(part):
+    """{id: node} for every node a fact holds (in a list, a tuple, a mapping's values or itself)."""
+    found = {}
+
+    def look(v):
+        if isinstance(v, (list, tuple)):
+            for c in v:
+                look(c)
+        elif isinstance(v, dict):
+            for c in v.values():
+                look(c)
+        elif v is not None and not isinstance(v, (str, int, float, bool, frozenset, set)) and is_dataclass(v):
+            found[id(v)] = v
+    look(part)
+    return found
+
+
+def _fact_keepable(part, stmts):
+    """`part` with every node it holds replaced by where it sits, or None when one cannot be placed."""
+    nodes = _fact_nodes(part)
+    if not nodes:
+        return part
+    at = _node_paths(stmts, nodes)
+    if len(at) != len(nodes):
+        return None
+
+    def put(v):
+        if isinstance(v, list):
+            return [put(c) for c in v]
+        if isinstance(v, tuple) and not isinstance(v, _NodeAt):
+            return tuple(put(c) for c in v)
+        if isinstance(v, dict):
+            return {k: put(c) for k, c in v.items()}
+        if id(v) in at and nodes.get(id(v)) is v:
+            return at[id(v)]
+        return v
+    return put(part)
+
+
+def _fact_placed(kept, stmts):
+    """A kept fact with each place it names resolved to the node there in `stmts`, this page's own."""
+    def get(at):
+        n = stmts
+        for step in at[1:]:
+            n = n[step] if isinstance(step, int) else getattr(n, step)
+        if type(n).__name__ != at[0]:
+            raise LookupError(f"a kept fact names a {at[0]} where this page has a {type(n).__name__}")
+        return n
+
+    def take(v):
+        if isinstance(v, _NodeAt):
+            return get(v)
+        if isinstance(v, list):
+            return [take(c) for c in v]
+        if isinstance(v, tuple):
+            return tuple(take(c) for c in v)
+        if isinstance(v, dict):
+            return {k: take(c) for k, c in v.items()}
+        return v
+    return take(kept)
+
+
+def _run_fact(program, make, merge='union', ordered=True):
+    """`make(statements)` for the whole program, gathered run by run (T1-JOURNEY-WALK-ONCE): a shared
+    run's part is made once per check and kept, the page's own part is made fresh, and the parts are
+    merged in statement order -- 'union' for a set, 'concat' for a list (the nodes found, in walk order;
+    compared by identity under verify), 'last' for a mapping where a later declaration of
+    the same name wins, 'first' where the first one does. `make` reads only the statements it is
+    given, so its part of a shared run is the same on every page. `ordered` False: the caller only
+    looks names up, so the mapping's order is not compared. Outside a check pass, or for a
+    program that is not the one being checked, it is simply `make(statements)`; MOHIO_CHECK_SEGMENT_CACHE
+    =verify makes it both ways and refuses on any difference."""
+    stmts = getattr(program, 'statements', None) or []
+    held = getattr(_KEPT_NODES_TLS, 'split', None)
+    if held is None or held[0] is not program or held[1] is None:
+        return make(stmts)
+    runs, mode = held[1], held[2]
+    got = None
+    for run in runs:
+        if run[0] is None:
+            part = make(run[1])
+        else:
+            ln = tuple(int(getattr(s, 'line', 0) or 0) for s in run[1])
+            mkey = ('fact', make.__module__, make.__qualname__, run[0], ln)
+            kept = _SPLIT_KEPT.get(mkey, _SPLIT_KEPT)
+            if kept is not _SPLIT_KEPT:
+                _check_cache.replay(_SPLIT_DEPS.get(mkey))
+                try:
+                    part = _fact_placed(kept, run[1])
+                except (LookupError, AttributeError, TypeError):
+                    part = make(run[1])     # this page's tree is not laid out as the kept one: made fresh
+            else:
+                with _check_cache.maybe_record() as _sdeps:
+                    part = make(run[1])
+                keep = _fact_keepable(part, run[1])
+                if keep is not None:
+                    _SPLIT_KEPT[mkey] = keep
+                    _SPLIT_DEPS[mkey] = _sdeps
+        if got is None:
+            got = type(part)()
+        if merge == 'union':
+            got |= part
+        elif merge == 'concat':
+            got.extend(part)
+        elif merge == 'last':
+            got.update(part)
+        elif merge == 'first':
+            for k, v in part.items():
+                got.setdefault(k, v)
+        else:
+            raise ValueError(f"_run_fact merge is union, concat, last or first, not {merge!r}")
+    if got is None:
+        got = make([])
+    if mode == 'verify':
+        whole = make(stmts)
+        if isinstance(whole, list):
+            def _one(a, b):
+                if isinstance(a, tuple) and isinstance(b, tuple):
+                    return len(a) == len(b) and all(_one(x, y) for x, y in zip(a, b))
+                return a is b or (isinstance(a, (str, int, float, bool, type(None))) and a == b)
+            same = len(whole) == len(got) and all(_one(a, b) for a, b in zip(whole, got))
+        else:
+            same = whole == got and not (ordered and isinstance(whole, dict) and list(whole) != list(got))
+        if not same:
+            raise AssertionError(f"{make.__qualname__}: gathered by run differs from the whole program.")
+    return got
+
+
 def _call_scan(scan, program, runs, mode):
     """One scanner's findings for `program`: whole, or by shared segment when the scanner is in
-    _SEGMENT_SCANS and the program has a shared run. `verify` refuses on any difference, naming it."""
-    if runs is None or scan.__name__ not in _SEGMENT_SCANS:
+    _SEGMENT_SCANS or _SPLIT_SCANS and the program has a shared run. `verify` refuses on any
+    difference, naming it."""
+    if runs is None or (scan.__name__ not in _SEGMENT_SCANS and scan.__name__ not in _SPLIT_SCANS):
         return scan(program)
-    got = _scan_by_segment(scan, program, runs)
+    got = (_scan_by_segment(scan, program, runs) if scan.__name__ in _SEGMENT_SCANS
+           else _scan_split(scan, program, runs))
     if mode == 'verify':
         whole = list(scan(program))
         if [_finding_shape(f) for f in whole] != [_finding_shape(f) for f in got]:
@@ -15542,7 +16160,8 @@ def run_scans(program, only=None):
     prev = getattr(_KEPT_NODES_TLS, 'kept', None)
     prev_runs = getattr(_KEPT_NODES_TLS, 'runs', None)
     prev_facts = getattr(_KEPT_NODES_TLS, 'facts', None)
-    _KEPT_NODES_TLS.kept = (program, list(_walk_nodes(program)))
+    prev_split = getattr(_KEPT_NODES_TLS, 'split', None)
+    _KEPT_NODES_TLS.kept = (program,) + _walk_nodes_with_spans(program)
     prev_conns = getattr(_KEPT_NODES_TLS, 'connections', None)
     _KEPT_NODES_TLS.connections = frozenset(
         str(getattr(n, 'name', '') or '') for n in _KEPT_NODES_TLS.kept[1]
@@ -15556,6 +16175,7 @@ def run_scans(program, only=None):
         _KEPT_NODES_TLS.connections = prev_conns
         _KEPT_NODES_TLS.runs = prev_runs
         _KEPT_NODES_TLS.facts = prev_facts
+        _KEPT_NODES_TLS.split = prev_split
 
 
 def _run_scans(program, only=None):
@@ -15593,6 +16213,7 @@ def _run_scans(program, only=None):
         _found = _program_segments(program)
         if any(r[0] is not None for r in _found):
             _runs = _found
+    _KEPT_NODES_TLS.split = (program, _runs, _mode)     # for _run_fact; put back by run_scans
     for scan in error_scans:
         try:
             errors.extend(_call_scan(scan, program, _runs, _mode))

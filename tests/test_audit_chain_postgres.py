@@ -69,7 +69,7 @@ def check(label, cond, detail=""):
 
 def _end(*dbs):
     """End a section the way a request ends: each runtime gives its connection back to the pool.
-    Every runtime in this process leases from ONE pool per database (0d34dcda, 2026-11-17), so a
+    Every runtime in this process leases from ONE pool per database (2026-11-17), so a
     section that kept its connections made the eleventh runtime wait the pool out and fail ("pool
     exhausted"). Called only AFTER a section's checks, so no check sees a release it did not make."""
     for d in dbs:

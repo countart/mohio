@@ -70,6 +70,40 @@ So four instances of an app at the default pool size need room for 4 x 10 = 40 p
 Oracle, add one relay-lock session per instance, and allow for a brief DDL session on a thread that creates
 a table inside a transaction. The pool math itself is the same on Oracle as on PostgreSQL and MySQL.
 
+### Connection-address options (TLS and wallet)
+
+The options after `?` on an `oracle://` or `mysql://` address reach the driver under its own names. This
+matters for security: before 6.0.5.8 both runtimes rebuilt the connection from the address's host, port,
+user, password and database and dropped every option with no word, so a TLS or wallet option a program meant
+to set could be silently lost and the connection could come up unprotected. The credential itself stays in
+`env.X` or `secret.X` (a literal connection string in the source is refused as a hardcoded credential); the
+options travel in that environment-held URL, or in a connect line's credential-free `default`:
+
+```mohio
+connect db as mysql from env.MYSQL_URL default "mysql://localhost:3306/app?ssl_verify_cert=true"
+```
+
+Oracle carries `protocol`, `ssl_server_dn_match`, `ssl_server_cert_dn`, `wallet_location`,
+`wallet_password`, `use_sni`, `retry_count`, `retry_delay`, `tcp_connect_timeout`, `expire_time`,
+`https_proxy` and `https_proxy_port`. MySQL carries `ssl_ca`, `ssl_cert`, `ssl_key`, `ssl_key_password`,
+`ssl_verify_cert`, `ssl_verify_identity`, `ssl_disabled`, `connect_timeout`, `read_timeout` and
+`write_timeout`. An Oracle easy-connect string, and the PostgreSQL and MongoDB addresses, are read by their
+drivers whole and unchanged.
+
+An unknown option, an option named twice, or a value of the wrong kind is refused before anything connects,
+naming the option and the setting, never the value. For an address written as a connect line's `default`,
+that refusal comes at `mio check`, code `connect_address_option`:
+
+```
+connect db: the `mysql://` address in the `default` on this connect line carries the option `banana`,
+    which Mohio does not carry into the mysql connection, so nothing was connected: dropping it could
+    bring the connection up without the protection it asks for (a TLS or wallet setting).
+    see getmohio.com/codes/connect_address_option
+```
+
+A `default` whose scheme Mohio does not open is refused at `mio check` too, with `connect_address_scheme`,
+rather than opened as a SQLite file.
+
 ---
 
 ## 2. Privileges the database account needs

@@ -23,8 +23,9 @@ ordinary app, prefer the adaptive form above. Each engine section below uses the
 deliberately, to show that engine.
 
 **Deciding whether to let Mohio onto your database?** For the architect/DBA view, how many sessions it
-opens, what privileges the account needs, what tables it creates, how data is stored, and the Oracle
-specifics, see **`running-mohio-on-your-database.md`**.
+opens, what privileges the account needs, what tables it creates, how data is stored, the TLS and wallet
+options an `oracle://` or `mysql://` address carries, and the Oracle specifics, see
+**`running-mohio-on-your-database.md`**.
 
 ## Use any database you like, and compliance has a floor
 

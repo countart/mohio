@@ -16,7 +16,7 @@
 // Say "unverified" and ask Ronnie. He wrote this language; he settles design.
 //
 // Never write Mohio from memory. Find a working example, run it, adapt it,
-// THEN speak. See SESSION-START.md and DRIFT.md.
+// THEN speak.
 // ============================================================================
 
 
@@ -493,7 +493,7 @@ TYPE_NAME.1: /text\.long(?![A-Za-z0-9_])/ | /text(?![A-Za-z0-9_])/ | /decimal\.\
 // the type words here takes the ambiguity to ZERO. (Same principle as the keyword
 // boundary: a reserved word is reserved, so do not let NAME claim it.)
 // `if` is reserved, exactly as `unless` already was. They are the SAME construct (trailing
-// guards, DRIFT.md section 1) and the grammar reserved only one of them.
+// guards) and the grammar reserved only one of them.
 // Without this, `if x is more than 3` (x undeclared) had no valid IF_KW parse, so Earley
 // fell back to reading every word as a NAME -- and `NAME value` is a legal assignment.
 // The line silently became three assignments: if=x, is=more, than=3. mio check said
@@ -788,8 +788,8 @@ sector_decl: SECTOR ":" sector_name TAG_REF?
 // T1-FRAMEWORK-FOUNDATION (2026-08-24). `framework:` declares the app TARGET type and is
 // deliberately built to the SAME shape as `sector:` above -- verified, not assumed: `sector` is
 // NOT in NAME's exclusion list and `sector 5` still parses as an ordinary variable, because the
-// ":" at a declaration position is what disambiguates a declaration from an identifier (see
-// VERIFIED-CANONICAL-SYNTAX.md, "Declaration-vs-identifier disambiguation"). `framework` is
+// ":" at a declaration position is what disambiguates a declaration from an identifier (the
+// declaration-vs-identifier rule). `framework` is
 // therefore NOT reserved either, and `framework 5` keeps working as a variable. The two are
 // ORTHOGONAL: sector enforces RULES, framework scaffolds STRUCTURE. At most one of each, neither
 // required -- a file with no `framework:` IS a web-app, the default.
@@ -1409,8 +1409,8 @@ debug_checkpoint: DEBUG_KW "." CHECKPOINT_KW STRING debug_log_stmt* closer
 // matching route is a clean 404 -- this dispatch behavior is unrelated to the classification
 // model. Do not relitigate this without reading the lock doc first.
 //
-// PAGE-CLASSIFICATION MODEL (T1-PAGE-CLASSIFICATION-MODEL, design-locked 2026-08-15, see
-// PRODUCTION-BUILD-PLAN.md): what KIND a page is, journey-level, same shape as sector:/
+// PAGE-CLASSIFICATION MODEL (T1-PAGE-CLASSIFICATION-MODEL, design-locked
+// 2026-08-15): what KIND a page is, journey-level, same shape as sector:/
 // framework:. Four states, each a TRANSLATABLE developer-facing keyword (not an invariant
 // namespace like ai./env.) -- job: journey-level page-classification declaration taking a
 // path/folder list:
@@ -2508,7 +2508,7 @@ modify_body: apply_block
 
 // `modify as X` (space) is NOT modify.as -- without this guard it silently misparses into an
 // unrelated statement (confirmed live: a mioconnect_call aliasing "modify" as X) with no error
-// at the mistake -- measured 2026-08-10, PARSE-COST-MEASUREMENT.md. Fail loud instead, pointing
+// at the mistake (measured 2026-08-10). Fail loud instead, pointing
 // to the dotted form. .4 so it wins over modify_body's `statement` fallback, same pattern as
 // remove_all_spaced (mohio.lark:1667). MODIFY/AS are both already-reserved tokens elsewhere, so
 // this carries none of on_failure_spaced's fresh-terminal collision risk.
@@ -2937,9 +2937,8 @@ rank_weight: _WEIGHT value_expr
 //   Sep 2   (123c021) a confidence gate on an AI block with no confidence refuses. Unchanged.
 //   Oct 10  ruled: only `confidence above N`. `check confidence above N` and `confidence is above
 //           N` both REFUSE, teaching `confidence above N`, and `mio fmt --write` rewrites both.
-//           The ruling cites 806e1619, 759e93a8, cf7f88d3 and 9f54c704 for the earlier turns;
-//           none of the four is in this repository's history or the pre-scrub backup, so they
-//           are recorded as cited, not verified.
+//           The ruling cites four earlier design turns; none of the four is in this
+//           repository's history, so they are recorded as cited, not verified.
 // The `check` and `is` alternatives below stay in the grammar ON PURPOSE: a form that stops
 // parsing dies as a bare syntax error, while a parsed one refuses at its own line with the fix.
 // `threshold N` still refuses (ai_decide_block).
@@ -3630,7 +3629,7 @@ on_success_handler: ON_SUCCESS inline_action? body_stmt*
 // `on failure`/`on success` (space) are NOT the dotted result handlers. Without this guard
 // they silently misparse into stray bare assignments (on = failure / on = success) and the
 // rest of the block collapses around them with no loud error at the mistake -- measured
-// 2026-08-10, PARSE-COST-MEASUREMENT.md. Catch it and fail loud, pointing to the dotted form.
+// 2026-08-10. Catch it and fail loud, pointing to the dotted form.
 // Scoped ONLY to this exact result-handler position (ON_KW/FAILURE_KW/SUCCESS_KW are ordinary
 // NAME-shaped terminals, ambiguous with a ordinary bare variable named on/failure/success
 // elsewhere) -- .4 priority wins the ambiguity ONLY where both readings are actually possible
@@ -4031,8 +4030,8 @@ condition: value_expr IS NOT _MORE _THAN value_expr    -> cond_is_atmost
 // `X is empty` (space) inside a general condition (while/if/unless/check) is NOT the same as
 // `X is.empty` (dotted) -- without this guard it silently misparses via cond_is above,
 // reading "empty" as an ordinary bareword value_expr (equality against a variable literally
-// named "empty") instead of an emptiness predicate -- measured 2026-08-10,
-// PARSE-COST-MEASUREMENT.md. `mio check` does not catch this; `mio run` only catches it
+// named "empty") instead of an emptiness predicate (measured 2026-08-10).
+// `mio check` does not catch this; `mio run` only catches it
 // incidentally, via the unrelated undefined-name guard, and only when no variable named
 // "empty" happens to be in scope. Fail loud here instead, pointing to the dotted form.
 // DELIBERATELY NO priority bump (unlike remove_all_spaced.4/on_failure_spaced.4/
@@ -4339,8 +4338,8 @@ miotest_expect_body: dotted_name _IS value_expr
 //
 // screen_block, layout_block, mioapp_decl, on_appear_block and content_block (the rules
 // that used to live here) were never referenced by any other grammar rule, so they were
-// structurally unreachable from any parse -- the same class as miochain's four block rules
-// (see CLAUDE.md). Removed 2026-10-05 rather than left in place, because "screen"/"layout"
+// structurally unreachable from any parse -- the same class as miochain's four block rules.
+// Removed 2026-10-05 rather than left in place, because "screen"/"layout"
 // as a bare word already have real, working enforcement: mohio_reachability.py's
 // _ORPHAN_VAR_REFUSALS refuses each at check and run time, naming it "declared but NOT
 // built yet -- it arrives with the mobile surface." "mioapp" is reserved the same way

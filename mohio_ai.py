@@ -664,7 +664,7 @@ def _parse_response(raw: str, return_type: str) -> tuple[Any, float, str]:
                 f"(type {type(result).__name__}). Expected a numeric value.")
 
     elif return_type in ("dec", "int"):
-        # Canonical spellings of decimal/integer (CLAUDE.md retires `number`/`num` in their
+        # Canonical spellings of decimal/integer (`number`/`num` are retired in their
         # favour). They were absent here and in the mock, so the CANONICAL forms fell through
         # every branch and returned the model's raw value uncoerced.
         try:

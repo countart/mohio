@@ -5,7 +5,7 @@ never by another table's field of the same spelling (R71, T1-CLASS-BY-BARE-NAME-
 
 THE BUG, from the bank lane (R71 public receipt): `message "Payment scheduled"` saved to an untagged
 `result_message` refused with protected_into_untagged_field, because an unrelated table declares its
-own `message [pii]`. The card route answered 500 with no money moved. Measured on 2abcc27e, the same
+own `message [pii]`. The card route answered 500 with no money moved. Measured: the same
 literal with that table tagging `message` [phi] or [pci] was also SHOWN as `****eipt`: by `show`, by a
 `{{ }}`, by `give back`, by render, and after a task, a list or a join carried it. A one-word read
 went through the field-read classifier, which asks every table's field of that name. `mio check`

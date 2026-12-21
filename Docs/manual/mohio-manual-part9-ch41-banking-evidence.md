@@ -16,7 +16,7 @@ named with its backlog item, so nothing reads as a claim beyond what runs.
 - `require role` access control, and the SECTOR FLOOR that refuses a regulated write to storage that cannot keep
   the promise (see `Docs/guides/databases-supported.md`).
 - Exact money arithmetic and currency precision (see the money chapter), and the rounding policy
-  (`Docs/design/DECISION-rounding-policy-2026-10-05.md`).
+  it describes.
 
 **Planned, each named:**
 

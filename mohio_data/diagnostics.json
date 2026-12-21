@@ -453,6 +453,15 @@
       "message": "A `once per` line is in the wrong place, is malformed, or keeps its answers for an unusable length.",
       "fix": "Put `once per request.header \"Idempotency-Key\"` with a `keep for` length at the top of a `listen for` route."
     },
+    "idempotent_authority_replay": {
+      "type": [
+        "warning"
+      ],
+      "class": "advisory",
+      "suppressible": true,
+      "message": "A `once per` route refuses [401]/[403] in its body before its first write, so a replay serves the kept answer without re-running that authority check for the replay window.",
+      "fix": "Hoist an authority gate to a leading `require`, which runs on every delivery; a business-state gate needs no change. The guarded replay re-run follows in a later patch."
+    },
     "route_shadowed_by_runtime": {
       "type": [
         "error"

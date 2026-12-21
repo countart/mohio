@@ -74,7 +74,87 @@ def load_rules(path=RULES_PATH):
     return {"word_end": bool(we.get("enabled", False)), "word_end_exempt": set(we.get("exempt", [])),
             "follow": bool(d.get("follow", {}).get("enabled", False)),
             "guards": {g["terminal"]: list(g["followed_by"]) for g in d.get("guard", [])},
-            "watch": {w["terminal"] for w in d.get("watch", [])}}
+            "watch": {w["terminal"] for w in d.get("watch", [])},
+            "settled": list(d.get("settled", []))}
+
+
+_HSPACE = re.compile(r"[ \t]*")
+
+
+def raw_fallback_names(terminals):
+    """The raw-line catch-alls: terminals that swallow "any text to the end of the line"."""
+    return {t.name for t in terminals
+            if t.pattern.to_regexp().endswith('[^\n]+') or t.pattern.to_regexp().endswith('[^\n]+)')}
+
+
+def derive_raw_block_family(rules, fallback):
+    """THE RAW-CONTENT-BLOCK FAMILY, read from the grammar (never a hand list, so a new member or a new
+    clarifier cannot drift out of sync). A member is a keyword that opens a block of raw lines:
+    a rule starting KEYWORD [clarifier terminals] RAW-CONTENT ... (render, show, sql today).
+    For each member: the clarifier sequences it can take before its content, and whether it also has a
+    competing statement form (a rule starting with it that is not a raw block: `show "hi"`).
+    A keyword used anywhere but at the start of a rule is left out: the opener-line decision is only
+    proven where the keyword can only be an opener.
+    Returns {keyword: {"clarifiers": [tuple, ...], "statement": bool, "rules": [name, ...]}}."""
+    def nm(s):
+        return s.name
+    by = {}
+    for r in rules:
+        by.setdefault(nm(r.origin), []).append([nm(x) for x in r.expansion])
+    raw = set(by)                        # raw nonterminals: made only of raw-line terminals and raw rules
+    changed = True                       # (start from all and drop, so self-recursive `+` rules stay)
+    while changed:
+        changed = False
+        for o in list(raw):
+            if not all(e and all(x in fallback or x in raw for x in e) for e in by[o]):
+                raw.discard(o)
+                changed = True
+    fam, bad = {}, set()
+    for r in rules:
+        ex = [nm(x) for x in r.expansion]
+        for i, x in enumerate(ex):
+            if i > 0 and x.isupper() and x in fam_candidates(rules, raw):
+                bad.add(x)
+    for r in rules:
+        ex = [nm(x) for x in r.expansion]
+        if not ex or not ex[0].isupper():
+            continue
+        k = 1
+        while k < len(ex) and ex[k].isupper() and ex[k] not in fallback:
+            k += 1
+        if k < len(ex) and ex[k] in raw:
+            m = fam.setdefault(ex[0], {"clarifiers": [], "statement": False, "rules": []})
+            if tuple(ex[1:k]) not in m["clarifiers"]:
+                m["clarifiers"].append(tuple(ex[1:k]))
+            if nm(r.origin) not in m["rules"]:
+                m["rules"].append(nm(r.origin))
+    for r in rules:
+        ex = [nm(x) for x in r.expansion]
+        if ex and ex[0] in fam:
+            k = 1
+            while k < len(ex) and ex[k].isupper() and ex[k] not in fallback:
+                k += 1
+            if not (k < len(ex) and ex[k] in raw):
+                fam[ex[0]]["statement"] = True
+                if nm(r.origin) not in fam[ex[0]]["rules"]:
+                    fam[ex[0]]["rules"].append(nm(r.origin))
+    for b in bad:
+        fam.pop(b, None)
+    for m in fam.values():
+        m["clarifiers"] = sorted(m["clarifiers"], key=len, reverse=True)
+    return fam
+
+
+def fam_candidates(rules, raw, _memo={}):
+    key = id(rules)
+    if key not in _memo:
+        out = set()
+        for r in rules:
+            ex = [x.name for x in r.expansion]
+            if len(ex) > 1 and ex[0].isupper() and any(y in raw for y in ex[1:]):
+                out.add(ex[0])
+        _memo[key] = out
+    return _memo[key]
 
 
 def _W(c):
@@ -104,6 +184,62 @@ class ExpectLexer(Lexer):
         self.follow_on = rules["follow"]
         self.ws_ignore = [self.terms[n][0] for n in conf.ignore if self.terms[n][0].fullmatch(" \t\n")]
         self.comment_ignore = [rx for rx in self.ignore if rx not in self.ws_ignore]
+        # THE RAW-BLOCK FAMILY (render, show, sql): set by `set_grammar_rules`, derived from the grammar.
+        # Off unless the rules file has the [[settled]] raw_block_family entry.
+        self.family = {}
+        self.family_on = any(st.get("name") == "raw_block_family" for st in rules["settled"])
+
+    def set_grammar_rules(self, rules):
+        """Give the lexer the grammar's rules, so the raw-block family is derived from them."""
+        if self.family_on:
+            self.family = {k: v for k, v in derive_raw_block_family(rules, self.fallback).items()
+                           if k in self.terms and all(c in self.terms for seq in v["clarifiers"] for c in seq)}
+
+    def _opener_line(self, text, p, member):
+        """THE OPENER-LINE DECISION for a raw-block keyword just read, from `p` (right after it), as the
+        reference makes it. First the clarifier: where the next words are one of the member's clarifier
+        sequences (`[as] <kind>`), they are read. Then the rest of the line: nothing -> the block opens;
+        anything -> the statement form where the keyword has one and no clarifier was read
+        (`show "hi"`), else the block's first raw line, read from the space on (`sql SELECT 1`,
+        `render text`, `render fragment extra`). A comment there returns None: the comment-or-text
+        spot, still handed back.
+        Returns (decision, quiet_until, content_at): no raw-line reading before `quiet_until`, and the
+        raw line starts at `content_at` (-1: none)."""
+        eol = text.find("\n", p)
+        eol = len(text) if eol < 0 else eol
+        after, clar = p, False
+        q = _HSPACE.match(text, p).end()
+        for seq in member["clarifiers"]:
+            if not seq:
+                continue
+            r = q
+            for c in seq:
+                mm = self.terms[c][0].match(text, r)
+                if not mm or mm.end() == r or mm.end() > eol:
+                    r = None
+                    break
+                after = mm.end()
+                r = _HSPACE.match(text, after).end()
+            if r is not None:
+                clar = True
+                break
+            after = p
+        if not text[after:eol].strip(" \t\r"):
+            return ("clarifier" if clar else "block"), eol, -1
+        r = _HSPACE.match(text, after).end()
+        if text.startswith("//", r) or text.startswith("/*", r):
+            return None
+        if member["statement"] and not clar:
+            # STATEMENT form (`show "hi"`): no raw line to protect, so do NOT suppress the raw reading
+            # (quiet_until stays -1). Suppressing it to eol pruned the keyword-as-raw-block branch from
+            # the forest, and when a later bodied block with an optional closer (miohttp / copy / ignore:
+            # `... body* closer?`) sat inside a container, that pruning cascaded through the word-cutter's
+            # lookahead and bound the inner block's `closer?` to the OUTER block -- a different tree from
+            # the reference, breaking the cutter's "a speed cost only, never a different tree" invariant.
+            # The statement line is handed to the reference instead (as before the raw-block family dispatch
+            # landed), which is tree-identical; block and clarifier forms keep the cutter's speed.
+            return "statement", -1, -1
+        return "content", after, after
 
     def _follows(self, text, pos, names):
         """True if the terminals in `names` come next, in order (skipping spaces and comments)."""
@@ -154,6 +290,7 @@ class ExpectLexer(Lexer):
         text = state.text.text if hasattr(state.text, 'text') else state.text
         starts = [0] + [m.end() for m in re.finditer('\n', text)]
         n, pos = len(text), 0
+        prev, prev_end, quiet_until, content_at = None, -1, -1, -1
         while True:
             # RAW-LINE MODE: where the parser can take a raw line (render / show / sql content), a
             # comment-shaped line (`/* css */`, `// js`) is both an ignored comment and a line of page
@@ -168,7 +305,13 @@ class ExpectLexer(Lexer):
                     if m and m.end() > pos:
                         pos = m.end()
                         moved = True
-            if pos > skipped_from:
+            if prev in self.family and skipped_from == prev_end and pos > skipped_from:
+                got = self._opener_line(text, skipped_from, self.family[prev])
+                if got is not None:
+                    _, quiet_until, content_at = got   # no raw reading before quiet_until
+            if pos > skipped_from and skipped_from == content_at:
+                pos = skipped_from                     # the raw line starts at the space, as the reference reads it
+            if pos > skipped_from and pos != content_at:
                 # WHAT WAS SKIPPED COULD HAVE BEEN READ. The dynamic lexer tries every expected terminal at
                 # every position, so one that matches where the skipped space begins (a raw line taking
                 # ` text` after `render`) is a reading of its own, and Lark kept it. The cutter does not
@@ -176,7 +319,7 @@ class ExpectLexer(Lexer):
                 # `render text` (2026-12-02): the reference read ' text', the cutter read 'text'.
                 for sym in expects:
                     ent = self.terms.get(sym.name)
-                    if ent is None:
+                    if ent is None or (skipped_from < quiet_until and sym.name in self.fallback):
                         continue
                     m = ent[0].match(text, skipped_from)
                     if m and m.end() > skipped_from:
@@ -198,6 +341,10 @@ class ExpectLexer(Lexer):
                     continue
                 m = ent[0].match(text, pos)
                 if not m or m.end() <= pos:
+                    continue
+                if sym.name in self.fallback and pos < quiet_until:
+                    continue
+                if pos == content_at and sym.name not in self.fallback:
                     continue
                 if sym.name in self.guards and not self._follows(text, m.end(), self.guards[sym.name]):
                     continue
@@ -249,5 +396,15 @@ class ExpectLexer(Lexer):
             # Every expected terminal that matches EXACTLY this span stays alive (same-span readings),
             # just as the dynamic lexer keeps them; the scanner tries each one.
             tok.alts = sorted({h[1] for h in hits if h[0] == end})
+            fam = [t for t in tok.alts if t in self.family] if self.family else ()
+            if len(fam) == 1 and len(tok.alts) > 1:
+                # A RAW-BLOCK KEYWORD THAT IS ALSO A NAME (`sql`): where its opener line is opener-shaped
+                # (block, clarifier or content), it is the opener, and the plain-name reading is dropped.
+                # Where it would be the statement form, both stay alive, as before.
+                got = self._opener_line(text, end, self.family[fam[0]])
+                if got is not None and got[0] != "statement":
+                    tok.alts = fam
+                    tok.type = fam[0]
             yield tok
+            prev, prev_end = tok.type, end
             pos = end

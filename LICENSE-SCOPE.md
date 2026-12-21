@@ -1,10 +1,10 @@
 # LICENSE-SCOPE.md
 
-Release: 6.0.5.8
-Source-control tag: v6.0.5.8
-First public distribution date: 2026-12-15
+Release: 6.0.5.9.1
+Source-control tag: v6.0.5.9.1
+First public distribution date: 2026-12-19
 License: Business Source License 1.1
-Change Date: 2030-12-15
+Change Date: 2030-12-19
 Change License: AGPL-3.0-or-later - match LICENSE
 
 ---
@@ -42,6 +42,15 @@ Only files listed in this section are part of the Mohio Public Core Licensed Wor
   included (added in 6.0.0).
 - `mohio_verdict_cache.py`: keeps a clean serve verdict beside each page and reuses it on the next start
   only when nothing it was built from has changed (added in 6.0.4).
+- `mohio_portable.py`: portable cache keys -- a kept verdict, check or scan run is keyed on what it read
+  (file content, folder and environment hashes), so the key holds on another machine or in another folder
+  (added in 6.0.5.9).
+- `mohio_route_cache.py`: the serve-startup route-table cache, the route-table half of the serve-verdict
+  bake (added in 6.0.5.9).
+- `mohio_scan_shift.py`: the scan store's position-free key, and the move of kept findings to the lines they
+  now sit on after an edit above them (added in 6.0.5.9).
+- `mohio_scan_store.py`: one Layer-3 scanner pass shared by `mio check` and `mio serve`, so a deploy does not
+  re-scan what it already scanned (added in 6.0.5.9).
 - `mohio_include.py`: the one include resolver, for a top-level `include` and a render include alike, at
   check and at run: the including file's folder, then the application root, never the working
   directory, and nothing outside the root (added in 6.0.4.1).
@@ -398,6 +407,10 @@ Only the following may be redistributed in object-code form as Runtime Component
 - `mohio_db_drivers.py`
 - `mohio_outbound.py`
 - `mohio_reconcile.py`
+- `mohio_portable.py`
+- `mohio_route_cache.py`
+- `mohio_scan_shift.py`
+- `mohio_scan_store.py`
 - `mohio_image_check.py`
 - `mohio_runtime_vocab.py`
 - `mohio_timezones.py`

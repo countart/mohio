@@ -146,9 +146,9 @@ The fuller model behind the warning is planned, not built:
   should persist even when the business write rolls back);
 - a `mio check` warning for the outside-world-call-among-writes shape too.
 
-The design is recorded in `Docs/design/DESIGN-request-atomicity.md`, and the outbound-reliability
-half (idempotency keys, a retry policy that never resubmits a payment, the outbox, a dead-letter
-path, reconciliation) is tracked as `T1-CONNECTOR-RELIABILITY`. Treat everything in this list as a
+The design is settled, and the outbound-reliability half (idempotency keys, a retry policy that
+never resubmits a payment, the outbox, a dead-letter path, reconciliation) is tracked as
+`T1-CONNECTOR-RELIABILITY`. Treat everything in this list as a
 roadmap, not a guarantee the runtime makes today.
 
 ### Why this model

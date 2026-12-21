@@ -113,7 +113,7 @@ check("validate produced no errors on the dotted program", len(ctx.errors) == 0,
       str([str(e) for e in ctx.errors]))
 
 print("\n=== 7c. a real multi-construct program checks clean (crash guard) ===")
-# the CLAUDE.md canonical quick-reference block crashed the reads walk (dotted vars). Lock a
+# a canonical quick-reference block crashed the reads walk (dotted vars). Lock a
 # compact stand-in: dotted reads across several block types must validate without raising.
 src = ('connect db as postgres from env.DATABASE_URL\n'
        'retrieve player from db.players\n    match id to 1\nretrieve: done\n'

@@ -698,7 +698,9 @@ class _WordCutterFrontend:
             p.__dict__.update({k: v for k, v in ref.__dict__.items() if k != "_la"})
             p.lexer_conf = lc
             p.term_matcher = _match_word
-            self._cutter = (p, ExpectLexer(lc))
+            lx = ExpectLexer(lc)
+            lx.set_grammar_rules(self.reference.parser_conf.rules)   # the raw-block family, from the grammar
+            self._cutter = (p, lx)
         return self._cutter
 
     def parse_cut(self, text, start=None):

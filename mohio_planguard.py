@@ -27,9 +27,8 @@ THE ROADMAP RULES THIS MODULE CARRIES, verbatim:
   "an unregulated write must not inherit audit-path overhead simply because regulated writes
    exist elsewhere."
 
-And the measure-before-inventing rule, with its two measurements:
-`Docs/design/DESIGN-db-performance-profile-2026-11-05.md` and
-`Docs/design/DESIGN-regulated-write-commits-2026-11-07.md`. Both say the cost of a write is in its
+And the measure-before-inventing rule, with its two measurements (the db-performance-profile
+and the regulated-write-commits profiles). Both say the cost of a write is in its
 COMMITS (98% of a regulated SQLite request is inside COMMIT; outside a `transaction` block every
 write commits itself). That is the dimension the cost hints below rank on, and nothing here invents
 a cost the measurements did not show.
@@ -754,8 +753,9 @@ def equivalence_key(site):
     """The batch equivalence key, as far as the program can state it. Two rows may share a
     physical plan only when every field matches; within one write site the static fields match by
     construction, and the two that can vary per row (policy and tenant) are what the rules check.
-    The deploy stage adds the capability fingerprint; schema fingerprint, key version and write
-    concern are runtime facts this slice does not reach."""
+    The deploy stage adds the capability fingerprint, and the runtime stage adds the encryption key
+    version and the write concern (verdict_for, threaded from the interpreter); the schema fingerprint
+    is the one runtime fact still outside the key. This compile slice reaches none of them."""
     w = site.intent
     return {
         "datasource": w.target.datasource,
@@ -838,7 +838,7 @@ def _limits_for(legal):
     return tuple(out)
 
 
-def verdict_for(site, caps=None):
+def verdict_for(site, caps=None, key_version=None, write_concern=None):
     """The full verdict for one write."""
     w = site.intent
     legal, rejected = compile_stage(site)
@@ -853,6 +853,18 @@ def verdict_for(site, caps=None):
     if caps is not None:
         v.deploy_legal, v.deploy_rejected = deploy_stage(site, legal, caps)
         v.key = dict(v.key, capability_fingerprint=caps.fingerprint())
+    # RUNTIME FACTS THREADED INTO THE KEY (the runtime twin of the compile-slice key). Two writes that differ in the
+    # encryption KEY VERSION (the key a versioned ciphertext is sealed under) or the WRITE CONCERN (the
+    # durability the runtime commits with) must never share a batch, or the batch would seal or commit one
+    # row the way the other needed. The compile slice cannot reach either (see equivalence_key); the runtime
+    # stage adds them here, the same way the deploy stage adds the capability fingerprint. They are present
+    # even when constant for a run (key_version '' with no key, write_concern 'default' when ungoverned): a
+    # constant is still an identity dimension the key must name, or a later batching slice coalesces across
+    # it unseen -- the exact hole an incomplete key leaves.
+    if key_version is not None:
+        v.key = dict(v.key, encryption_key_version=key_version)
+    if write_concern is not None:
+        v.key = dict(v.key, write_concern=write_concern)
     return v
 
 
@@ -916,7 +928,7 @@ def select_plan(site, rows, executable=EXECUTORS):
 
 
 def plan_program(program, classifier=None, runtime=None, runtime_classification=None,
-                 governed=None, observed=None):
+                 governed=None, observed=None, key_version=None, write_concern=None):
     """The legal plan set for every write in a program.
 
     `program`                 the program after includes and the journey are applied
@@ -926,6 +938,10 @@ def plan_program(program, classifier=None, runtime=None, runtime_classification=
                               protections from the database's field register; read alongside the
                               static one, so binding can only add a tag, never remove one
     `governed`                True when the runtime already knows a sector or .cm marker is active
+    `key_version`             the running encryption key's id (DB-free, from the interpreter), threaded
+                              into each write's equivalence key; None leaves it out
+    `write_concern`           the runtime's commit durability ('durable' under governance, else
+                              'default'), threaded into each write's equivalence key; None leaves it out
     """
     mode = planner_mode()
     if mode == "off":
@@ -968,5 +984,6 @@ def plan_program(program, classifier=None, runtime=None, runtime_classification=
     facts = classify_sites(intents, tagged_for, governed_program,
                            facts_of_program["serves_multiple_tenants"], tenant_rows)
     caps = capabilities_for(runtime, observed) if runtime is not None else None
-    return PlanSet(mode="on", sites=tuple(verdict_for(f, caps) for f in facts),
+    return PlanSet(mode="on",
+                   sites=tuple(verdict_for(f, caps, key_version, write_concern) for f in facts),
                    engine=(caps.engine_name if caps is not None else ""))

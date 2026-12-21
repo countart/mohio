@@ -31,7 +31,7 @@ from __future__ import annotations
 # .mho in the repo that you RAN. If you cannot cite one, you are writing from
 # memory. Stop, say "unverified", and ask Ronnie.
 #
-# Go through the door: mohio_enforce.enforce(). See TESTING.md and DRIFT.md.
+# Go through the door: mohio_enforce.enforce().
 # ============================================================================
 
 # ================================================================================
@@ -3327,7 +3327,7 @@ class MohioTransformer(Transformer):
         `mio check` reported no errors the whole time, which is why four separate lanes could
         look at routing and disagree about what worked.
 
-        This is the silent-misparse class CLAUDE.md already names for the two-word verb-modifier
+        This is the silent-misparse class already named for the two-word verb-modifier
         forms: a sequence of known words groups a second way, the wrong grouping wins quietly,
         and the failure surfaces somewhere that describes a different problem.
 
@@ -3389,7 +3389,7 @@ class MohioTransformer(Transformer):
         additively: `listen for sh.X at /path` with a DIRECT `give back` body genuinely mounts
         and serves -- `POST /contact -> 200` over real HTTP -- and that form is asserted by
         tests/test_shape_on_listener.py (whose entire subject it is), by four assertions in
-        tests/test_framework_serve_by_default.py, and is named in PRODUCTION-BUILD-PLAN.md as
+        tests/test_framework_serve_by_default.py, and is tracked as
         the shape-on-listener form. Removing it wholesale breaks six working assertions, so it
         stops here as a fork for Ron rather than being done quietly.
 
@@ -4110,7 +4110,7 @@ class MohioTransformer(Transformer):
     # the family here: grammar + AST only, same as this comment's flow:/serves: note --
     # _exec_JourneyDecl does not read kind='hidden'/'authorize' at all (ZERO runtime
     # effect, not a silent bug -- serve-layer enforcement is next session's build,
-    # tracked in PRODUCTION-BUILD-PLAN.md, not guessed at here).
+    # tracked in the build plan, not guessed at here).
     # The four classifications carry their own line (from the parse tree's position: path_list has
     # already turned its tokens into plain strings), so a check can name the line a path was declared on.
     @v_args(meta=True)
@@ -5290,8 +5290,8 @@ class MohioTransformer(Transformer):
     def on_failure_spaced(self, children):
         # `on failure` (spaced) -- not valid. Without this guard it silently misparses
         # into stray bare assignments (on = failure) and the enclosing block collapses
-        # around it with no loud error at the mistake -- measured 2026-08-10,
-        # PARSE-COST-MEASUREMENT.md. Fail loud instead, pointing to the dotted form.
+        # around it with no loud error at the mistake (measured 2026-08-10).
+        # Fail loud instead, pointing to the dotted form.
         raise MohioCompileError(
             "on failure (two words) isn't available yet. Use the dot form: on.failure. "
             "The dot joins the words into one unit so the grouping is unambiguous. The "
@@ -5307,7 +5307,7 @@ class MohioTransformer(Transformer):
     def modify_as_spaced(self, children):
         # `modify as X` (spaced) -- not valid. Without this guard it silently misparses into
         # an unrelated statement (confirmed live: a mioconnect_call aliasing "modify" as X)
-        # with no error at the mistake -- measured 2026-08-10, PARSE-COST-MEASUREMENT.md. Fail
+        # with no error at the mistake (measured 2026-08-10). Fail
         # loud instead, pointing to the dotted form.
         raise MohioCompileError(
             "modify as (two words) isn't available yet. Use the dot form: modify.as. "
@@ -5335,8 +5335,8 @@ class MohioTransformer(Transformer):
         # `X is empty` (spaced) inside a general condition (while/if/unless/check) -- not
         # valid. Without this guard it silently misparses via cond_is, reading "empty" as an
         # ordinary bareword value (equality against a variable literally named "empty")
-        # instead of an emptiness predicate -- measured 2026-08-10,
-        # PARSE-COST-MEASUREMENT.md. Fail loud instead, pointing to the dotted form. Does NOT
+        # instead of an emptiness predicate (measured 2026-08-10).
+        # Fail loud instead, pointing to the dotted form. Does NOT
         # touch where_condition's `IS EMPTY -> wc_is_empty` (query context), which works today.
         raise MohioCompileError(
             "is empty (two words) isn't available yet here. Use the dot form: is.empty. "
@@ -7993,7 +7993,7 @@ class MohioTransformer(Transformer):
         # declarations, so a bare `private "x"` is ambiguous with a construct the language owns,
         # and ambiguity with our own vocabulary is not the same risk as a foreign habit.
         #
-        # EVERY OTHER FOREIGN KEYWORD IS A WARNING, not an error, per A4 (3dddeb3f). A4's
+        # EVERY OTHER FOREIGN KEYWORD IS A WARNING, not an error, per A4. A4's
         # reasoning holds: those words CAN be legitimate variable names, so refusing one breaks a
         # program that was allowed to run, and a warning does not. The warning and its redirect
         # live in mohio_transformer.py beside A4's own tiers -- one place, not two.

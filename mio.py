@@ -447,7 +447,7 @@ def _load_ast_cache(source_path: str, source: str, announce=True):
     """
     import os, pickle
     cache_path = _ast_cache_path(source_path)
-    if not os.path.exists(cache_path):
+    if not os.path.exists(cache_path) and not _shared_ast_fetch(source_path, source, cache_path):
         return None
     try:
         with open(cache_path, 'rb') as f:
@@ -466,6 +466,72 @@ def _load_ast_cache(source_path: str, source: str, announce=True):
     except Exception:
         pass  # Corrupted cache -- re-parse
     return None
+
+
+def _shared_ast_path(source_path, source):
+    """MOHIO_SHARED_CACHE: the shared folder's copy of a file's parse cache, named by what the parse is
+    keyed on (the source, the parse fingerprint, the whole-app declaration set), so it is the same
+    name for the same file in any folder on any machine. None when there is no shared folder."""
+    import hashlib
+    import mohio_portable as _mp
+    folder = _mp.shared_folder()
+    if not folder:
+        return None
+    k = hashlib.sha256(f"{_source_hash(source)}|{_parse_fingerprint()}|{_app_cache_key(source_path)}"
+                       .encode()).hexdigest()
+    return os.path.join(folder, "parse", k[:2], k + ".mho.cache")
+
+
+def _shared_ast_fetch(source_path, source, cache_path):
+    """Copy the shared parse cache beside the file when this file has none. The copy is then read and
+    checked exactly like one written here (source hash, parse fingerprint, app key), so a wrong or old
+    shared file is a miss, never a wrong tree. True when a copy was made."""
+    import mohio_check_cache as _cc
+    # Where the caches are kept is not something a page's verdict was built from: looking in the shared
+    # folder is not recorded, or a verdict kept on one machine would name the other's shared folder.
+    with _cc.suspended():
+        return _shared_ast_copy_in(source_path, source, cache_path)
+
+
+def _shared_ast_copy_in(source_path, source, cache_path):
+    import shutil
+    try:
+        shared = _shared_ast_path(source_path, source)
+    except Exception:  # SILENT-OK: no shared name for this file; it is parsed here, as without a shared folder
+        return False
+    if not shared or not os.path.isfile(shared):
+        return False
+    try:
+        tmp = cache_path + f".{os.getpid()}.tmp"
+        shutil.copyfile(shared, tmp)
+        os.replace(tmp, cache_path)
+        return True
+    except OSError:  # SILENT-OK: the copy could not be made; the file is parsed here
+        return False
+
+
+def _shared_ast_push(source_path, source, cache_path):
+    """MOHIO_SHARED_CACHE_PUSH=1: also put a parse cache just written into the shared folder."""
+    import shutil
+    import mohio_portable as _mp
+    import mohio_check_cache as _cc
+    if not _mp.shared_push():
+        return
+    with _cc.suspended():
+        _shared_ast_copy_out(source_path, source, cache_path)
+
+
+def _shared_ast_copy_out(source_path, source, cache_path):
+    import shutil
+    try:
+        shared = _shared_ast_path(source_path, source)
+        if shared and not os.path.isfile(shared):
+            os.makedirs(os.path.dirname(shared), exist_ok=True)
+            tmp = shared + f".{os.getpid()}.tmp"
+            shutil.copyfile(cache_path, tmp)
+            os.replace(tmp, shared)
+    except Exception:  # SILENT-OK: this machine's own cache is written; the shared copy is a convenience for others
+        pass
 
 
 def _parse_files_first(paths, label, whole=()):
@@ -530,6 +596,7 @@ def _save_ast_cache(source_path: str, source: str, tree, ctx=None):
                 'app':   _app_cache_key(source_path),
                 'tree':  tree,
             }, f)
+        _shared_ast_push(source_path, source, cache_path)
     except Exception as e:
         # A cache-write failure is non-fatal (the program still runs; it just re-parses next
         # time), but it must not be SILENT. The old bare `except: pass` meant an unpicklable
@@ -2861,7 +2928,9 @@ def _verdict_rerun(ctx, program, entry):
     import mohio_verdict_cache as _vc
     from mohio_reachability import run_scans
     ctx.warnings.extend(entry.get("scan_warnings") or [])
-    _errs, _warns = run_scans(program, only=_vc.ALWAYS_RERUN)
+    # The moment scanners, derived from the classification (everything not source-pure), so an
+    # unclassified scanner re-runs here rather than being served stale from the baked verdict.
+    _errs, _warns = run_scans(program, only=tuple(_vc.scanners_to_rerun()))
     ctx.errors.extend(_errs)
     ctx.warnings.extend(_warns)
 
@@ -2877,6 +2946,71 @@ def _verdict_close(filepath, app_root, rec, segs, ctx, program):
         return None
     import mohio_verdict_cache as _vc
     return _vc.store(filepath, app_root, rec, {"ctx": ctx, "program": program, "segs": dict(segs)})
+
+
+def _bake_page_verdict(filepath, source, app_root):
+    """Build and STORE the serve verdict for one page at DEPLOY time (`mio warmup <dir>`), so a cold
+    serve-boot reuses it and runs no transform, no include/journey assembly and no whole-program scan --
+    only the parse (already cached) and the two scanners that read the moment (ALWAYS_RERUN), exactly as
+    a verdict hit does at boot.
+
+    It reproduces the per-page verdict build that cmd_serve runs at boot (the block that calls
+    _verdict_open / _parse_and_validate / _verdict_stage / _verdict_close), minus the printing, the
+    interpreter (declarations are never part of the verdict -- they open the database, so they always run
+    again) and the per-file failure bookkeeping. The GOVERNANCE GATE Ron named is the verdict cache's own
+    content key: a verdict whose compiler / grammar / sector / source fingerprint does not match what is
+    running is refused by `mohio_verdict_cache.load` and re-derived, never served stale -- so this bake
+    can only ever be reused by a boot on the identical compiler and sources. A real boot proves the baked
+    verdict is REUSED, not rebuilt; if the bake diverged, the boot would rebuild it and the proof fails.
+
+    Returns 'reused' (a valid verdict is already there), 'baked' (a clean verdict was stored), 'dirty'
+    (the page does not parse or has errors -- nothing kept), or the sentence _verdict_close gives when a
+    clean verdict could not be kept.
+    """
+    import io as _io
+    import contextlib as _ctxl
+    _vhit, _vwhy, _vrec = _verdict_open(filepath, app_root)
+    if _vhit is not None:
+        return 'reused'
+    _vsegs, ctx, program = {}, None, None
+    try:
+        # VALIDATE -- parse (from the cache) and run compile-time validation, captured for replay. The
+        # output is captured, never printed: at boot the kept segments are replayed through the egress
+        # gate, so the build log stays quiet while the baked verdict still carries every stage's output.
+        _buf, _errb = _io.StringIO(), _io.StringIO()
+        try:
+            with _ctxl.redirect_stdout(_buf), _ctxl.redirect_stderr(_errb):
+                tree, ctx = _parse_and_validate(source, filepath, verbose=False, count_warnings=False)
+        except SystemExit:
+            _vsegs["validate"] = (_buf.getvalue(), _errb.getvalue())
+            return 'dirty'          # did not parse -- nothing to keep; boot reports it when it serves
+        _vsegs["validate"] = (_buf.getvalue(), _errb.getvalue())
+        _vsegs["warnings_at_validate"] = len(ctx.warnings)
+        if ctx.errors:
+            return 'dirty'
+        with _ctxl.redirect_stdout(_io.StringIO()), _ctxl.redirect_stderr(_io.StringIO()):
+            # ASSEMBLE -- transform, resolve includes, apply the journey cascade. app_root is the served
+            # directory, so the cascade walks from a page's folder up to it, exactly as boot does.
+            with _verdict_stage(_vsegs, "assemble"):
+                from mohio_transformer_ast import transform
+                program = transform(tree, source)
+                program = _resolve_includes(program, filepath, verbose=False, app_root=app_root)
+                program = _apply_journey(program, filepath, verbose=False, app_root=app_root)
+            # SCAN -- the Layer-3 whole-program scanners (the single door boot runs before a route goes
+            # live). A scan crash FAILS LOUD through ctx.errors, the same path boot takes.
+            try:
+                with _verdict_stage(_vsegs, "scan"):
+                    from mohio_enforce import enforce_scans as _enforce_scans
+                    _enforce_scans(ctx, program)
+            except Exception as _scan_err:
+                _scan_incomplete_warn(ctx, "Layer 3 whole-program scanners", _scan_err)
+        if ctx.errors:
+            return 'dirty'
+    finally:
+        # Always stop the recording. _verdict_close keeps the verdict only when it is clean and every
+        # stage ran; a dirty or unparsed page reaches here with errors or missing stages and keeps nothing.
+        _vkept = _verdict_close(filepath, app_root, _vrec, _vsegs, ctx, program)
+    return _vkept if _vkept else 'baked'
 
 
 def _parse_and_validate(source, filename, verbose=False, count_warnings=True):
@@ -3103,7 +3237,15 @@ def _parse_and_validate(source, filename, verbose=False, count_warnings=True):
                 # Find the langmap file
                 _lmap_path = None
                 if _lang_hint.endswith('.langmap'):
-                    _lmap_path = _lang_hint
+                    # An explicit `// langmap: PATH` is used AS WRITTEN -- resolved against the current
+                    # working directory, the way any relative path the file layer is given resolves; it is NOT searched in
+                    # _maps_dir (that is only for the `// language: NAME` form). A path that does not
+                    # resolve must WARN, not vanish: this branch used to set `_lmap_path = _lang_hint`
+                    # unconditionally, so a bad path never hit the `_lmap_path is None` warning below, the
+                    # loader threw FileNotFoundError, and an `except Exception: pass` swallowed it -- the
+                    # file then compiled as English with NO notice, while the `// language:` form warned.
+                    # Setting None on a missing file routes it to the same LANGMAP_MISSING warning.
+                    _lmap_path = _lang_hint if os.path.exists(_lang_hint) else None
                 else:
                     # Prefer an EXACT match (`en-spanish.langmap` for hint `spanish`) before
                     # falling back to a substring glob. The glob alone took _candidates[0] in
@@ -3135,9 +3277,14 @@ def _parse_and_validate(source, filename, verbose=False, count_warnings=True):
                     # pack is missing, which is the one outcome that helps nobody. The warning
                     # is recorded so that if the compile then fails, the failure can be
                     # attributed to the missing pack rather than blamed on their code.
+                    _is_explicit_path = _lang_hint.endswith('.langmap')
+                    _hdr = 'langmap' if _is_explicit_path else 'language'
                     print(f"  {yellow('!')} LANGMAP_MISSING: this file declares "
-                          f"`// language: {_lang_hint}` but no pack for it is installed.")
-                    print(f"    Looked in: {_maps_dir}")
+                          f"`// {_hdr}: {_lang_hint}` but no pack for it is installed.")
+                    if _is_explicit_path:
+                        print(f"    Looked for the file at: {os.path.abspath(_lang_hint)}")
+                    else:
+                        print(f"    Looked in: {_maps_dir}")
                     print(f"    Compiling as English. Keywords written in {_lang_hint} will not "
                           f"be recognised.")
                     globals()['_LANGMAP_MISSING_HINT'] = _lang_hint
@@ -3524,6 +3671,9 @@ def _segment_key(path, text):
     return (os.path.realpath(path), hashlib.sha256(text.encode('utf-8')).hexdigest())
 
 
+_JOURNEY_PROGRAM_BYTES = {}
+
+
 def _journey_program(journey_path, j_src, verbose=False):
     """A journey's program, parsed, validated, transformed and with its includes resolved ONCE per
     process, and handed to each page as its own deep copy.
@@ -3547,7 +3697,20 @@ def _journey_program(journey_path, j_src, verbose=False):
             prog = _journey_program_build(journey_path, j_src, verbose)
         _JOURNEY_PROGRAM_DEPS[key] = _jdeps
         _JOURNEY_PROGRAMS[key] = prog
-    return copy.deepcopy(prog)
+    # PROTOTYPE (journey_copy_by_pickle.patch): each page's copy is read back from the journey written
+    # out once, not deep-copied node by node. Measured equal to copy.deepcopy, sharing and every token
+    # field included, on every Banking journey; about 3x faster. The memo itself is never handed out,
+    # so the bytes always match it. Anything that will not pickle is deep-copied as before.
+    import pickle as _pk
+    blob = _JOURNEY_PROGRAM_BYTES.get(key)
+    if blob is None:
+        try:
+            blob = _JOURNEY_PROGRAM_BYTES[key] = _pk.dumps(prog, protocol=_pk.HIGHEST_PROTOCOL)
+        except Exception:  # SILENT-OK: the deep copy below is the same copy, slower
+            blob = _JOURNEY_PROGRAM_BYTES[key] = False
+    if blob is False:
+        return copy.deepcopy(prog)
+    return _pk.loads(blob)
 
 
 def _journey_program_build(journey_path, j_src, verbose):
@@ -3858,9 +4021,10 @@ def _apply_journey(program, file_path, verbose=False, app_root=None):
         # Kept verdicts record the questions asked of this set, not the pages it was read from
         # (mohio_check_cache), so an edit to a page changes a journey's key only if it changes an answer.
         import mohio_check_cache as _cc_sp
-        program.spine_names = _cc_sp.recorded_set(
-            _names_in_pages_under(page_dir, page_path), 'spine',
-            ((os.path.realpath(page_dir), os.path.realpath(page_path)),))
+        import mohio_verdict_cache as _vc_sp
+        _pairs = ((os.path.realpath(page_dir), os.path.realpath(page_path)),)
+        program.spine_names = _vc_sp.verdict_set(_cc_sp.recorded_set(
+            _names_in_pages_under(page_dir, page_path), 'spine', _pairs), 'spine', _pairs)
     elif _journey_dirs:
         # A PAGE checked with its journeys sees the journey's decisions as its own statements, so a
         # decision declared there and invoked from ANOTHER page under it was reported "declared but
@@ -3871,8 +4035,11 @@ def _apply_journey(program, file_path, verbose=False, app_root=None):
         for _jd, _jp in _journey_dirs:
             _spine |= _names_in_pages_under(_jd, _jp)
         import mohio_check_cache as _cc_sp
+        import mohio_verdict_cache as _vc_sp
+        _pairs = tuple((os.path.realpath(_jd), os.path.realpath(_jp)) for _jd, _jp in _journey_dirs)
         program.spine_names = _cc_sp.recorded_set(
-            _spine, 'spine', tuple((os.path.realpath(_jd), os.path.realpath(_jp)) for _jd, _jp in _journey_dirs))
+            _spine, 'spine', _pairs)
+        program.spine_names = _vc_sp.verdict_set(program.spine_names, 'spine', _pairs)
         program.journey_declared = {
             str(getattr(s, 'name', '') or '') for s in prepend
             if type(s).__name__ == 'AiDecideBlock'}
@@ -3900,14 +4067,25 @@ def _names_in_pages_under(folder, journey_path):
     Nowhere else is it kept: a served app's reload asks again."""
     kept = _PAGE_NAMES_KEPT
     key = (os.path.realpath(folder), os.path.realpath(journey_path))
+    import mohio_verdict_cache as _vc_sp
     if kept is not None and key in kept:
         return set(kept[key])
     import mohio_check_cache as _cc_sp
-    with _cc_sp.suspended():      # recorded as the questions asked of it (_apply_journey), not as the pages
+    # PROTOTYPE (verdict_key_facts.patch): a served verdict keeps this answer, not the pages it was read from
+    with _cc_sp.suspended(), _vc_sp.suspended():
         names = _names_in_pages_under_uncached(folder, journey_path)
     if kept is not None:
         kept[key] = frozenset(names)
     return names
+
+
+def _spine_fact(pairs):
+    # PROTOTYPE (verdict_key_questions.patch): the spine for these (folder, journey) pairs as the pages are now
+    return _spine_now(pairs)
+
+
+import mohio_verdict_cache as _vc_reg
+_vc_reg.FACT_FNS['spine'] = _spine_fact
 
 
 def _spine_now(pairs):
@@ -4707,6 +4885,69 @@ def cmd_warmup(args=None):
         except Exception as e:
             print(f"  [warmup] {target} -- could not read: {e}")
 
+    # BAKE THE SERVE VERDICT (item 3). A directory target is an application a hosting platform serves.
+    # Warming only the parse leaves every cold boot still paying the AST transform, the include/journey
+    # assembly and the whole-program scans for every page -- nearly all of a warm start. Baking the
+    # verdict here writes each page's `<page>.mho.verdict` into the image layer, so a cold boot reuses it
+    # and runs none of that, only the two scanners that read the moment. Only a directory is baked: an
+    # application is a directory, and single-file serve resolves its app root differently. The verdict's
+    # content key IS the governance gate -- a boot on a different compiler, grammar, sector or source
+    # refuses the baked verdict and re-derives, so a stale verdict can never be served.
+    if _explicit and _Path(_explicit).is_dir():
+        import mohio_verdict_cache as _vc_bake
+        if _vc_bake.enabled():
+            import mohio_reachability  # noqa: F401 -- registers the verdict's question facts, as boot does
+            _root = str(_Path(_explicit))
+            _pages = [f for f in serve_targets
+                      if os.path.basename(f) != 'journey.mho' and not os.path.basename(f).startswith('_')]
+            global _PAGE_NAMES_KEPT
+            _PAGE_NAMES_KEPT = {}          # the pages do not change during the bake, as they do not during boot
+            _counts = {'baked': 0, 'reused': 0, 'dirty': 0, 'kept_fail': 0}
+            try:
+                for _pg in _pages:
+                    try:
+                        _psrc = _Path(_pg).read_text(encoding='utf-8-sig')
+                    except Exception as _e:
+                        print(f"  [warmup] {_pg} -- could not read for verdict bake: {_e}")
+                        continue
+                    _r = _bake_page_verdict(_pg, _psrc, _root)
+                    if _r in ('baked', 'reused', 'dirty'):
+                        _counts[_r] += 1
+                    else:
+                        _counts['kept_fail'] += 1
+                        print(f"  [warmup] verdict for {os.path.relpath(_pg, _root)} not kept: {_r}")
+            finally:
+                _PAGE_NAMES_KEPT = None
+            print(f"  [warmup] Serve verdict baked: {_counts['baked']} baked, "
+                  f"{_counts['reused']} already valid, {_counts['dirty']} not kept (unparsed or errors).")
+        else:
+            print("  [warmup] Serve verdict bake skipped (MOHIO_VERDICT_CACHE=off).")
+
+        # BAKE THE ROUTE TABLE (item 3, the route-table half). With the verdict baked, route discovery is
+        # the last parse a cold boot pays: it walks the directory and parses every page to read its
+        # declared `at /path`. Baking the discovered table (url->file routes, journey spines) lets a boot
+        # reuse it and run no walk, no per-page parse and no clash check. The clash refusals run inside
+        # _discover_routes, so a baked table is always one that passed them; the table's key is every .mho
+        # by name and content, so any routing-affecting change refuses it and re-derives.
+        import mohio_route_cache as _rc_bake
+        if _rc_bake.enabled():
+            try:
+                import contextlib as _ctxl_rt
+                import io as _io_rt
+                with _ctxl_rt.redirect_stdout(_io_rt.StringIO()):
+                    _mf, _js = _discover_routes(_Path(_explicit))
+                _kept = _rc_bake.store(str(_Path(_explicit)), _mf, _js)
+                if _kept:
+                    print(f"  [warmup] Route table not kept: {_kept}")
+                else:
+                    print(f"  [warmup] Route table baked: {len(_mf)} route(s), {len(_js)} journey spine(s).")
+            except SystemExit:
+                # _discover_routes refuses a clashing or empty app by exiting; a build of such an app
+                # should fail here, exactly as a boot of it would, so let the exit stand.
+                raise
+        else:
+            print("  [warmup] Route table bake skipped (MOHIO_ROUTE_CACHE=off).")
+
     print("  [warmup] Cold-start delay eliminated.")
 
 def _cached_parse_tree(source, filename):
@@ -5161,59 +5402,10 @@ def _cmd_serve_directory(args, directory, verbose=False):
     #                  a route. Listing it as one advertised a URL that answers 404.
     #                  _apply_journey finds it on disk by name, so skipping it here
     #                  does not stop it being applied.
-    mho_files = []
-    journeys = []
-    pages = []
-    for root, dirs, files in os.walk(str(directory)):
-        # Skip hidden folders
-        dirs[:] = [d for d in dirs if not d.startswith('.')]
-        for f in files:
-            if not f.endswith('.mho') or f.startswith('_'):
-                continue
-            abs_path = os.path.join(root, f)
-            if f == 'journey.mho':
-                journeys.append(abs_path)
-                continue
-            pages.append(abs_path)
-    _clashes = _pages_at_runtime_routes(directory, pages)
-    if _clashes:
-        _die(_runtime_route_message(directory, _clashes), exit_code=1)
-    # The boot parses what it is about to parse first, on every core: pages, journeys and the files
-    # they include, each whose cache misses. Route discovery and the compile below then read every
-    # tree from the cache. A page is parsed the way route discovery parses it (`_cached_parse_tree`),
-    # so its cache is the same.
-    _parse_files_first(_serve_parse_files(pages, journeys), "[mio serve]", whole=pages)
-    # A PROGRESS LINE PER FILE (item 10). Reading the routes parses each file, and on a first run
-    # (no parse cache yet) a 48-file app took minutes with nothing printed, which looks like a hang.
-    if pages:
-        print(f"  {dim(f'Reading {len(pages)} file(s); a first run parses each one, later runs reuse the cache.')}")
-    for i, abs_path in enumerate(pages, 1):
-        rel_path = os.path.relpath(abs_path, str(directory))
-        print(f"  {dim(f'[{i}/{len(pages)}]')} {rel_path.replace(os.sep, '/')}", flush=True)
-        # The filename-derived URL, the fallback for a file that declares no route path.
-        filename_url = _page_url(rel_path)
-        # THE DECLARED PATH WINS (Batch 37 item 2). A handler that writes `at /some/path` is
-        # registered at that path, not at the file's name -- a developer who declares a route and
-        # gets a different one is the same silent surprise as an unmatched POST. A file with no
-        # declared handler path routes by filename, as before.
-        declared = _declared_route_paths(abs_path)
-        for u in (declared or [filename_url]):
-            mho_files.append((u, abs_path))
-
-    if not mho_files:
-        _die(f"No .mho files found in {directory}")
-
-    # A route may be claimed by exactly one file. Two files answering the same method+path is a
-    # collision the router cannot resolve, and silently letting the second SHADOW the first is the
-    # same silent-surprise shape as the declared-path bug itself (Batch 37 item 2): a developer
-    # would deploy with one route dead and no word. Refuse at startup, naming both files. (A file
-    # legitimately declaring the same path more than once collapses to one route -- only DIFFERENT
-    # files colliding is refused.)
-    _owners = _route_owner_clashes(mho_files)
-    if _owners:
-        _die(_route_owner_message(directory, _owners), exit_code=1)
-    # Collapse a file's repeated identical path to a single route entry.
-    mho_files = list(dict.fromkeys(mho_files))
+    # ROUTE TABLE (mohio_route_cache, item 3): a baked table when the sources are unchanged, else a fresh
+    # walk + per-page parse + clash check, then baked for next time. The clash refusals live in
+    # _discover_routes, so a reused table is always one that passed them.
+    mho_files, journeys = _serve_routes(directory)
 
     print(f"  {dim('Routes discovered:')}")
     for url, filepath in sorted(mho_files):
@@ -5270,6 +5462,11 @@ def _cmd_serve_directory(args, directory, verbose=False):
     _compiled = {}
     _verdicts_reused, _verdicts_rebuilt = [], []
     _app_warnings = {}
+    # PROTOTYPE (keep_spine_in_boot.patch): the pages do not change while the app boots, exactly as
+    # they do not while `mio check --all` runs, so each folder's word list is read once for the boot,
+    # not once per page (N pages reading N files). A reload after boot asks again (reset below).
+    global _PAGE_NAMES_KEPT
+    _PAGE_NAMES_KEPT = {}
     for url_path, filepath in mho_files:
         _prior = _compiled.get(os.path.realpath(filepath))
         if _prior is not None:
@@ -5413,6 +5610,7 @@ def _cmd_serve_directory(args, directory, verbose=False):
             _load_failed(filepath, [getattr(e, 'line', None)], _first_line(e), _failure_kind(e))
             _compiled[os.path.realpath(filepath)] = ('failed', 1)
 
+    _PAGE_NAMES_KEPT = None          # kept only for the boot's own compile of every page
     if _app_warnings and '--json' not in sys.argv:
         print(yellow(f"  {len(_app_warnings)} warning(s) -- run mio check for details"))
     for _vf, _vwhy in _verdicts_rebuilt:
@@ -5722,6 +5920,90 @@ def _run_on_bound_socket(app, sock, host, port, listening_line=None):
         sys.exit(EXIT_CODES["ok"])
 
 
+def _discover_routes(directory):
+    """Walk a served directory and build its route table: the (url, page-file) routes and the journey
+    spines. Refuses (exits) a page that collides with a runtime route, a file that does not parse into a
+    route, and two files that claim one route -- exactly as the boot always has. Returns (mho_files,
+    journeys). Factored out of cmd_serve so `mio warmup` can BAKE the same table the boot builds, and the
+    boot can reuse a baked one (mohio_route_cache); the clash refusals run here, before any table is kept,
+    so a kept table is always one that passed them."""
+    mho_files = []
+    journeys = []
+    pages = []
+    for root, dirs, files in os.walk(str(directory)):
+        # Skip hidden folders
+        dirs[:] = [d for d in dirs if not d.startswith('.')]
+        for f in files:
+            if not f.endswith('.mho') or f.startswith('_'):
+                continue
+            abs_path = os.path.join(root, f)
+            if f == 'journey.mho':
+                journeys.append(abs_path)
+                continue
+            pages.append(abs_path)
+    _clashes = _pages_at_runtime_routes(directory, pages)
+    if _clashes:
+        _die(_runtime_route_message(directory, _clashes), exit_code=1)
+    # The boot parses what it is about to parse first, on every core: pages, journeys and the files
+    # they include, each whose cache misses. Route discovery and the compile below then read every
+    # tree from the cache. A page is parsed the way route discovery parses it (`_cached_parse_tree`),
+    # so its cache is the same.
+    _parse_files_first(_serve_parse_files(pages, journeys), "[mio serve]", whole=pages)
+    # A PROGRESS LINE PER FILE (item 10). Reading the routes parses each file, and on a first run
+    # (no parse cache yet) a 48-file app took minutes with nothing printed, which looks like a hang.
+    if pages:
+        print(f"  {dim(f'Reading {len(pages)} file(s); a first run parses each one, later runs reuse the cache.')}")
+    for i, abs_path in enumerate(pages, 1):
+        rel_path = os.path.relpath(abs_path, str(directory))
+        print(f"  {dim(f'[{i}/{len(pages)}]')} {rel_path.replace(os.sep, '/')}", flush=True)
+        # The filename-derived URL, the fallback for a file that declares no route path.
+        filename_url = _page_url(rel_path)
+        # THE DECLARED PATH WINS (Batch 37 item 2). A handler that writes `at /some/path` is
+        # registered at that path, not at the file's name -- a developer who declares a route and
+        # gets a different one is the same silent surprise as an unmatched POST. A file with no
+        # declared handler path routes by filename, as before.
+        declared = _declared_route_paths(abs_path)
+        for u in (declared or [filename_url]):
+            mho_files.append((u, abs_path))
+
+    if not mho_files:
+        _die(f"No .mho files found in {directory}")
+
+    # A route may be claimed by exactly one file. Two files answering the same method+path is a
+    # collision the router cannot resolve, and silently letting the second SHADOW the first is the
+    # same silent-surprise shape as the declared-path bug itself (Batch 37 item 2): a developer
+    # would deploy with one route dead and no word. Refuse at startup, naming both files. (A file
+    # legitimately declaring the same path more than once collapses to one route -- only DIFFERENT
+    # files colliding is refused.)
+    _owners = _route_owner_clashes(mho_files)
+    if _owners:
+        _die(_route_owner_message(directory, _owners), exit_code=1)
+    # Collapse a file's repeated identical path to a single route entry.
+    mho_files = list(dict.fromkeys(mho_files))
+    return mho_files, journeys
+
+
+def _serve_routes(directory):
+    """The boot's route table: a baked one (mohio_route_cache) when it still matches the sources, else
+    freshly discovered and then baked for the next boot. A baked table is reused only when every `.mho`
+    under the root is byte-for-byte unchanged, so skipping the walk, the per-page parse and the clash
+    checks is safe -- the table was kept only after those checks passed on these exact files."""
+    import mohio_route_cache as _rc
+    if _rc.enabled():
+        _tab, _why = _rc.load(str(directory))
+        if _tab is not None:
+            print(f"  {dim('Route table reused: nothing under the application root changed, so no walk, per-page parse or clash check ran')}")
+            return _tab["mho_files"], _tab["journeys"]
+        if _why:
+            print(f"  {dim('Route table rebuilt: ' + _why)}")
+    mho_files, journeys = _discover_routes(directory)
+    if _rc.enabled():
+        _kept = _rc.store(str(directory), mho_files, journeys)
+        if _kept:
+            print(f"  {dim('Route table not kept: ' + _kept)}", file=sys.stderr)
+    return mho_files, journeys
+
+
 def cmd_serve(args):
     """
     Start an HTTP server for a Mohio program.
@@ -5740,6 +6022,10 @@ def cmd_serve(args):
     path = Path(filename)
     if not path.exists():
         _die(f"File not found: {filename}", exit_code=3)
+
+    # --require-manifest (prod): the image must match the checked build before it serves a byte.
+    if getattr(args, 'require_manifest', False):
+        _require_manifest_gate(str(path if path.is_dir() else path.parent))
 
     # ── Multi-file directory mode ──────────────────────────────
     # mio serve myapp/ maps .mho files to URLs automatically:
@@ -6523,6 +6809,175 @@ def _check_one_kept(f, args, collected, failed, _cc, cmode, copts):
 _CHECK_KEPT = {'reused': 0, 'rebuilt': []}
 
 
+def _check_file_into(f, args, collected, failed, _cc, _cmode, _copts):
+    """One file of a folder check, into `collected` and `failed`: a journey already answered in this run
+    is reused, else the file is checked (with its kept verdict when the check cache is on)."""
+    memo = _SHARED_FINDINGS.get(os.path.realpath(f))
+    if memo:
+        collected[f] = memo
+        return
+    args.file = f
+    args._collect_into = collected
+    if _cmode == 'off':
+        try:
+            cmd_check(args)
+        except SystemExit as e:
+            if e.code not in (0, None):
+                failed.append(f)
+    else:
+        _check_one_kept(f, args, collected, failed, _cc, _cmode, _copts)
+    if f in collected and os.path.basename(f) == 'journey.mho':
+        _SHARED_FINDINGS[os.path.realpath(f)] = collected[f]
+
+
+# PAGES CHECKED SIDE BY SIDE (CHECK-POOL, 2026-12-07). A folder check reads its pages one after another
+# on one core. With MOHIO_CHECK_WORKERS=N (N > 1), the journeys are checked first, here, exactly as
+# before; then the pages are checked in N worker processes (spawn, never fork), each holding the
+# journeys' answers. Each page's output and answer come back and are written here in the same order
+# as the one-by-one loop, with its progress line before it, so the report is the same text. Unset, 0
+# or 1 checks one by one. A worker that fails for any reason other than the page is not trusted: that
+# page is checked again here.
+def _check_workers_wanted(n_pages):
+    raw = os.environ.get('MOHIO_CHECK_WORKERS', '').strip()
+    if not raw:
+        return 1
+    try:
+        n = int(raw)
+    except ValueError:
+        _die(f"MOHIO_CHECK_WORKERS is {raw!r}. It takes a whole number of worker processes "
+             f"(0 or 1 checks one page at a time).", exit_code=2)
+    if n < 0:
+        _die(f"MOHIO_CHECK_WORKERS is {raw!r}. It takes 0 or more.", exit_code=2)
+    return max(1, min(n, n_pages))
+
+
+class _CaptureStream:
+    """A worker's stdout or stderr: keeps each piece, in one list shared by both, and writes nothing;
+    asks the real stream anything else (isatty, encoding), so a page reads its terminal the same way."""
+
+    def __init__(self, real, name, kept):
+        self.real, self.name, self.kept = real, name, kept
+
+    def write(self, text):
+        self.kept.append((self.name, text))
+        return len(text)
+
+    def flush(self):
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+_POOL_STATE = {}
+
+
+def _check_pool_init(state):
+    import mohio_check_cache as _cc
+    os.chdir(state['cwd'])
+    sys.argv[:] = state['argv']
+    _CHECK_TARGET[0] = state['target']
+    _cc.set_root(state['target'])
+    # The scan store's summary is said once, by the check that started the workers (it adds theirs in).
+    os.environ.pop('MOHIO_SCAN_STORE_SAY', None)
+    os.environ.pop('MOHIO_SCAN_STORE_TIMES', None)
+    _SHARED_FINDINGS.update(state['shared'])
+    global _PAGE_NAMES_KEPT
+    _PAGE_NAMES_KEPT = {}
+    _cc.forget_run()
+    # FACTS IN THE WORKER (T1-CHECK-WORKERS-FACTS): a kept verdict's questions name facts (what other
+    # pages set, every page's connection lines) that the scanners' module names as it loads. A worker
+    # asks whether its first page's verdict holds before anything has loaded that module, so every
+    # such verdict read as "the fact is no longer known" and was checked again, never reused.
+    import mohio_reachability  # noqa: F401
+    _POOL_STATE.clear()
+    _POOL_STATE.update(state)
+
+
+def _check_pool_page(f):
+    import mohio_check_cache as _cc
+    import mohio_scan_store as _ss
+    before = (_ss._STATS['reused'], _ss._STATS['ran'], _ss._STATS['stored'], dict(_ss._STATS['why_not']))
+    st = _POOL_STATE
+    args = st['args']
+    docs = [] if st['docs'] else None
+    args._json_docs = docs
+    collected, failed, kept = {}, [], []
+    _CHECK_KEPT['reused'], _CHECK_KEPT['rebuilt'] = 0, []
+    _out, _err = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = _CaptureStream(_out, 'out', kept), _CaptureStream(_err, 'err', kept)
+    # A REFUSAL IN A WORKER (T1-CHECK-WORKERS-REFUSAL): a page whose check refuses (MOHIO_CHECK_CACHE=verify
+    # finding a kept verdict that differs, any _die) exits. Raised in a pool worker, the exit ended the
+    # worker before its page came back, and the pool waited for it forever. It comes back with the page,
+    # and the check that started the workers refuses with it, in page order, as a serial check does.
+    refused = None
+    try:
+        _check_file_into(f, args, collected, failed, _cc, st['cmode'], st['copts'])
+    except SystemExit as e:
+        refused = (e.code,)
+    finally:
+        sys.stdout, sys.stderr = _out, _err
+        args._collect_into = None
+    a = _ss._STATS
+    why = {k: v - before[3].get(k, 0) for k, v in a['why_not'].items() if v - before[3].get(k, 0)}
+    ss = (a['reused'] - before[0], a['ran'] - before[1], a['stored'] - before[2], why)
+    return (f, collected.get(f), f in failed, kept, docs,
+            (_CHECK_KEPT['reused'], list(_CHECK_KEPT['rebuilt'])), ss, refused)
+
+
+def _check_pages_in_pool(ordered, n_journeys, args, collected, failed, cmode, copts, rel, n_workers):
+    import multiprocessing as _mp
+    import copy as _copy
+    pages = ordered[n_journeys:]
+    a2 = _copy.copy(args)
+    a2._collect_into = None
+    docs = getattr(args, '_json_docs', None)
+    a2._json_docs = None
+    state = {'cwd': os.getcwd(), 'argv': list(sys.argv), 'target': _CHECK_TARGET[0],
+             'shared': dict(_SHARED_FINDINGS), 'args': a2, 'cmode': cmode, 'copts': copts,
+             'docs': isinstance(docs, list)}
+    import mio as _self     # the pool's functions by their module name, so a spawned worker finds them
+    import mohio_scan_store as _ss    # the workers' scan-store counts are added into this process's own
+    ctx = _mp.get_context('spawn')
+    done = 0
+    try:
+        with ctx.Pool(n_workers, initializer=_self._check_pool_init, initargs=(state,)) as pool:
+            for k, res in enumerate(pool.imap(_self._check_pool_page, pages, chunksize=1)):
+                i = n_journeys + k + 1
+                f = pages[k]
+                print(f"  [{i}/{len(ordered)}] {rel(f).replace(chr(92), '/')}", flush=True)
+                _f, info, bad, kept, wdocs, ck, ss, refused = res
+                for name, text in kept:
+                    (sys.stdout if name == 'out' else sys.stderr).write(text)
+                if refused is not None:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    raise SystemExit(refused[0])
+                if info is not None:
+                    collected[f] = info
+                if bad:
+                    failed.append(f)
+                if isinstance(docs, list) and wdocs:
+                    docs.extend(wdocs)
+                _CHECK_KEPT['reused'] += ck[0]
+                _CHECK_KEPT['rebuilt'].extend(ck[1])
+                if ss is not None:
+                    _ss._STATS['reused'] += ss[0]
+                    _ss._STATS['ran'] += ss[1]
+                    _ss._STATS['stored'] += ss[2]
+                    for kk, v in ss[3].items():
+                        _ss._STATS['why_not'][kk] = _ss._STATS['why_not'].get(kk, 0) + v
+                done += 1
+    except Exception as e:      # a worker that broke for a reason of its own: the rest are checked here
+        print(f"  [mio check] the worker pool stopped ({type(e).__name__}: {e}); "
+              f"the remaining pages are checked one at a time.", file=sys.stderr, flush=True)
+        import mohio_check_cache as _cc
+        for k in range(done, len(pages)):
+            f = pages[k]
+            print(f"  [{n_journeys + k + 1}/{len(ordered)}] {rel(f).replace(chr(92), '/')}", flush=True)
+            _check_file_into(f, args, collected, failed, _cc, cmode, copts)
+
+
 def _say_check_kept(n_pages, rel):
     """One line: how many pages were answered from a kept verdict, and which kept verdicts were rebuilt
     and why. It starts `[mio check]`, like the check's other notes."""
@@ -6569,24 +7024,15 @@ def _check_many(files, args, rel):
     _copts = _cc.options_digest(args, _CHECK_TARGET[0]) if _cmode != 'off' else None
     _cc.forget_run()
     _CHECK_KEPT['reused'], _CHECK_KEPT['rebuilt'] = 0, []
+    _pool_n = _check_workers_wanted(len(ordered) - len(journeys))
     for i, f in enumerate(ordered, 1):
+        if _pool_n > 1 and i > len(journeys):
+            # Every journey is checked; the pages are checked side by side (_check_pages_in_pool), and
+            # each page's output and answer are placed here in this loop's order.
+            _check_pages_in_pool(ordered, len(journeys), args, collected, failed, _cmode, _copts, rel, _pool_n)
+            break
         print(f"  [{i}/{len(ordered)}] {rel(f).replace(chr(92), '/')}", flush=True)
-        memo = _SHARED_FINDINGS.get(os.path.realpath(f))
-        if memo:
-            collected[f] = memo
-            continue
-        args.file = f
-        args._collect_into = collected
-        if _cmode == 'off':
-            try:
-                cmd_check(args)
-            except SystemExit as e:
-                if e.code not in (0, None):
-                    failed.append(f)
-        else:
-            _check_one_kept(f, args, collected, failed, _cc, _cmode, _copts)
-        if f in collected and os.path.basename(f) == 'journey.mho':
-            _SHARED_FINDINGS[os.path.realpath(f)] = collected[f]
+        _check_file_into(f, args, collected, failed, _cc, _cmode, _copts)
     _PAGE_NAMES_KEPT = None          # kept only while this run's files are read (_names_in_pages_under)
     if _cmode != 'off':
         _say_check_kept(len(ordered), rel)
@@ -6689,6 +7135,118 @@ def _check_many(files, args, rel):
     return collected, sorted(set(failed)), n_warn, n_err, n_shared, _advisory_counts(counted), repeated
 
 
+def _deploy_gate_prepare():
+    """`mio check --deploy-gate`: validate the shipped SOURCE cold, as a build-time gate (the deploy
+    reconciliation's item 4, companion to `mio warmup`'s bake).
+
+    A deployed app is immutable between deploys, so the gate's job is to prove the SOURCE checks clean
+    on its own, before anything is baked. It does two things:
+      * refuses if the checked tree already holds a baked artifact (`*.mho.verdict` or `*.mho.cache`).
+        A baked cache present at the gate could let a stale or tampered artifact stand in for a real
+        check; the gate validates source, so it will not run beside one. Run the gate BEFORE
+        `mio warmup`, which writes those files.
+      * turns the check cache off for the run, so no page is answered from a kept verdict.
+    The scan root is the folder checked (`--all` -> the current tree, a folder arg -> that folder, a
+    single file -> its directory)."""
+    import glob as _glob
+    target = _CHECK_TARGET[0]
+    if not target:
+        target = '.'                      # no target named: the gate scans the current tree
+    if os.path.isdir(target):
+        root = target
+    else:
+        root = os.path.dirname(target)
+        if not root:
+            root = '.'                    # a bare filename: its directory is the current one
+    baked = sorted(set(_glob.glob(os.path.join(root, '**', '*.mho.verdict'), recursive=True))
+                   | set(_glob.glob(os.path.join(root, '**', '*.mho.cache'), recursive=True)))
+    if baked:
+        shown = '\n'.join('        ' + b.replace('\\', '/') for b in baked[:8])
+        more = ('\n        ... and %d more' % (len(baked) - 8)) if len(baked) > 8 else ''
+        _die("mio check --deploy-gate validates the shipped source cold, and the tree already holds "
+             "baked artifacts:\n" + shown + more + "\n"
+             "    A baked .mho.verdict or .mho.cache present at the gate could let a stale or tampered "
+             "cache stand in for a real check, so the gate refuses rather than trust one.\n"
+             "    Run the gate on clean source, THEN bake into the image:\n"
+             "        mio check --deploy-gate /app\n"
+             "        mio warmup /app\n"
+             "    Or remove the baked files first and keep them out of the checked tree (for example in "
+             ".dockerignore) so the gate sees only source.", exit_code=1)
+    os.environ['MOHIO_CHECK_CACHE'] = 'off'
+    _DEPLOY_GATE_ROOT[0] = root   # the dispatcher stamps the checked manifest here on a clean gate
+
+
+# ── The checked manifest (deploy reconciliation item 5, `--require-manifest`) ────────────────────
+# A deployed app is immutable between deploys, so a prod boot can prove it is exactly what was checked:
+# `mio check --deploy-gate` stamps `.mohio/checked.manifest` (the app's content hash and the compiler
+# version) on a clean gate, and `mio serve --require-manifest` refuses to boot unless the image still
+# matches it. The manifest is NOT signed, so it records "this image matches what was checked at build",
+# never "tamper-proof"; signing is a separate design, deliberately not built here.
+_DEPLOY_GATE_ROOT = [None]
+_CHECKED_MANIFEST_VERSION = 1
+
+
+def _checked_manifest_path(root):
+    return os.path.join(root, '.mohio', 'checked.manifest')
+
+
+def _manifest_identity(root):
+    """(app_content_hash, compiler_version) for `root`, computed the SAME way at the deploy gate and at
+    a `--require-manifest` boot so a match is exact. The content hash covers every `.mho` SOURCE file
+    by content (not the baked `.mho.verdict`/`.mho.cache`, which do not end in `.mho`), so a baked image
+    and its clean source hash identically."""
+    import mohio_verdict_cache as _vc
+    content = _vc._tree_digest(root, lambda f: f.endswith('.mho'), True, 'checked-manifest')
+    return content, _vc._compiler_digest()
+
+
+def _write_checked_manifest(root):
+    import datetime
+    import json as _json
+    if not root:
+        return
+    content, compiler = _manifest_identity(root)
+    mdir = os.path.join(root, '.mohio')
+    os.makedirs(mdir, exist_ok=True)
+    data = {'manifest': _CHECKED_MANIFEST_VERSION, 'app_content_hash': content,
+            'compiler_version': compiler, 'clean': True,
+            'checked_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    with open(_checked_manifest_path(root), 'w', encoding='utf-8', newline='\n') as fh:
+        _json.dump(data, fh, indent=2, sort_keys=True)
+    print(f"  {green('v')}  wrote .mohio/checked.manifest -- this image matches what was checked at build")
+
+
+def _require_manifest_gate(root):
+    """`mio serve --require-manifest`: refuse to boot unless the image matches `.mohio/checked.manifest`.
+    Missing or mismatched refuses, loud. Asserts the portability precondition (cwd at or under the app
+    root) first, since the content hash is portable only there (Change A)."""
+    import json as _json
+    _cwd = os.path.abspath(os.getcwd())
+    _root = os.path.abspath(root)
+    if not (_cwd == _root or _cwd.startswith(_root + os.sep)):
+        _die(f"--require-manifest needs the working directory to be at or under the app root ({root}), so "
+             f"the checked content hash is comparable. Serve from inside the app directory.", exit_code=1)
+    mpath = _checked_manifest_path(root)
+    if not os.path.exists(mpath):
+        _die(f"--require-manifest is set, and there is no .mohio/checked.manifest in {root}. This image was "
+             f"not stamped as a checked build, so it will not boot under --require-manifest. Stamp it at "
+             f"build time with `mio check --deploy-gate {root}`, which writes the manifest on a clean "
+             f"check.", exit_code=1)
+    try:
+        kept = _json.load(open(mpath, encoding="utf-8"))
+    except (ValueError, OSError) as e:
+        _die(f"--require-manifest: .mohio/checked.manifest could not be read ({str(e).splitlines()[0]}). "
+             f"Rebuild the image and re-run `mio check --deploy-gate`.", exit_code=1)
+    content, compiler = _manifest_identity(root)
+    if kept.get('app_content_hash') != content or kept.get('compiler_version') != compiler:
+        _die("--require-manifest: this image does NOT match what was checked at build -- the .mho sources "
+             "or the compiler differ from .mohio/checked.manifest. Mohio will not serve it as a checked "
+             "build. Rebuild the image and re-run `mio check --deploy-gate`, which re-stamps the manifest.\n"
+             "    (The manifest records that an image matches what was checked at build; it is not signed, "
+             "so it is not tamper-proof.)", exit_code=1)
+    print(f"  {green('v')}  --require-manifest: the app matches the checked build (.mohio/checked.manifest)")
+
+
 def cmd_check(args):
     """
     Parse and validate -- no execution.
@@ -6711,6 +7269,8 @@ def cmd_check(args):
     _CHECK_LOCATIONS['code'] = _loc or None
     if not isinstance(getattr(args, '_collect_into', None), dict):   # the outer call names the target
         _CHECK_TARGET[0] = getattr(args, 'file', None) or '.'  # SILENT-SHAPE-OK: the target a drill-down line names; a check of no file checks .
+        if getattr(args, 'deploy_gate', False):
+            _deploy_gate_prepare()
 
     # --all mode: check every .mho file in directory tree
     if getattr(args, 'all', False):
@@ -6738,7 +7298,7 @@ def cmd_check(args):
             # call re-entered this same branch, re-globbed all the files and looped again -- so
             # `mio check --all` never checked anything: it recursed until the stack ran out and
             # printed "Internal error ... maximum recursion depth exceeded". Found 2026-09-01 by
-            # running the flag CLAUDE.md documents ("--all checks every file"); it had never
+            # running the documented flag ("--all checks every file"); it had never
             # worked. A one-file check is what each iteration was always meant to be.
             args.all = False
             for f in files:
@@ -9537,6 +10097,9 @@ def build_arg_parser():
                    help="development: serve the files that load; a file that does not answers 503")
     s.add_argument("--packaged", action="store_true", default=False,
                    help="a packaged desktop app: 127.0.0.1 on a random port, every request needs the host's launch token")
+    s.add_argument("--require-manifest", dest="require_manifest", action="store_true",
+                   help="refuse to boot unless the app matches .mohio/checked.manifest (stamped by "
+                        "mio check --deploy-gate). For a prod image; dev behavior is unchanged without it.")
 
     # run
     r = sub.add_parser("run", add_help=False)
@@ -9575,6 +10138,9 @@ def build_arg_parser():
                    help="List every site of a repeated warning, not just the first (name a CODE to list one class)")
     c.add_argument("--show-suppressed", action="store_true", dest="show_suppressed",
                    help="List each advisory a journey's `suppress` line quiets, with the reason it gives")
+    c.add_argument("--deploy-gate", action="store_true", dest="deploy_gate",
+                   help="Build-time gate: validate the shipped source cold (check cache off) and refuse "
+                        "a pre-existing .mho.verdict/.mho.cache in the tree. Run before `mio warmup`.")
     c.add_argument("file",       nargs="?",           help="File to check (omit with --all)")
 
     # walk -- terminal diagnostic for data maps
@@ -9638,12 +10204,15 @@ def build_arg_parser():
     sc.add_argument("file", nargs="?", default=None)
     mig = sub.add_parser("migrate", add_help=False)
     mig.add_argument("migrate_action", nargs="?", default=None,
-                     choices=["typed-storage", "protect", "add-unique", "unprotect"])
+                     choices=["typed-storage", "protect", "add-unique", "unprotect", "widen-ints"])
     mig.add_argument("file", nargs="?", default=None)
     # `mio migrate add-unique code,region on claims app.mho`: the key, `on`, the table, the program.
     mig.add_argument("more", nargs="*", default=[])
     mig.add_argument("--dry-run", dest="dry_run", action="store_true",
                      help="List the plan and every value that will not convert; change nothing")
+    # widen-ints is dry-run by DEFAULT (it rewrites and locks a table); --write does the rewrite.
+    mig.add_argument("--write", dest="write", action="store_true",
+                     help="widen-ints: actually widen the columns (without it, widen-ints only lists the plan)")
     wr = sub.add_parser("writes", add_help=False)
     wr.add_argument("file", nargs="?", default=None)
     aud = sub.add_parser("audit", add_help=False)
@@ -10033,10 +10602,15 @@ def cmd_migrate_add_unique(key_text, more):
              f"{it._repeated_key_text(repeats, total, physical)}. Nothing was changed.\n"
              f"  Remove or merge the repeated rows, then run this command again.", exit_code=1)
     db.add_unique_key(table, physical)
+    # The audit record goes through a db-CARRYING context (as typed-storage, unprotect and widen-ints
+    # do): an empty Context() resolves no sink, so the record was written nowhere and the change this
+    # command makes left no durable trace. Nothing that should leave a record may drop it silently.
+    _ctx = Context()
+    _ctx.set_connection('db', db)
     it._audit_event('security_audit_log', {
         'event': 'unique_key_added', 'table': table, 'field': ', '.join(declared),
         'detail': f'{table}: UNIQUE on {", ".join(declared)} added by mio migrate add-unique',
-    }, Context())
+    }, _ctx)
     print(f"  {green('v')}  db.{table}: added the UNIQUE on {', '.join(declared)}\n")
 
 
@@ -10125,6 +10699,164 @@ def cmd_migrate_unprotect(target, more):
           f"it held no sealed value\n")
 
 
+def _widen_int_targets(db, engine, cur, only=None):
+    """[(table, col, current_type, cap, rows)] for every live integer column narrower than the 64-bit
+    contract -- a 32-bit INTEGER left behind by a table created before C17 mapped `int` to BIGINT.
+    `only` limits it to one (table, col). `id` and a boolean-storage column are left out, exactly as
+    the boot advisory leaves them."""
+    targets = []
+    lister = getattr(db, 'list_tables', None)
+    if lister is None:
+        return targets
+    tables = [only[0]] if only else sorted(lister() or [])
+    for t in tables:
+        kinds = db.column_kinds(t) or {}
+        for col, (kind, sql_type) in sorted(kinds.items()):
+            if only and (t, col) != only:
+                continue
+            if kind != 'integer' or str(col).lower() == 'id' or db.holds_boolean(sql_type):
+                continue
+            cap = db._int_column_max(sql_type) if hasattr(db, '_int_column_max') else None
+            if cap is None:
+                continue
+            cur.execute(f'SELECT COUNT(*) AS n FROM {_migrate_q(engine, t)}')
+            row = cur.fetchone()
+            rows = (row['n'] if isinstance(row, dict) else row[0]) if row else 0
+            targets.append((t, col, sql_type, cap, rows))
+    return targets
+
+
+def _widen_int_ddl(engine, table, col, nullable):
+    """The exact widen-to-64-bit DDL for `engine`."""
+    qt, qc = _migrate_q(engine, table), _migrate_q(engine, col)
+    if engine == 'postgres':
+        return f'ALTER TABLE {qt} ALTER COLUMN {qc} TYPE BIGINT'
+    if engine == 'mysql':
+        return f'ALTER TABLE {qt} MODIFY {qc} BIGINT' + ('' if nullable else ' NOT NULL')
+    if engine == 'oracle':
+        return f'ALTER TABLE {qt} MODIFY ({qc} NUMBER(19))'
+    return f'-- {engine}: its integer column is already 64-bit; no widening needed'
+
+
+def _verify_widen(db, engine, cur, table, col, rows_before):
+    """After a widen: the catalogue shows a 64-bit column and the row count is unchanged. A failure
+    here stops the command loudly -- it never reports a widen that did not land."""
+    new_type = _migrate_current_type(engine, cur, table, col)
+    if db._int_column_max(new_type) is not None:
+        _die(f"db.{table}.{col} is still {new_type} after the widen, not a 64-bit column. Nothing "
+             f"more was changed.", exit_code=1)
+    cur.execute(f'SELECT COUNT(*) AS n FROM {_migrate_q(engine, table)}')
+    r = cur.fetchone()
+    now = (r['n'] if isinstance(r, dict) else r[0]) if r else 0
+    if now != rows_before:
+        _die(f"db.{table} had {rows_before} row(s) before the widen and {now} after; the row count "
+             f"changed, so the widen is not safe. Nothing more was changed.", exit_code=1)
+
+
+def cmd_migrate_widen_ints(filename, write):
+    """mio migrate widen-ints <program.mho> [--write]: widen every declared-int column still stored
+    32-bit to the signed 64-bit integer contract, on a table that already exists narrow (C17 Part B).
+    Dry-run by DEFAULT: it lists each column (table, column, row estimate) and the per-engine DDL and
+    changes nothing; --write applies it and verifies each column after. Whole-program, matching
+    typed-storage. PostgreSQL widens one table's columns in a single transaction; MySQL one column at a
+    time, verifying after each and stopping on the first failure with the rest untouched. It changes a
+    column type, not protection, so it writes no field-register entry; it writes one append-only audit
+    record per widened column (modeled on typed-storage), through a db-carrying context."""
+    usage = ("Usage: mio migrate widen-ints <program.mho> [--write]\n"
+             "  Lists every 32-bit integer column a 64-bit int needs widened (dry run by default).\n"
+             "  Add --write to widen them.")
+    if not filename or not str(filename).endswith('.mho'):
+        _die(usage, exit_code=3)
+    path = Path(filename)
+    if path.is_dir():
+        _die(f"mio migrate widen-ints takes one .mho file, not a folder ({filename}).", exit_code=3)
+    source = _read_source(path, exit_code=3)
+    tree, pctx = _parse_and_validate(source, filename, False)
+    if pctx.errors:
+        for e in pctx.errors:
+            _print_compile_error(e, source, filename)
+        sys.exit(1)
+    from mohio_transformer_ast import transform as ast_transform
+    program = ast_transform(tree, source)
+    program = _resolve_includes(program, filename, verbose=False)
+    program = _apply_journey(program, filename, verbose=False)
+    from mohio_interpreter import MohioInterpreter, Context
+    it = MohioInterpreter(verbose=False)
+    it.run_declarations(program)
+    db = it._db
+    engine = _migrate_engine(db) if db is not None else None
+    if engine is None:
+        _die(f"{filename} connects to no SQL database Mohio can migrate (sqlite, postgres, mysql or "
+             f"oracle). Declare one with `connect db as <engine> from env.YOUR_VAR`.", exit_code=1)
+    title = 'mio migrate widen-ints' + ('' if write else ' (dry run)')
+    print(f"\n  {bold(title)}  {dim(filename)}  ({engine})\n")
+    cur = db.conn.cursor()
+    targets = _widen_int_targets(db, engine, cur)
+    if not targets:
+        print(f"  {green('v')}  Nothing to widen: every integer column is already the 64-bit type.\n")
+        return
+
+    def _nullable(t, c):
+        try:
+            cur.execute(_migrate_sql(engine, "SELECT is_nullable FROM information_schema.columns "
+                                             "WHERE table_name = ? AND column_name = ?"), [t, c])
+            r = cur.fetchone()
+            v = (r.get('is_nullable') if isinstance(r, dict) else r[0]) if r else 'YES'
+            return str(v).upper() != 'NO'
+        except Exception:
+            return True       # the restated-column engines re-read this; a read failure assumes nullable
+
+    for t, col, cur_type, cap, rows in targets:
+        print(f"  {'·' if not write else green('v')}  db.{t}.{col}  {dim(cur_type)} (holds up to {cap}) "
+              f"-> BIGINT  ({rows} row(s))")
+        print(f"       DDL:  {_widen_int_ddl(engine, t, col, _nullable(t, col))}")
+        print(f"       Note: this rewrites and locks db.{t} while it runs; on a large table do it in a window.")
+    if not write:
+        print(f"\n  {dim('Dry run: nothing was changed. Run again with --write to widen.')}\n")
+        return
+
+    ctx = Context(); ctx.set_connection('db', db)
+    from collections import OrderedDict
+    by_table = OrderedDict()
+    for t, col, cur_type, cap, rows in targets:
+        by_table.setdefault(t, []).append((col, cur_type, cap, rows))
+    done = 0
+    for t, cols in by_table.items():
+        if engine == 'postgres':
+            # One table, one transaction: all its columns widen together or none do.
+            try:
+                for col, cur_type, cap, rows in cols:
+                    cur.execute(_widen_int_ddl(engine, t, col, _nullable(t, col)))
+                db.conn.commit()
+            except Exception as e:
+                db.conn.rollback()
+                _die(f"widening db.{t} failed, so that table was left unchanged ({done} column(s) "
+                     f"widened before it): {str(e).splitlines()[0]}", exit_code=1)
+            for col, cur_type, cap, rows in cols:
+                _verify_widen(db, engine, cur, t, col, rows)
+                it._audit_event('security_audit_log', {
+                    'event': 'int_column_widened', 'table': t, 'field': col,
+                    'detail': f'{t}.{col}: {cur_type} -> BIGINT, {rows} row(s)'}, ctx)
+                done += 1
+        else:
+            # One column at a time; verify each; stop on the first failure with the rest untouched.
+            for col, cur_type, cap, rows in cols:
+                try:
+                    cur.execute(_widen_int_ddl(engine, t, col, _nullable(t, col)))
+                    db.conn.commit()
+                except Exception as e:
+                    db.conn.rollback()
+                    _die(f"widening db.{t}.{col} failed, so it and every column after it were left "
+                         f"unchanged ({done} widened before it): {str(e).splitlines()[0]}", exit_code=1)
+                _verify_widen(db, engine, cur, t, col, rows)
+                it._audit_event('security_audit_log', {
+                    'event': 'int_column_widened', 'table': t, 'field': col,
+                    'detail': f'{t}.{col}: {cur_type} -> BIGINT, {rows} row(s)'}, ctx)
+                done += 1
+    print(f"\n  {green('v')}  Widened {done} column(s) to the 64-bit type. A value past 2147483647 now "
+          f"stores where it was refused before.\n")
+
+
 def cmd_migrate(args):
     action = getattr(args, 'migrate_action', None)
     filename = getattr(args, 'file', None)
@@ -10135,6 +10867,8 @@ def cmd_migrate(args):
         return cmd_migrate_add_unique(filename, list(getattr(args, 'more', None) or []))
     if action == 'unprotect':
         return cmd_migrate_unprotect(filename, list(getattr(args, 'more', None) or []))
+    if action == 'widen-ints':
+        return cmd_migrate_widen_ints(filename, bool(getattr(args, 'write', False)))
     if action != 'typed-storage' or not filename:
         _die("Usage: mio migrate typed-storage <file.mho> [--dry-run]\n"
              "  Converts the text columns of tables created before typed storage into the types\n"
@@ -10149,7 +10883,10 @@ def cmd_migrate(args):
              "  on a table that already exists without it.\n"
              "       mio migrate unprotect <table>.<column> <file.mho>\n"
              "  Records as plain one column the field register over-protected, when it holds no\n"
-             "  sealed value and the program declares it plain.",
+             "  sealed value and the program declares it plain.\n"
+             "       mio migrate widen-ints <file.mho> [--write]\n"
+             "  Widens every declared-int column still stored 32-bit to the 64-bit type an int\n"
+             "  needs. Dry run by default; --write applies the rewrite.",
              exit_code=3)
     path = Path(filename)
     if path.is_dir():
@@ -10822,9 +11559,14 @@ def main():
     }
 
     fn = dispatch.get(args.command, cmd_help)
+    _dg = args.command == 'check' and getattr(args, 'deploy_gate', False)
     try:
         fn(args)
-    except SystemExit:
+        if _dg:
+            _write_checked_manifest(_DEPLOY_GATE_ROOT[0])   # clean gate: stamp the checked manifest
+    except SystemExit as _se:
+        if _dg and (_se.code in (0, None)):
+            _write_checked_manifest(_DEPLOY_GATE_ROOT[0])   # clean gate that exited 0: stamp it too
         raise                      # a command's own clean exit / integrity refusal -- not an error to wrap
     except KeyboardInterrupt:
         print(file=sys.stderr)     # user hit Ctrl-C; exit quietly, no traceback

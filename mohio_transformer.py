@@ -20,7 +20,7 @@ from __future__ import annotations
 # .mho in the repo that you RAN. If you cannot cite one, you are writing from
 # memory. Stop, say "unverified", and ask Ronnie.
 #
-# Go through the door: mohio_enforce.enforce(). See TESTING.md and DRIFT.md.
+# Go through the door: mohio_enforce.enforce().
 # ============================================================================
 
 # ================================================================================
@@ -1081,7 +1081,7 @@ class MohioValidator:
             _s_nostr = re.sub(r'//.*$', '', _s_nostr)
             if (not _line_is_markup) and re.search(r'\{[^{]', _s_nostr) and not re.search(r'\{\{', _s_nostr):
                 self.ctx.warn("Curly braces '{ }' are retired.", i,
-                    hint="Use named fields or 'as list sh.[Shape]' for nested structures.", code="curly_braces_retired")
+                    hint="Use 'as list sh.Shape' for a nested structure, or name the fields.", code="curly_braces_retired")
             # Phase 3 reserved -- only flag as KEYWORDS, not inside string literals OR comments.
             # Strip string literals first, then a `//` comment, so a reserved word written as prose
             # ("// invoke this later") is not refused. Strings are stripped BEFORE the comment so a

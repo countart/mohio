@@ -375,9 +375,9 @@ def _probe(kind, path):
     return bool(fn(path))
 
 
-def _env_hash(name):
-    v = os.environ.get(name)
-    return None if v is None else hashlib.sha256(f"{name}={v}".encode()).hexdigest()
+def _env_hash(name, root=None):
+    import mohio_portable as _mp
+    return _mp.env_digest(name, root)
 
 
 _FACT_MEMO = {}
@@ -412,12 +412,25 @@ def _canonical(v):
     return repr(v)
 
 
+_ROOT = [None]      # the folder this check is of; a key names the paths inside it from here (mohio_portable)
+
+
+def set_root(target):
+    """The folder a key's paths are named from: the folder checked, or the folder of the file checked."""
+    t = os.path.abspath(target)
+    _ROOT[0] = t if os.path.isdir(t) else os.path.dirname(t)
+
+
 def options_digest(args, target):
-    """The options a folder check was run with that change what it prints, and where it was run from."""
+    """The options a folder check was run with that change what it prints, and where it was run from.
+    PORTABLE KEYS: where it was run from is said from the folder checked (the printed names are relative
+    to it), so the same check of the same application in another folder has the same options."""
+    import mohio_portable as _mp
+    set_root(target)
     keep = {k: repr(getattr(args, k, None)) for k in sorted(vars(args)) if not k.startswith("_")
             and k not in ("file", "all")}
-    return hashlib.sha256(repr((sorted(keep.items()), os.path.normcase(os.path.abspath(target)),
-                                os.path.normcase(os.getcwd()))).encode()).hexdigest()
+    return hashlib.sha256(repr((sorted(keep.items()),
+                                _mp.relative_place(os.getcwd(), _ROOT[0]))).encode()).hexdigest()
 
 
 def seal(deps):
@@ -427,7 +440,7 @@ def seal(deps):
         "files": {f: _sha(f) for f in sorted(deps.files)},
         "listings": {p: _listing(p) for p in sorted(deps.listings)},
         "probes": dict(deps.probes),
-        "env": {n: _env_hash(n) for n in sorted(deps.env)},
+        "env": {n: _env_hash(n, _ROOT[0]) for n in sorted(deps.env)},
         "queries": {label: dict(qs) for label, qs in deps.queries.items()},
         "wholes": {label: _whole_digest(label) for label in sorted(deps.wholes, key=repr)},
     }
@@ -454,7 +467,7 @@ def stale_part(key):
         if _probe(kind, p) != answer:
             return f"{_shown(p)} {'appeared' if not answer else 'went away'}"
     for name, digest in key["env"].items():
-        if _env_hash(name) != digest:
+        if _env_hash(name, _ROOT[0]) != digest:
             return f"the environment variable {name} changed"
     for label, qs in key["queries"].items():
         try:
@@ -480,10 +493,10 @@ def forget_run():
     _FACT_MEMO.clear()
 
 
-def load(page_path, options):
-    """(entry, None) for a verdict that still holds; (None, why) when there was one and it is stale."""
+def _load_from(path, options):
+    import mohio_portable as _mp
     try:
-        with open(path_for(page_path), "rb") as fh:
+        with open(path, "rb") as fh:
             entry = pickle.load(fh)
     except FileNotFoundError:
         return None, None
@@ -493,26 +506,60 @@ def load(page_path, options):
         return None, "the kept verdict was written by another build of the cache"
     if entry.get("options") != options:
         return None, "the check was run with other options"
+    entry["key"] = _mp.local(entry["key"], _ROOT[0])
     why = stale_part(entry["key"])
     if why:
         return None, why
     return entry, None
 
 
+def load(page_path, options):
+    """(entry, None) for a verdict that still holds; (None, why) when there was one and it is stale.
+    With MOHIO_SHARED_CACHE, a page whose own verdict is missing or stale is looked up there too; the
+    reason said is the page's own when neither holds."""
+    import mohio_portable as _mp
+    entry, why = _load_from(path_for(page_path), options)
+    if entry is not None:
+        return entry, None
+    shared = _mp.shared_path("check", path_for(page_path), _ROOT[0])
+    if shared:
+        s_entry, _s_why = _load_from(shared, options)
+        if s_entry is not None:
+            _SHARED_STATS["reused"] += 1
+            return s_entry, None
+    return None, why
+
+
+_SHARED_STATS = {"reused": 0}
+
+
+def _write(path, entry):
+    tmp = path + f".{os.getpid()}.tmp"
+    with open(tmp, "wb") as fh:  # EGRESS-EXEMPT: the verdict is kept on this machine, beside the page, or in the build's own shared cache folder; it is never served (mohio_server denies it)
+        pickle.dump(entry, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, path)
+
+
 def store(page_path, options, deps, payload):
     """Keep a verdict. Returns None, or a sentence saying why it could not be kept."""
-    entry = {"version": CACHE_VERSION, "options": options, "key": seal(deps)}
+    import mohio_portable as _mp
+    entry = {"version": CACHE_VERSION, "options": options, "key": _mp.portable(seal(deps), _ROOT[0])}
     entry.update(payload)
     path = path_for(page_path)
-    tmp = path + f".{os.getpid()}.tmp"
     try:
-        with open(tmp, "wb") as fh:  # EGRESS-EXEMPT: the verdict is kept on this machine, beside the page; it is never served (mohio_server denies it)
-            pickle.dump(entry, fh, protocol=pickle.HIGHEST_PROTOCOL)
-        os.replace(tmp, path)
+        _write(path, entry)
     except (OSError, pickle.PicklingError, TypeError, AttributeError) as e:
         try:
-            os.remove(tmp)
+            os.remove(path + f".{os.getpid()}.tmp")
         except OSError:  # SILENT-OK: the temporary file was never written
             pass
         return f"the verdict could not be kept beside the page ({type(e).__name__}: {e})"
+    if _mp.shared_push():
+        shared = _mp.shared_path("check", path, _ROOT[0])
+        if shared:
+            try:
+                os.makedirs(os.path.dirname(shared), exist_ok=True)
+                _write(shared, entry)
+            except (OSError, pickle.PicklingError, TypeError, AttributeError):  # SILENT-OK: the page's own verdict is kept; the shared copy is a convenience for other machines
+                pass
     return None

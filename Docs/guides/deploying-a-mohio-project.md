@@ -291,6 +291,35 @@ for a further speed-up with the same trees. It is `on` by default. The three val
 Any other value refuses at load naming itself, so a typo cannot silently run a layer nobody chose.
 Neither setting changes how your code reads or runs; both are only about how quickly it parses.
 
+### `MOHIO_SCAN_STORE` -- the check-time scan store
+
+A performance setting you can leave unset. `mio check` runs a set of reachability scanners over your
+program, and the scan store keeps each scan's result so that checking the same folder again reuses the
+work it already did instead of scanning from scratch. **On by default since 6.0.5.9** (before that it
+was an opt-in prototype, off by default), so an edit-and-recheck loop on one project is faster with
+nothing to set.
+
+The store lives out of your tree, at `~/.mohio/scanstore`, so it is never written into the repository
+and never under a served root. Its entries are keyed per folder: the same application checked in a
+different folder gets a different key, so a shared store never reuses one location's result for another.
+That keeps reuse safe, two copies of an app in two folders can never collide on a key, while the win, a
+repeated check inside one folder reusing its own kept scans, still lands.
+
+Two ways to change it:
+
+- `MOHIO_SCAN_STORE=off` turns the store off. `mio check` scans from scratch every time, as it did
+  before 6.0.5.9. This is the kill switch for an environment that would rather keep no store on disk.
+- `MOHIO_SCAN_STORE=/some/path` uses that path as the store location instead of the default
+  `~/.mohio/scanstore`. Point it at a writable, out-of-tree directory when the default home is not where
+  you want it, a CI cache directory, say.
+
+```
+MOHIO_SCAN_STORE=off
+```
+
+The store holds only `mio check`'s own scan results; it never changes how your code reads or runs, only
+how quickly a repeated check completes.
+
 ### `MOHIO_SERVE_DOOR` -- how many requests run at once
 
 A served app admits one request at a time through a "door". The default, `process`, is one door for the whole

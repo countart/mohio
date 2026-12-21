@@ -9,7 +9,7 @@
 **The first AI-native programming language - where AI reasoning is a compiler-enforced primitive, not a library, not an API, not an afterthought.**
 
 [![BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-teal.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-6.0.5.8-0D7377.svg)](https://github.com/countart/mohio/releases)
+[![Release](https://img.shields.io/badge/release-6.0.5.9-0D7377.svg)](https://github.com/countart/mohio/releases)
 [![Discord](https://img.shields.io/badge/Discord-Join%20us-5865F2.svg)](https://discord.gg/9tq7tGSNYE)
 [![X](https://img.shields.io/badge/X-@mohiolang-000000.svg)](https://x.com/mohiolang)
 [![LinkedIn](https://img.shields.io/badge/LinkedIn-Mohio-0077B5.svg)](https://linkedin.com/company/mohiolang)
@@ -422,7 +422,7 @@ thing an auditor cannot work with.
 
 ## Current state
 
-Current release: 6.0.5.7
+Current release: 6.0.5.9
 
 Mohio is built in the open and moving fast - the compiler updates multiple times a
 day. The core language is solid and tested; the surface around it is filling in.
@@ -474,14 +474,15 @@ require paid compliance review and arrive after that work completes. Mohio activ
 technical enforcement controls - it is not, and does not claim to be, a guarantee of
 legal compliance.
 
-**Known limitations (6.0.5.8), slated for 6.0.5.9:** two security findings remain open
-in this release. On an idempotent route, a repeated request key returns the stored answer
-without re-running a body-level (custom) authority check, so a maker/checker grant revoked
-between the first request and a replay of the same key is not re-enforced on the cached path
-(a declared `require role` / `require person` is still re-checked on every request). And a
-protected image assembled from parts (concatenation, a record field, inline multipart) can
-reach the outbound egress gate without its protection class and be sent. Both are tracked for
-6.0.5.9; text protection travels through composition and is unaffected.
+**Security findings (6.0.5.9):** two findings carried from 6.0.5.8 are being closed in this
+release. On an idempotent route, a repeated request key returns the stored answer without re-running
+a body-level (custom) authority check; 6.0.5.9 raises a compile-time warning when a route gates a
+write behind an early authority refusal, so the author is told at check, and a declared
+`require role` / `require person` is re-checked on every request including a replay. A protected
+value now carries its class - including pii and encrypted - through concatenation and binary
+composition to the outbound egress gate; the remaining assembly paths (a record field, inline
+multipart) are being closed in the same release. Text protection travels through composition and is
+unaffected.
 
 ---
 
@@ -520,7 +521,7 @@ export ANTHROPIC_API_KEY=your_key
 mio run tests/support_escalation_demo.mho --seed tests/seed_support_escalation.json --memory --ai --verbose
 ```
 
-**Working on the compiler itself, not just writing Mohio programs?** `pip install -r requirements.txt` installs everything the test suite needs too, then `TESTING.md` has the one command to run it.
+**Working on the compiler itself, not just writing Mohio programs?** `pip install -r requirements.txt` installs everything the test suite needs too, then `python tools/run_tests.py` runs it.
 
 ---
 
@@ -591,6 +592,6 @@ For trademark and brand usage, see [TRADEMARKS.md](TRADEMARKS.md). For reserved 
 
 **Mohio Language Project · Particular LLC · BSL 1.1**
 
-*6.0.5.7 · Write intent. Execute reason. See everything.*
+*6.0.5.9 · Write intent. Execute reason. See everything.*
 
 </div>

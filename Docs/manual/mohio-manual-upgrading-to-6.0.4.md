@@ -4,8 +4,7 @@
 
 **One breaking change: every datetime a program shows or sends is now UTC, written `+00:00`.** Read it if your app declares a
 `timezone`, or if a client of yours parses a datetime. A second change, to what a zoned app stores, and a third, to what an outbound send
-refuses, are under it. Every item was established by running it; the batteries that hold each one are named in
-`Docs/design/BACKLOG-COMPLETED.md`.
+refuses, are under it. Every item was established by running it.
 
 **Most 6.0.3 programs upgrade without source changes, but three behaviours changed; review the breaking changes above before you upgrade.** This release adds three advisory notices at
 `mio check`, a serve-startup cache, a keyring for anchor verification, a per-request deadline with a

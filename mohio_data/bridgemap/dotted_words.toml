@@ -230,6 +230,91 @@ check countryControl
 check: done
 """
 
+# ---------------------------------------------------------------------------------------------
+# SETTLED -- a known two-reading spot (listed in the ambiguity census) decided by a LANGUAGE rule,
+# so the word-cutter commits instead of handing the whole text back to the reference.
+# check_dotted_rules.py proves each one from the grammar (the `after` terminal is used only in
+# `only_in`, followed by `optional_first`? `reads`), and the [[case]] entries below hold the
+# word-cutter to the reference's tree for every spelling, including the ones still handed back.
+# ---------------------------------------------------------------------------------------------
+
+[[settled]]
+name = "raw_block_family"
+derive = "grammar"
+# The members, their clarifiers and their statement forms are DERIVED from mohio.lark when the
+# word-cutter is built (mohio_expect_lexer.derive_raw_block_family), never listed here, so a later
+# member or clarifier cannot drift out of sync. check_dotted_rules.py fails when a derived member has
+# no [[case]] that `covers` it, so a new member cannot ship untested. Today: RENDER (clarifiers
+# `[as] <kind>`), SHOW (statement forms show_stmt, client_stmt), SQL_KW. `give back` is not a member:
+# it emits a value and opens no raw lines.
+census = 'render_block: 4 vs 3 parts; <__ANON_2x> (same word, different text)'
+why = """
+A raw-block keyword (render, show, sql) opens raw lines captured up to its closer. On the opener line
+the space after the keyword can be skipped or read as the start of a raw line, so the grammar allows
+two readings there and the word-cutter used to hand the whole text back. The opener-line decision,
+the one the reference makes in every case on the corpus: nothing else on the line -> the block opens
+(a Windows line end too); exactly a clarifier -> the clarifier (`render as code`); anything else ->
+the statement form where the keyword has one (`show "hi"`), else the block's first raw line read from
+the space on (`sql SELECT 1`, and `render text`, which the check then refuses by name). A comment
+after the keyword is the comment-or-text spot and is still handed back. Measured 2026-12-10 (lab,
+Banking, cold, serial): render alone caused all 65 of 519 hand-backs, 76.0 s of 119.6 s of parse."""
+
+[[case]]
+name = "family_render_bare_crlf"
+covers = "RENDER"
+source = "render\r\n<p>x</p>\r\nrender: done\r\n"
+
+[[case]]
+name = "family_render_text_is_content"
+covers = "RENDER"
+source = "render text\n<p>x</p>\nrender: done\n"
+
+[[case]]
+name = "family_show_block_crlf"
+covers = "SHOW"
+source = "show\r\n<p>hi {{ name }}</p>\r\nshow: done\r\n"
+
+[[case]]
+name = "family_sql_escape_hatch"
+covers = "SQL_KW"
+source = """
+connect db as sqlite from env.DATABASE_URL
+sql
+    SELECT id, amount FROM payments WHERE status = 'held' ORDER BY id
+sql: done
+sql SELECT count(*) FROM payments
+sql: done
+"""
+
+[[case]]
+name = "family_sql_escape_hatch_crlf"
+covers = "SQL_KW"
+source = "connect db as sqlite from env.DATABASE_URL\r\nsql\r\n    UPDATE payments SET status = 'released' WHERE id = 7\r\nsql: done\r\n"
+
+[[case]]
+name = "render_kind_fragment"
+covers = "RENDER"
+source = "render fragment\n<p>x</p>\nrender: done\n"
+
+[[case]]
+name = "render_kind_as_code"
+source = "render as code\n<p>x</p>\nrender: done\n"
+
+[[case]]
+name = "render_kind_scripts_crlf"
+source = "render scripts\r\nvar a = 1;\r\nrender: done\r\n"
+
+[[case]]
+name = "render_kind_html_in_handler"
+source = """
+request for sh.View at /view
+    render html
+      {{ include "_head.html" }}
+<section><h1>Hi</h1></section>
+    render: done
+request: done
+"""
+
 # BEGIN GENERATED
 # Rebuilt by gen_dotted_rules.py. Do not hand-edit inside this block.
 

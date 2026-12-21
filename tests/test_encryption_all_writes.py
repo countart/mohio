@@ -134,7 +134,7 @@ check("upsert: fails loud without a key (does not store plaintext)",
 # before the fix: same field, same tag, same key, `save` wrote `enc:v1:...` and `modify`
 # wrote `MODIFIED-2222` in the clear, with the audit recording a normal change.
 #
-# These are the sibling-verb cells TEST-COVERAGE-STANDARD.md Rule 1 requires: if a behaviour
+# These are the sibling-verb cells the coverage standard Rule 1 requires: if a behaviour
 # is wired into ANY verb of a family it must be asserted on EVERY verb, plus the negative.
 # ---------------------------------------------------------------------------------------
 os.environ['MOHIO_ENCRYPTION_KEY'] = 'test-secret-key-123'
